@@ -110,7 +110,7 @@ TSAN = [
 ]
 
 HOST_MODULES = [
-    "test_abi4_layout", "test_abi4_loader", "test_app_ui", "test_board_1_75c", "test_bq27220", "test_boot_guard", "test_boot_history", "test_ci_gate", "test_display_completion", "test_elf",
+    "test_abi4_layout", "test_abi4_loader", "test_rep4_units", "test_app_ui", "test_board_1_75c", "test_bq27220", "test_boot_guard", "test_boot_history", "test_ci_gate", "test_display_completion", "test_elf",
     "test_endurance",
     "test_lcd_clock", "test_packages", "test_power", "test_rep_deployment", "test_roundie_budget", "test_roundie_clock", "test_roundie_crash",
     "test_roundie_display", "test_roundie_elf", "test_roundie_gauge", "test_roundie_launcher", "test_roundie_ota",

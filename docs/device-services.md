@@ -456,9 +456,14 @@ and a call gate) without changing the ABI:
 - Valid only if its type, slot, generation, owner instance and state all match
   a live entry. Firmware encodes this as `type:4 | slot:8 | generation:20`;
   the encoding is not part of the ABI and applications must not decode it.
-- Each slot's generation starts at a random value at boot and advances on every
-  release, revocation and expiry. Generations never reset per instance. A slot
-  whose generation would wrap is retired until reboot.
+- Each slot's generation starts at a random value at boot and advances when
+  the slot is released: closed by the application or by instance teardown.
+  Revocation and expiry do not advance it, because the handle stays owned and
+  valid in state REVOKED or EXPIRED until it is closed. Generations never
+  reset per instance. A slot whose next generation would equal its boot value
+  (all 2²⁰ used once) is retired until reboot. Free slots are reused least
+  recently freed first, which keeps tombstones as long as possible.
+  (Implementation: `components/roundie_elf/rep4_handles.c`, T6.)
 - Guarantee: a handle of an earlier instance in the same boot is always
   rejected (the owner check); a handle persisted across a reboot is rejected
   except with probability 2⁻²⁰ per lookup, and only for the same slot and type.
@@ -1046,9 +1051,9 @@ app + EXIT during a request (detached), storage write + USB storage mode
 | T1 | Layout of every data struct identical on xtensa-esp32s3 (gcc), riscv32 ilp32 and ilp32f (gcc), x86-64 and i386 (gcc), AArch64, Armv7E-M and RV32 (clang); native tables match per pointer width | compile-only, `tests/abi4/check_abi4_layout.py` | **VERIFIED** for `include/rep/rep4.h` (8/8 targets; a mutation with a misplaced `uint64_t` fails on all targets) |
 | T2 | Header matrix C11/C17/C23, C++17/C++20 with gcc, clang, g++, clang++, `-Wall -Wextra -pedantic -Werror` | compile-only, same script | **VERIFIED** for `include/rep/rep4.h` (10/10) |
 | T3 | Every public ABI 4 header added to T1/T2, with a golden layout manifest diffed in CI | compile-only | **VERIFIED** for `include/rep/rep4.h` (golden `EXPECTED_DATA` in `check_abi4_layout.py`, run by `tests/test_abi4_layout.py`) |
-| T4 | Struct extension: smaller, larger (zero tail), larger (non-zero tail), non-zero reserved, unknown input flags | host unit test | SPECIFIED |
+| T4 | Struct extension: smaller, larger (zero tail), larger (non-zero tail), non-zero reserved, unknown input flags | host unit test | **VERIFIED** for the size rules (`tests/test_rep4_struct.c`, `rep4_struct.c`); reserved fields and input flags are per-call checks, with the core v1 runtime |
 | T5 | Loader: ABI 4 ELF with any undefined symbol refused; ABI 4 metadata refused by firmware without ABI 4 (not routed to v3); v1–v3 example apps unchanged | host + target | **VERIFIED on host and by target compilation** (`tests/test_abi4_loader.py`, `tests/test_rep4_manifest.c`): `examples/rep4_probe_elf` built with Xtensa GCC 15.2.0 is accepted with 0 imports and `__udivdi3` linked in; variants with a firmware import, an ABI 3 table import, ABI 5 metadata and a manifest without core are refused, by the Xtensa and the x86-64 validator; the validator of `dce62ad` refuses the probe (`ABI-metadata`); v1–v3 host suites unchanged. The manager refuses ABI 4 before loading (`abi-runtime-unavailable`) until the core v1 runtime lands. Running v1–v3 examples on the board: PENDING (F7) |
-| T6 | Handles: stale after close, after revoke, after instance restart; forged values; idempotent release; generation retirement | host unit test | SPECIFIED |
+| T6 | Handles: stale after close, after revoke, after instance restart; forged values; idempotent release; generation retirement | host unit test | **VERIFIED** for the handle table (`tests/test_rep4_handles.c`: every single-bit forgery, 2·10⁶ random values, a full 2²⁰-generation cycle without a repeat, then retirement) |
 | T7 | Teardown order and linearization: completion vs STOP race, cancel vs complete, revoke during a callback, detached write finishing after unload | host (fake workers) + target | SPECIFIED |
 | T8 | Event classes: FIFO overflow drops only stream events; completions and terminal notices exactly once; order by sequence | host | SPECIFIED |
 | T9 | No foreign access: workers and GUI never dereference application ranges (instrumented build asserting addresses) | target | SPECIFIED |
@@ -1061,7 +1066,7 @@ app + EXIT during a request (detached), storage write + USB storage mode
 |---|---|---|
 | F1 | Foundation types (§4, §9.1, `core` v1) reviewed and published as headers passing T1–T3 | **MET** (`include/rep/rep4.h`, `dce62ad`; T1–T3 verified) |
 | F2 | Loader dispatch table, zero-import validator for ABI 4, negative tests T5 | **MET on host and in target compilation** (T5); board part in F7 |
-| F3 | Handle scheme, tombstones and idempotent release (T6) implemented in the runtime | BLOCKED |
+| F3 | Handle scheme, tombstones and idempotent release (T6) implemented in the runtime | PARTIAL: table implemented and T6 verified on host; wiring into the manager comes with core v1 |
 | F4 | Teardown aligned with §8.4, including UNLOAD_BLOCKED and detached operations (T7) | BLOCKED |
 | F5 | Event classes and dispatcher (T8) implemented: reserved terminal records outside the FIFO, wake-on-post, revoked-not-stale handles; suspend no longer discards completions or terminal notices | BLOCKED |
 | F6 | RPK2 `requires`/`uses`/`permissions` fields and checks at install and launch | BLOCKED (part of EABI) |
