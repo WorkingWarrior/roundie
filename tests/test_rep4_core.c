@@ -1,0 +1,370 @@
+/* ABI 4 core v1 runtime state (components/roundie_elf/rep4_core.c):
+ * negotiation and launch checks (section 3.3, 3.5), timers as handles with
+ * coalesced ticks, suspend and resume (section 8.3), and the handle and event
+ * part of teardown (section 8.4 steps 1 and 3). Host unit test, ASan/UBSan. */
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+#include "../components/roundie_elf/rep4_core.h"
+
+static const int core_table = 1;
+static const int time_table = 2;
+static const int mic_table = 3;
+static const int motion_table = 4;
+static const int display_table = 5;
+static const int storage_v1_table = 6;
+static const int storage_v2_table = 7;
+
+static const rep4_service_t services[] = {
+    {REP_SVC_CORE, 1, 0, REP_SVC_PRESENT, 0, 0, 0, {0, 0}, &core_table},
+    {REP_SVC_TIME, 1, 2, REP_SVC_PRESENT, 0, 0, 0, {0x3, 0}, &time_table},
+    {REP_SVC_AUDIO_IN, 1, 0, REP_SVC_PRESENT, 0, 0, REP_PERMISSION_MIC, {0, 0}, &mic_table},
+    {REP_SVC_MOTION, 1, 0, REP_SVC_UNAVAILABLE, 7, 0, 0, {0, 0}, &motion_table},
+    {REP_SVC_DISPLAY, 2, 0, REP_SVC_PRESENT, 0, 0, 0, {0, 0}, &display_table},
+    {REP_SVC_STORAGE, 1, 4, REP_SVC_PRESENT, 0, 0, 0, {0, 0}, &storage_v1_table},
+    {REP_SVC_STORAGE, 2, 0, REP_SVC_PRESENT, 0, 0, 0, {0, 0}, &storage_v2_table},
+};
+
+static rep4_core_t core;
+
+static void boot(void)
+{
+    uint32_t seeds[REP4_HANDLE_SLOTS];
+    for (uint32_t i = 0; i < REP4_HANDLE_SLOTS; i++) {
+        seeds[i] = 0x1234U + i * 977U;
+    }
+    rep4_core_init(&core, services, sizeof(services) / sizeof(services[0]), seeds);
+}
+
+static rep4_service_decl_t declaration(uint16_t service, uint16_t major, uint16_t min_minor, uint16_t flags,
+                                       uint32_t features)
+{
+    rep4_service_decl_t result = {service, major, min_minor, flags, {features, 0}};
+    return result;
+}
+
+static roundie_elf_manifest_t manifest_with(uint32_t permissions, uint32_t count, const rep4_service_decl_t *decls)
+{
+    roundie_elf_manifest_t manifest;
+    memset(&manifest, 0, sizeof(manifest));
+    manifest.permissions = permissions;
+    manifest.count = count;
+    memcpy(manifest.services, decls, count * sizeof(*decls));
+    return manifest;
+}
+
+static roundie_elf_manifest_t default_manifest(void)
+{
+    const rep4_service_decl_t decls[] = {
+        declaration(REP_SVC_CORE, 1, 0, REP4_DECL_REQUIRED, 0),
+        declaration(REP_SVC_AUDIO_IN, 1, 0, 0, 0),
+        declaration(REP_SVC_MOTION, 1, 0, 0, 0),
+        declaration(REP_SVC_TIME, 1, 1, REP4_DECL_REQUIRED, 0x1),
+    };
+    return manifest_with(0, 4, decls);
+}
+
+static int32_t get(uint32_t service, uint32_t major, uint32_t min_minor, const void **table)
+{
+    return rep4_core_service_get(&core, service, major, min_minor, table);
+}
+
+static void test_manifest_check(void)
+{
+    boot();
+    uint32_t failed = 99;
+    roundie_elf_manifest_t manifest = default_manifest();
+    assert(rep4_core_check_manifest(&core, &manifest, &failed) == REP_OK && failed == 0);
+    /* Each REQUIRED shortfall fails the launch with the declaration named. */
+    const rep4_service_decl_t minor_too_new[] = {declaration(REP_SVC_CORE, 1, 0, REP4_DECL_REQUIRED, 0),
+        declaration(REP_SVC_TIME, 1, 3, REP4_DECL_REQUIRED, 0)};
+    manifest = manifest_with(0, 2, minor_too_new);
+    assert(rep4_core_check_manifest(&core, &manifest, &failed) == REP_ERR_UNSUPPORTED && failed == REP_SVC_TIME);
+    const rep4_service_decl_t feature_missing[] = {declaration(REP_SVC_CORE, 1, 0, REP4_DECL_REQUIRED, 0),
+        declaration(REP_SVC_TIME, 1, 0, REP4_DECL_REQUIRED, 0x4)};
+    manifest = manifest_with(0, 2, feature_missing);
+    assert(rep4_core_check_manifest(&core, &manifest, &failed) == REP_ERR_UNSUPPORTED && failed == REP_SVC_TIME);
+    const rep4_service_decl_t wrong_major[] = {declaration(REP_SVC_CORE, 2, 0, REP4_DECL_REQUIRED, 0)};
+    manifest = manifest_with(0, 1, wrong_major);
+    assert(rep4_core_check_manifest(&core, &manifest, &failed) == REP_ERR_UNSUPPORTED && failed == REP_SVC_CORE);
+    const rep4_service_decl_t mic_required[] = {declaration(REP_SVC_CORE, 1, 0, REP4_DECL_REQUIRED, 0),
+        declaration(REP_SVC_AUDIO_IN, 1, 0, REP4_DECL_REQUIRED, 0)};
+    manifest = manifest_with(0, 2, mic_required);
+    assert(rep4_core_check_manifest(&core, &manifest, &failed) == REP_ERR_DENIED && failed == REP_SVC_AUDIO_IN);
+    manifest = manifest_with(REP_PERMISSION_MIC, 2, mic_required);
+    assert(rep4_core_check_manifest(&core, &manifest, &failed) == REP_OK);
+    /* An optional use of an absent service and a required unavailable one launch. */
+    const rep4_service_decl_t tolerated[] = {declaration(REP_SVC_CORE, 1, 0, REP4_DECL_REQUIRED, 0),
+        declaration(REP_SVC_DRAW, 1, 0, 0, 0), declaration(REP_SVC_MOTION, 1, 0, REP4_DECL_REQUIRED, 0)};
+    manifest = manifest_with(0, 3, tolerated);
+    assert(rep4_core_check_manifest(&core, &manifest, &failed) == REP_OK);
+}
+
+static void test_service_get(void)
+{
+    boot();
+    roundie_elf_manifest_t manifest = default_manifest();
+    rep4_core_begin(&core, 1, &manifest);
+    const void *table = &core;
+    assert(get(REP_SVC_CORE, 1, 0, &table) == REP_OK && table == &core_table);
+    assert(get(REP_SVC_TIME, 1, 2, &table) == REP_OK && table == &time_table);
+    /* UNSUPPORTED: newer minor, other major, absent service; table cleared. */
+    assert(get(REP_SVC_TIME, 1, 3, &table) == REP_ERR_UNSUPPORTED && table == NULL);
+    assert(get(REP_SVC_TIME, 2, 0, &table) == REP_ERR_UNSUPPORTED);
+    assert(get(REP_SVC_DRAW, 1, 0, &table) == REP_ERR_UNSUPPORTED);
+    /* DENIED: undeclared, declared for another major, permission not held. */
+    assert(get(REP_SVC_DISPLAY, 2, 0, &table) == REP_ERR_DENIED);
+    assert(get(REP_SVC_AUDIO_IN, 1, 0, &table) == REP_ERR_DENIED);
+    /* UNAVAILABLE: declared, permitted, implemented, not usable now. */
+    assert(get(REP_SVC_MOTION, 1, 0, &table) == REP_ERR_UNAVAILABLE && table == NULL);
+    /* Precedence: UNSUPPORTED before DENIED before UNAVAILABLE. */
+    assert(get(REP_SVC_DISPLAY, 1, 0, &table) == REP_ERR_UNSUPPORTED);
+    assert(get(REP_SVC_MOTION, 1, 1, &table) == REP_ERR_UNSUPPORTED);
+    const rep4_service_decl_t decls[] = {declaration(REP_SVC_CORE, 1, 0, REP4_DECL_REQUIRED, 0)};
+    manifest = manifest_with(0, 1, decls);
+    rep4_core_begin(&core, 2, &manifest);
+    assert(get(REP_SVC_MOTION, 1, 0, &table) == REP_ERR_DENIED);
+    const rep4_service_decl_t with_mic[] = {declaration(REP_SVC_CORE, 1, 0, REP4_DECL_REQUIRED, 0),
+        declaration(REP_SVC_AUDIO_IN, 1, 0, 0, 0)};
+    manifest = manifest_with(REP_PERMISSION_MIC, 2, with_mic);
+    rep4_core_begin(&core, 3, &manifest);
+    assert(get(REP_SVC_AUDIO_IN, 1, 0, &table) == REP_OK && table == &mic_table);
+    /* A declaration grants the declared major only. */
+    const rep4_service_decl_t storage_v1[] = {declaration(REP_SVC_CORE, 1, 0, REP4_DECL_REQUIRED, 0),
+        declaration(REP_SVC_STORAGE, 1, 0, 0, 0)};
+    manifest = manifest_with(0, 2, storage_v1);
+    rep4_core_begin(&core, 4, &manifest);
+    assert(get(REP_SVC_STORAGE, 1, 4, &table) == REP_OK && table == &storage_v1_table);
+    assert(get(REP_SVC_STORAGE, 2, 0, &table) == REP_ERR_DENIED && table == NULL);
+    rep_service_info_t info;
+    rep4_core_service_info(&core, REP_SVC_STORAGE, &info);
+    assert(info.major_min == 1 && info.major_max == 2 && info.minor_of_max == 0);
+}
+
+static void test_service_info_and_limits(void)
+{
+    boot();
+    roundie_elf_manifest_t manifest = default_manifest();
+    rep4_core_begin(&core, 1, &manifest);
+    rep_service_info_t info;
+    rep4_core_service_info(&core, REP_SVC_TIME, &info);
+    assert(info.struct_size == sizeof(info) && info.service == REP_SVC_TIME && info.state == REP_SVC_PRESENT);
+    assert(info.major_min == 1 && info.major_max == 1 && info.minor_of_max == 2);
+    assert(info.permission == REP_PERM_NOT_REQUIRED && info.features[0] == 0x3 && info.reserved == 0);
+    rep4_core_service_info(&core, REP_SVC_MOTION, &info);
+    assert(info.state == REP_SVC_UNAVAILABLE && info.reason == 7);
+    rep4_core_service_info(&core, REP_SVC_AUDIO_IN, &info);
+    assert(info.permission == REP_PERM_NOT_DECLARED);
+    rep4_core_service_info(&core, REP_SVC_DISPLAY, &info);
+    assert(info.major_min == 2 && info.major_max == 2 && info.permission == REP_PERM_NOT_DECLARED);
+    rep4_core_service_info(&core, REP_SVC_DRAW, &info);
+    assert(info.state == REP_SVC_ABSENT && info.major_min == 0 && info.major_max == 0);
+    rep_limits_t limits;
+    rep4_core_limits(&core, &limits);
+    assert(limits.struct_size == sizeof(limits) && limits.timer_quota == REP4_TIMER_QUOTA);
+    assert(limits.timer_min_period_us == REP4_TIMER_MIN_PERIOD_US && limits.max_handles == REP4_HANDLE_SLOTS);
+    assert(limits.event_queue_capacity == REP4_EVENT_STREAM_CAPACITY && limits.alloc_alignment >= 4);
+}
+
+static uint32_t expirations_of(const rep_event_v4_t *event)
+{
+    rep_core_timer_event_t payload;
+    assert(event->payload_length == sizeof(payload));
+    memcpy(&payload, event->data, sizeof(payload));
+    assert(payload.reserved == 0);
+    return payload.expirations;
+}
+
+static void test_timers(void)
+{
+    boot();
+    roundie_elf_manifest_t manifest = default_manifest();
+    rep4_core_begin(&core, 1, &manifest);
+    rep_handle_t handle = 0;
+    rep_event_v4_t event;
+    assert(rep4_core_timer_start(&core, 0, REP4_TIMER_MIN_PERIOD_US - 1U, 0, &handle) == REP_ERR_INVALID);
+    assert(rep4_core_timer_start(&core, 0, 100000, 0x2, &handle) == REP_ERR_INVALID && handle == 0);
+    assert(rep4_core_timer_start(&core, 0, 100000, 0, &handle) == REP_OK && handle != 0);
+    rep4_core_tick(&core, 99999);
+    assert(!rep4_core_next(&core, &event));
+    rep4_core_tick(&core, 100000);
+    assert(rep4_core_next(&core, &event));
+    assert(event.service == REP_SVC_CORE && event.kind == REP_CORE_EVENT_TIMER && event.handle == handle);
+    assert(expirations_of(&event) == 1 && event.flags == 0 && event.monotonic_us == 100000);
+    /* A late executor: periods that passed are counted, not replayed. */
+    rep4_core_tick(&core, 450000);
+    assert(rep4_core_next(&core, &event) && expirations_of(&event) == 3 && event.flags == 0);
+    assert(!rep4_core_next(&core, &event));
+    /* Undelivered ticks coalesce and add up. */
+    rep4_core_tick(&core, 500000);
+    rep4_core_tick(&core, 600000);
+    assert(rep4_core_next(&core, &event) && expirations_of(&event) == 2);
+    assert(event.flags == REP_EVENT_F_COALESCED);
+    /* Closing discards an undelivered tick; close is idempotent. */
+    rep4_core_tick(&core, 700000);
+    assert(rep4_core_handle_close(&core, handle) == REP_OK);
+    assert(!rep4_core_next(&core, &event));
+    assert(rep4_core_handle_close(&core, handle) == REP_OK);
+    rep_handle_status_t status;
+    assert(rep4_core_handle_status(&core, handle, &status) == REP_OK && status.state == REP_HANDLE_CLOSED);
+    assert(rep4_core_handle_close(&core, handle ^ 1U) == REP_ERR_STALE);
+    /* One-shot: fires once, stays open and idle until closed. */
+    assert(rep4_core_timer_start(&core, 1000000, 50000, REP_TIMER_F_ONE_SHOT, &handle) == REP_OK);
+    rep4_core_tick(&core, 2000000);
+    assert(rep4_core_next(&core, &event) && expirations_of(&event) == 1);
+    rep4_core_tick(&core, 9000000);
+    assert(!rep4_core_next(&core, &event));
+    assert(rep4_core_handle_status(&core, handle, &status) == REP_OK && status.state == REP_HANDLE_OPEN);
+    /* Quota: the fired one-shot still counts until closed. */
+    rep_handle_t more[REP4_TIMER_QUOTA];
+    for (uint32_t i = 0; i + 1U < REP4_TIMER_QUOTA; i++) {
+        assert(rep4_core_timer_start(&core, 0, 50000, 0, &more[i]) == REP_OK);
+    }
+    rep_handle_t extra = 7;
+    assert(rep4_core_timer_start(&core, 0, 50000, 0, &extra) == REP_ERR_LIMIT && extra == 0);
+    assert(rep4_core_handle_close(&core, handle) == REP_OK);
+    assert(rep4_core_timer_start(&core, 0, 50000, 0, &extra) == REP_OK);
+}
+
+/* Ticks of several timers are delivered in production order. */
+static void test_timer_order(void)
+{
+    boot();
+    roundie_elf_manifest_t manifest = default_manifest();
+    rep4_core_begin(&core, 1, &manifest);
+    rep_handle_t slow = 0;
+    rep_handle_t fast = 0;
+    assert(rep4_core_timer_start(&core, 0, 200000, 0, &slow) == REP_OK);
+    assert(rep4_core_timer_start(&core, 0, 50000, 0, &fast) == REP_OK);
+    rep4_core_tick(&core, 50000);
+    rep4_core_tick(&core, 200000);
+    rep_event_v4_t event;
+    assert(rep4_core_next(&core, &event) && event.handle == slow);
+    assert(rep4_core_next(&core, &event) && event.handle == fast && expirations_of(&event) == 4);
+    assert(event.flags == REP_EVENT_F_COALESCED);
+}
+
+static void test_suspend_resume(void)
+{
+    boot();
+    roundie_elf_manifest_t manifest = default_manifest();
+    rep4_core_begin(&core, 1, &manifest);
+    rep_handle_t periodic = 0;
+    rep_handle_t one_shot = 0;
+    rep_handle_t later = 0;
+    assert(rep4_core_timer_start(&core, 0, 100000, 0, &periodic) == REP_OK);
+    assert(rep4_core_timer_start(&core, 0, 300000, REP_TIMER_F_ONE_SHOT, &one_shot) == REP_OK);
+    assert(rep4_core_timer_start(&core, 0, 5000000, REP_TIMER_F_ONE_SHOT, &later) == REP_OK);
+    rep4_core_tick(&core, 100000);
+    rep4_core_suspend(&core);
+    rep_event_v4_t event;
+    assert(!rep4_core_next(&core, &event));
+    rep4_core_tick(&core, 1000000);
+    assert(!rep4_core_next(&core, &event));
+    /* Resources can be acquired while suspended (section 8.3). */
+    rep_handle_t during = 0;
+    assert(rep4_core_timer_start(&core, 1000000, 100000, 0, &during) == REP_OK);
+    rep4_core_resume(&core, 2000000);
+    /* The tick held across the pause, then the one-shot that came due. */
+    assert(rep4_core_next(&core, &event) && event.handle == periodic);
+    assert(event.flags == REP_EVENT_F_GAP && expirations_of(&event) == 1);
+    assert(rep4_core_next(&core, &event) && event.handle == one_shot && event.flags == REP_EVENT_F_GAP);
+    assert(!rep4_core_next(&core, &event));
+    /* Periodic phase restarts at resume: no burst of missed ticks. */
+    rep4_core_tick(&core, 2099999);
+    assert(!rep4_core_next(&core, &event));
+    rep4_core_tick(&core, 2100000);
+    assert(rep4_core_next(&core, &event) && event.handle == periodic && expirations_of(&event) == 1);
+    assert(rep4_core_next(&core, &event) && event.handle == during && expirations_of(&event) == 1);
+    assert(!rep4_core_next(&core, &event));
+    /* The one-shot not yet due keeps its deadline. */
+    assert(rep4_core_handle_close(&core, periodic) == REP_OK);
+    assert(rep4_core_handle_close(&core, during) == REP_OK);
+    rep4_core_tick(&core, 5000000);
+    assert(rep4_core_next(&core, &event) && event.handle == later && event.flags == 0);
+}
+
+static void test_stop_and_restart(void)
+{
+    boot();
+    roundie_elf_manifest_t manifest = default_manifest();
+    rep4_core_begin(&core, 1, &manifest);
+    rep_handle_t handles[REP4_TIMER_QUOTA];
+    for (uint32_t i = 0; i < REP4_TIMER_QUOTA; i++) {
+        assert(rep4_core_timer_start(&core, 0, 50000, 0, &handles[i]) == REP_OK);
+    }
+    rep4_core_tick(&core, 60000);
+    assert(rep4_core_stop(&core) == REP4_TIMER_QUOTA);
+    assert(rep4_handles_count(&core.handles, 1) == 0);
+    /* After LP1: no new resources, no events; releases still succeed. */
+    rep_handle_t refused = 5;
+    assert(rep4_core_timer_start(&core, 0, 50000, 0, &refused) == REP_ERR_STOPPING && refused == 0);
+    rep_event_v4_t event;
+    rep4_core_tick(&core, 1000000);
+    assert(!rep4_core_next(&core, &event));
+    for (uint32_t i = 0; i < REP4_TIMER_QUOTA; i++) {
+        rep_handle_status_t status;
+        assert(rep4_core_handle_close(&core, handles[i]) == REP_OK);
+        assert(rep4_core_handle_status(&core, handles[i], &status) == REP_OK);
+        assert(status.state == REP_HANDLE_CLOSED && status.final_status == REP_ERR_STOPPING);
+    }
+    /* Reads stay valid while stopping. */
+    const void *table = NULL;
+    assert(get(REP_SVC_CORE, 1, 0, &table) == REP_OK);
+    rep4_core_end(&core);
+    assert(rep4_core_timer_start(&core, 0, 50000, 0, &refused) == REP_ERR_STOPPING);
+    /* The next instance can neither use nor close the old handles. */
+    rep4_core_begin(&core, 2, &manifest);
+    rep_handle_t fresh = 0;
+    assert(rep4_core_timer_start(&core, 0, 50000, 0, &fresh) == REP_OK);
+    for (uint32_t i = 0; i < REP4_TIMER_QUOTA; i++) {
+        rep_handle_status_t status;
+        assert(fresh != handles[i]);
+        assert(rep4_core_handle_close(&core, handles[i]) == REP_ERR_STALE);
+        assert(rep4_core_handle_status(&core, handles[i], &status) == REP_ERR_STALE);
+    }
+    assert(rep4_core_stop(&core) == 1);
+    rep4_core_end(&core);
+    assert(rep4_core_stop(&core) == 0);
+}
+
+/* Starting and closing timers many times leaks no record, slot or handle. */
+static void test_churn(void)
+{
+    boot();
+    roundie_elf_manifest_t manifest = default_manifest();
+    for (uint32_t instance = 1; instance <= 50; instance++) {
+        rep4_core_begin(&core, instance, &manifest);
+        for (uint32_t round = 0; round < 200; round++) {
+            rep_handle_t handle = 0;
+            assert(rep4_core_timer_start(&core, 0, 50000, round % 2U, &handle) == REP_OK);
+            rep4_core_tick(&core, 50000);
+            if (round % 3U == 0) {
+                rep_event_v4_t event;
+                assert(rep4_core_next(&core, &event) && event.handle == handle);
+            }
+            assert(rep4_core_handle_close(&core, handle) == REP_OK);
+        }
+        rep_handle_t kept = 0;
+        assert(rep4_core_timer_start(&core, 0, 50000, 0, &kept) == REP_OK);
+        assert(rep4_core_stop(&core) == 1);
+        rep4_core_end(&core);
+    }
+    for (uint32_t i = 0; i < REP4_EVENT_RECORDS; i++) {
+        assert(core.events.records[i].state == REP4_RECORD_FREE);
+    }
+}
+
+int main(void)
+{
+    test_manifest_check();
+    test_service_get();
+    test_service_info_and_limits();
+    test_timers();
+    test_timer_order();
+    test_suspend_resume();
+    test_stop_and_restart();
+    test_churn();
+    puts("rep4 core: OK");
+    return 0;
+}
