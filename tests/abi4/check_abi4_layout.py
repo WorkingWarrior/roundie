@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ABI 4 foundation layout conformance (draft, docs/device-services.md §4).
+"""ABI 4 foundation layout conformance (include/rep/rep4.h, docs/device-services.md §4, T1-T3).
 
 Compiles layout_probe.c with every available target toolchain, extracts the
 layout table from the object's .rep_layout section with objcopy (nothing is
@@ -8,7 +8,10 @@ executed on the target), and checks that
   * every data struct has one identical layout on all targets;
   * native structs (pointer tables) match the expected size for their pointer
     width;
-  * the draft header compiles cleanly as C11, C17, C23, C++17 and C++20.
+  * the public header compiles cleanly as C11, C17, C23, C++17 and C++20.
+
+EXPECTED_DATA is the golden layout: a change to it is an ABI change and needs
+the matching decision in docs/device-services.md.
 
 A target whose compiler is missing is reported as SKIPPED, never as passed.
 Exit status is non-zero on any mismatch or compile failure.
@@ -23,7 +26,8 @@ import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PROBE = os.path.join(HERE, "layout_probe.c")
-HEADER = os.path.join(HERE, "rep4_foundation_draft.h")
+INCLUDE = os.path.join(os.path.dirname(os.path.dirname(HERE)), "include")
+HEADER = os.path.join(INCLUDE, "rep", "rep4.h")
 ESP_TOOLS = os.path.expanduser("~/.espressif/tools")
 
 FIELDS = [
@@ -35,28 +39,39 @@ FIELDS = [
     "limits.size", "limits.alloc_alignment",
     "system_info.size", "system_info.firmware_version", "system_info.locale",
     "context.size", "table_header.size",
-    "core.size", "core.service_info", "core.handle_close",
+    "core.size", "core.service_info", "core.handle_status",
     "descriptor.size", "descriptor.on_event", "descriptor.destroy",
+    "handle_status.size", "handle_status.final_status",
+    "service_decl.size", "service_decl.features",
+    "manifest_header.size", "manifest_header.count",
+    "manifest.size", "manifest.services", "timer_event.size",
 ]
 # Data-struct fields must agree on every target, except alignment of structs
 # holding uint64_t, which may be 4 on i386 without changing any offset.
 NATIVE = {"magic", "pointer_size", "uint64_align", "event.align",
-          "core.size", "core.service_info", "core.handle_close",
+          "core.size", "core.service_info", "core.handle_status",
           "descriptor.size", "descriptor.on_event", "descriptor.destroy"}
 EXPECTED_DATA = {
     "service_info.size": 32, "service_info.features": 20,
     "event.size": 64, "event.monotonic_us": 24, "event.data": 40,
-    "limits.size": 48, "system_info.size": 64, "context.size": 16,
-    "table_header.size": 16,
+    "service_info.state": 8, "service_info.major_min": 12, "service_info.permission": 18,
+    "event.kind": 2, "event.handle": 8, "event.correlation": 16, "event.status": 32,
+    "limits.size": 48, "limits.alloc_alignment": 32,
+    "system_info.size": 64, "system_info.firmware_version": 16, "system_info.locale": 48,
+    "context.size": 16, "table_header.size": 16,
+    "handle_status.size": 16, "handle_status.final_status": 8,
+    "service_decl.size": 16, "service_decl.features": 8,
+    "manifest_header.size": 32, "manifest_header.count": 16,
+    "manifest.size": 64, "manifest.services": 32, "timer_event.size": 8,
 }
 
 
 def native_expected(pointer_size):
     header = 16
     return {
-        "core.size": header + 10 * pointer_size,
+        "core.size": header + 11 * pointer_size,
         "core.service_info": header,
-        "core.handle_close": header + 9 * pointer_size,
+        "core.handle_status": header + 10 * pointer_size,
         "descriptor.size": 8 + 7 * pointer_size,
         "descriptor.on_event": 8 + 2 * pointer_size,
         "descriptor.destroy": 8 + 6 * pointer_size,
@@ -109,7 +124,7 @@ def targets():
 def probe(name, compiler, objcopy, workdir):
     obj = os.path.join(workdir, name.replace(" ", "_").replace("/", "_") + ".o")
     raw = obj + ".bin"
-    command = compiler + ["-std=c11", "-O0", "-Wall", "-Wextra", "-pedantic", "-Werror",
+    command = compiler + ["-std=c11", "-O0", "-Wall", "-Wextra", "-pedantic", "-Werror", "-I" + INCLUDE,
                           "-c", PROBE, "-o", obj]
     run = subprocess.run(command, capture_output=True, text=True)
     if run.returncode != 0:

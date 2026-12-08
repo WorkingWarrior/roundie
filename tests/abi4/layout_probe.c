@@ -1,9 +1,15 @@
-/* Layout probe for the ABI 4 foundation draft. Compiled, never run: the
- * numbers below land in a dedicated section that check_abi4_layout.py
- * extracts with objcopy, so cross toolchains need no target to execute. */
-#include "rep4_foundation_draft.h"
+/* Layout probe for the public ABI 4 header (include/rep/rep4.h). Compiled,
+ * never run: the numbers land in a dedicated section that
+ * check_abi4_layout.py extracts with objcopy, so cross toolchains need no
+ * target to execute. The manifest macro is expanded too, so its layout is
+ * checked by the same compilers. */
+#include "rep/rep4.h"
 
 #define FIELD(type, member) (uint32_t)offsetof(type, member)
+
+REP4_MANIFEST(rep4_probe_manifest, REP_PERMISSION_MIC,
+              REP4_REQUIRE(REP_SVC_CORE, 1, 0, 0, 0),
+              REP4_USE(REP_SVC_AUDIO_OUT, 1, 2));
 
 __attribute__((used, section(".rep_layout"))) const uint32_t rep4_layout[] = {
     0x344C5952U, /* magic "RYL4" */
@@ -32,8 +38,17 @@ __attribute__((used, section(".rep_layout"))) const uint32_t rep4_layout[] = {
     (uint32_t)sizeof(rep_table_header_t),
     (uint32_t)sizeof(rep_core_v1_t),
     FIELD(rep_core_v1_t, service_info),
-    FIELD(rep_core_v1_t, handle_close),
+    FIELD(rep_core_v1_t, handle_status),
     (uint32_t)sizeof(rep_descriptor_v4_t),
     FIELD(rep_descriptor_v4_t, on_event),
     FIELD(rep_descriptor_v4_t, destroy),
+    (uint32_t)sizeof(rep_handle_status_t),
+    FIELD(rep_handle_status_t, final_status),
+    (uint32_t)sizeof(rep4_service_decl_t),
+    FIELD(rep4_service_decl_t, features),
+    (uint32_t)sizeof(rep4_manifest_header_t),
+    FIELD(rep4_manifest_header_t, count),
+    (uint32_t)sizeof(rep4_probe_manifest),
+    FIELD(__typeof__(rep4_probe_manifest), services),
+    (uint32_t)sizeof(rep_core_timer_event_t),
 };

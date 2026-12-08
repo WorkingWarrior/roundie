@@ -794,8 +794,8 @@ GPIO, USB, OTA, BootGuard and partitions are not offered to applications.
 locale, 24-hour and unit preferences; no board identity), `log`,
 `monotonic_us`, `alloc` (alignment ≥ `alloc_alignment`), `release`,
 `timer_start(period_us, flags)` (periodic or one-shot, minimum and quota from
-`limits`), `handle_close`, `handle_status`. Draft:
-[`tests/abi4/rep4_foundation_draft.h`](../tests/abi4/rep4_foundation_draft.h).
+`limits`), `handle_close`, `handle_status`. Header:
+[`include/rep/rep4.h`](../include/rep/rep4.h).
 
 Review note: the v3 timer floor (50 ms, one timer) is too slow for a game
 loop; frame pacing comes from `draw` (`FRAME_DONE`), and timer limits are
