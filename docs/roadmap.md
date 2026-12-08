@@ -36,11 +36,19 @@ Manager zachowuje swoją rolę (instalacja, pakiety, w EABI prezentacja formatu 
 
 **Zakres.** Jeden lifecycle i wspólne typy, uchwyty i zdarzenia w `include/rep/`. Przyjąć główne tablice core, UI, audio oraz istniejące storage. W audio uwzględnić stan i powód zakończenia. Używać modułowych getterów usług oraz jednego numeru ABI. E2 dostarcza nowe gesty i pierścień w głównym UI, a E4c wdraża arbitraż audio.
 
-**Katalog usług urządzenia (propozycja, 2026-12-08).** [device-services.md](device-services.md) opisuje pełny katalog usług ABI 4, w tym mikrofony i IMU na obu płytkach. Zawiera wykrywanie możliwości bez identyfikacji płytki, klasy dostępu, arbitraż, wiązanie z lifecycle i backpressure. EABI zamraża część wspólną i dostarcza usługi z istniejącymi danymi. Pozostałe usługi wchodzą w swoich etapach według tego kontraktu. Do zatwierdzenia przez użytkownika.
+**Katalog usług urządzenia (decyzja użytkownika i przegląd, 2026-12-08).** Użytkownik przyjął katalog 17 usług i ich ID jako podstawę ABI 4 oraz pięć decyzji pierwszej wersji. Wymagania:
+
+- ID są trwałe i nigdy nie są ponownie używane.
+- Mikrofon ma obowiązkowy systemowy wskaźnik nagrywania i globalny wyłącznik.
+- Aplikacje mogą prosić o włączony ekran, jasność i blokadę snu, ale system zachowuje nadrzędną kontrolę.
+- Etap mikrofonu następuje po E4c i ma wspólny arbitraż wejścia i wyjścia audio.
+- Limity są mierzone i odczytywane w runtime.
+
+Po przeglądzie architektonicznym [device-services.md](device-services.md) jest kontraktem normatywnym z oznaczeniami VERIFIED/SPECIFIED/PENDING/BLOCKED. Opisuje wersjonowanie usług, przenośność, uprawnienia, maszyny stanów, zdarzenia, bufory, dzierżawy zasilania, model współbieżności, testy zgodności i warunki zamrożenia. **ABI 4 nie jest zamrożone.** Warunki F1–F8 (§17) blokują zamrożenie. Usługi spoza fundamentu zamrażają swój major 1 we własnych etapach.
 
 Zdarzenie ma proponowane 64 B. Pola obejmują usługę i rodzaj zdarzenia, flagi, uchwyt z generacją, rewizję, długość payloadu, korelację operacji lub gestu, czas monotoniczny oraz 24 B danych. ABI wynika z kontekstu aplikacji. 24 B mieszczą sześć wartości IMU po 32 bity, a także typowe wyniki UI, audio i HTTP. Większe odpowiedzi oraz stan odtwarzany po ponownym starcie mają ograniczony odczyt z usługi. Routing sprawdza import oraz aktywną subskrypcję lub operację, właściciela i generację. Ścieżka lifecycle zachowuje pierwszeństwo.
 
-**Fakt i decyzja dotycząca importów.** Walidator Xtensa sprawdza nazwę i ABI przy `SHN_UNDEF` bez rozróżnienia `STB_WEAK` i `STB_GLOBAL`. Resolver runtime dostaje tylko nazwę. Loader IDF odmawia przy nierozwiązanym symbolu w używanej ścieżce relokacji. Walidator x86-64 jawnie wymaga `STB_GLOBAL` dla niezdefiniowanego importu. Słaby symbol mógłby opisać opcjonalność całej nazwy po zmianie loaderów. Manifest dodatkowo wyraża `feature_mask` i pozwala Managerowi porównać wymagania z capabilities urządzenia przed transferem. Zachowujemy manifest jako deklarację wymagań i zweryfikowane importy jako deklarację użycia SDK. Firmware sprawdza zgodność obu przy instalacji i uruchomieniu. Kontrola importów dotyczy kontraktu SDK zaufanego ELF. [Xtensa](../components/roundie_elf/validate.c) · [Resolver](../components/roundie_elf/manager.c) · [x86-64](../components/roundie_elf/validate_x86_64.c)
+**Fakt i decyzja dotycząca importów.** Walidator Xtensa sprawdza nazwę i ABI przy `SHN_UNDEF` bez rozróżnienia `STB_WEAK` i `STB_GLOBAL`. Resolver runtime dostaje tylko nazwę. Loader IDF odmawia przy nierozwiązanym symbolu w używanej ścieżce relokacji. Walidator x86-64 jawnie wymaga `STB_GLOBAL` dla niezdefiniowanego importu. Słaby symbol mógłby opisać opcjonalność całej nazwy po zmianie loaderów. Manifest dodatkowo wyraża `feature_mask` i pozwala Managerowi porównać wymagania z capabilities urządzenia przed transferem. Zachowujemy manifest jako deklarację wymagań i zweryfikowane importy jako deklarację użycia SDK. Firmware sprawdza zgodność obu przy instalacji i uruchomieniu. **Rewizja dla ABI 4 (propozycja z przeglądu 2026-12-08, do akceptacji użytkownika):** ELF ABI 4 nie importuje żadnego symbolu. Tabele usług pobiera w runtime przez `core->service_get`, a użycie deklaruje w manifeście (`requires`, `uses`, uprawnienia). Powód: nierozwiązany import odrzuca cały ELF, co uniemożliwia opcjonalne użycie usługi i wycofanie wersji major bez łamania aplikacji ([device-services.md](device-services.md) §3.2). ABI 1–3 zachowują importy. Kontrola importów dotyczy kontraktu SDK zaufanego ELF. [Xtensa](../components/roundie_elf/validate.c) · [Resolver](../components/roundie_elf/manager.c) · [x86-64](../components/roundie_elf/validate_x86_64.c)
 
 **RPK2.** Bieżący kontener zawiera jeden ELF. Minimalne metadane to format, ABI, target, długość i SHA-256 ELF, ID, jedna nazwa UTF-8, wersja aplikacji i ograniczona lista twardych wymagań `(service_id, feature_mask)`. Builder jest deterministyczny. Parser sprawdza kanoniczne pola, kolejne offsety wyliczane z layoutu, dokładną długość i uporządkowane wymagania bez duplikatów. Padding wynika z wyrównania. Katalog sekcji i ikony trafią do formatu wraz z pierwszym konsumentem, domyślnie w E6. Projekt podpisów jest częścią przygotowania 1.0.
 
@@ -115,6 +123,23 @@ Instalacja weryfikuje pełny SHA-256 i ELF w stagingu, zapisuje nowy artefakt i 
 **Bramka.** Na obu płytkach alarm przejmuje wyjście podczas PCM. Proponowany cel to dźwięk do 250 ms od żądania przejęcia. Stary uchwyt jest odrzucany, a po zakończeniu wzmacniacz i prąd wracają do stanu spoczynkowego.
 
 **Zależności i nakład.** E4a, E4b dla prób po śnie, **M**. Ryzyko dotyczy zamknięcia strumienia i startu alarmu w tej samej chwili.
+
+Kontrakt ABI 4 ([device-services.md](device-services.md) §12.6–12.7) zmienia semantykę starego uchwytu: przejęty strumień pozostaje w stanie `REVOKED`, wywołania zwracają `REP_ERR_UNAVAILABLE`, a `close` zwraca `REP_OK`. Arbitrem jest domena zegarów I²S, a nie pojedyncze wyjście.
+
+## E4d — mikrofony (`audio_in`)
+
+**Zakres.** Decyzja użytkownika z 2026-12-08: etap następuje po E4c. Sterownik ES7210 na obu płytkach i usługa `audio_in` jako klient wspólnego arbitra domeny I²S ([device-services.md](device-services.md) §12.7–12.8). Wymagane są: uprawnienie `MIC`, systemowy wskaźnik nagrywania rysowany przez GUI, globalny wyłącznik w Quick Settings i odebranie sesji przy wyłączeniu. Gwarancje obowiązują na ścieżce SDK i systemu (§7.1).
+
+**Bramka.** Na obu płytkach:
+
+- mapowanie kanałów ES7210 ustalone nagraniem z dotykiem przy każdym otworze;
+- jednoczesne odtwarzanie i nagrywanie przy tej samej częstotliwości bez zakłóceń zegara;
+- alarm przy innej częstotliwości odbiera sesję nagrywania z powodem `CLOCK`;
+- wskaźnik widoczny przez cały czas aktywnej ścieżki przechwytywania;
+- przy wyłączniku ES7210 i I²S RX pozostają wyłączone;
+- dyktafon zapisuje 16 kHz mono do `/storage` bez utraty danych.
+
+**Zależności i nakład.** E4c, EABI, **M**. Ryzyka: brak pewności co do obsadzenia mikrofonów i wpływu wspólnego MCLK na jakość nagrania.
 
 ## E3 — konfiguracja z Managera i trwałe alarmy
 
