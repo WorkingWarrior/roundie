@@ -49,9 +49,15 @@ Goals:
   application instance and reclaims everything without the application's
   cooperation.
 
+- **Portability (user decision, 2026-12-08).** The public ABI does not depend
+  on ESP-IDF, FreeRTOS, LVGL, the processor architecture or the board. The
+  source of a correctly written application builds for every supported device
+  after recompilation for its binary target (§4.1).
+
 Non-goals (REP §§1.4, 4–10, AGENTS.md): no bus, register, GPIO, driver, LVGL,
 FreeRTOS or ESP-IDF object in the ABI; no background execution of an unloaded
-ELF; no process isolation. The trust model is in §7.
+ELF in the current implementation (§14); no process isolation now. The trust
+model is in §7; §7.4 keeps a future sandbox possible.
 
 ## 2. Verified baseline (firmware at `fa9093c`)
 
@@ -107,6 +113,14 @@ every installed application. Run-time lookup lets an application degrade, and
 lets firmware drop or replace a major without breaking the loader. The ELF
 validator for ABI 4 refuses any undefined symbol, which also removes the
 three-place allowlist (V1) from ABI 4.
+
+**Scope of "no imports" (user decision, 2026-12-08).** `service_get` is the
+primary way to reach services. "No imports" means no unresolved dependency on
+firmware symbols. It does not restrict the toolchain, static libraries
+(libc, libgcc helpers such as `__udivdi3`, libm) linked into the ELF, or
+relocation types the loader supports. Today's v1–v3 examples link with
+`-nostdlib`, so compiler helpers appear as imports and are refused
+(`tests/elf_compat_probe.c`); ABI 4 applications link those helpers statically.
 
 This replaces, for ABI 4, the roadmap EABI decision "verified imports declare
 SDK use". Use is declared in the manifest instead (§3.5), and the checks at
@@ -388,6 +402,27 @@ permission; they are declared in `uses`/`requires` only.
   `REVOKED(reason = PERMISSION)`. Later calls return `REP_ERR_DENIED`. The
   application keeps running.
 
+### 7.4 Keeping a sandbox possible (SPECIFIED)
+
+No sandbox is implemented. These rules keep one possible later (for example
+PMS/PMP regions around the application image, a separate stack and SDK heap,
+and a call gate) without changing the ABI:
+
+- The application reaches the system only through tables returned by `core`
+  and `service_get`, and the system reaches the application only through
+  descriptor callbacks. No ABI function hands the application a pointer to
+  system memory other than its own tables and lent buffers (§10.1 rule 4).
+- Lent buffers come from an allocator that can place them inside a region the
+  application may access; the ABI never promises where they are.
+- Application pointers passed to the system are validated against the
+  instance's image and SDK allocations (existing v3 rule) and copied, so a
+  future gate can check them in one place.
+- No ABI type exposes system addresses, tasks, locks or callbacks into system
+  code. Tables are `const` and the application must not write to them.
+- `service_get` returns tables per instance in principle; today it may return
+  shared tables, but applications must not compare table pointers between
+  instances or persist them.
+
 ## 8. Resources and lifecycle
 
 ### 8.1 Handles (SPECIFIED)
@@ -481,12 +516,18 @@ while SUSPENDED it waits in the operation table.
 
 | Class | SUSPENDED | STOPPING | After UNLOADED |
 |---|---|---|---|
-| State read | allowed | `REP_ERR_STOPPING` | — |
+| State read | allowed | allowed | — |
 | Subscription | PAUSED | CLOSED at step 3 | — |
 | Session | per service (§12); revoked ones keep a tombstone | CLOSED at step 3–5 | — |
 | Operation | runs; completion held | READY → RETIRED; running → DETACHED | detached ones may finish |
 | Lease | REVOKED(`SUSPENDED`) | CLOSED | — |
 | Timers | paused; a periodic timer restarts its phase on resume and never accumulates ticks; a one-shot that came due fires once after resume with `F_GAP` | cancelled | — |
+
+**Resume (user decision, 2026-12-08).** After RESUME the application can
+reacquire every resource lost during SUSPEND: the same `service_get`, `open`,
+`subscribe`, `lease` and `timer_start` calls succeed as at start, subject only
+to the same arbitration, permission and quota as any other request. Nothing
+the system revoked at suspend stays reserved against the instance.
 
 SUSPEND has no production trigger today (V10). The contract above is what a
 future trigger (for example a system overlay) must provide; until one exists,
@@ -1007,11 +1048,23 @@ Items F1–F6 change public contracts or the loader, so the freeze waits for the
 Per-service contracts (§12) do **not** need to be final for the freeze: each
 service freezes its own major 1 when its stage lands (§3).
 
-## 18. Decisions that need the user
+## 18. Decisions (user, 2026-12-08)
 
-1. Zero-import ABI 4 ELFs with run-time `service_get`, replacing "imports
-   declare SDK use" for ABI 4 (§3.2).
-2. Background audio after leaving an application: not supported in ABI 4's
-   first services; possible later as a system-owned media session (§14).
-3. Consent at install with per-app switches on the device, no first-use
-   dialogs (§7.3).
+Accepted, with these qualifications:
+
+1. Zero-import ABI 4 ELFs with run-time `service_get` as the primary access
+   path, replacing "imports declare SDK use" for ABI 4. "No imports" means no
+   unresolved firmware symbols, not a restriction of toolchain, relocations or
+   statically linked libraries (§3.2).
+2. No background audio after leaving an application is a limit of the current
+   implementation, not of the architecture. A system-owned media session must
+   be addable later without breaking ABI 4 (§14: it is an additive `media`
+   feature; nothing in the foundation ties audio to the instance lifetime
+   except today's service implementation).
+3. Consent at install with per-app switches on the device. Service access
+   policy is kept distinct from isolation of native code; no sandbox now, and
+   the ABI must not preclude one (§7.4).
+4. Leases and sessions end at SUSPEND, and the application can reacquire them
+   after RESUME (§8.3). Restart remains the forced fallback when teardown
+   acknowledgements do not arrive (§8.4).
+5. ABI 4 is not frozen before F1–F8 hold (§17).
