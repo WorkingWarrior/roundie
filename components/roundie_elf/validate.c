@@ -1,4 +1,5 @@
 #include "roundie_elf_validate.h"
+#include "roundie_elf_manifest.h"
 #include <elf.h>
 #include <stdio.h>
 #include <string.h>
@@ -41,24 +42,108 @@ static const char *string(const uint8_t *bytes, const Elf32_Shdr *strings, uint3
     return (const char *)bytes + strings->sh_offset + offset;
 }
 
-bool roundie_elf_import_allowed(const char *name)
+/* The ABI's own table, plus the storage and audio extensions for ABI 3. */
+static const char *const abi1_imports[] = {"rep_abi_v1", NULL};
+static const char *const abi2_imports[] = {"rep_abi_v2", NULL};
+static const char *const abi3_imports[] = {"rep_abi_v3", "rep_storage_v1", "rep_audio_v1", NULL};
+
+static const roundie_elf_abi_t abi_table[] = {
+    {1, "rep_app_entry", abi1_imports},
+    {2, "rep_app_entry_v2", abi2_imports},
+    {3, "rep_app_entry_v3", abi3_imports},
+    {REP4_ABI, "rep_app_entry_v4", NULL},
+};
+
+const roundie_elf_abi_t *roundie_elf_abi(uint32_t abi_version)
 {
-    return name != NULL && (strcmp(name, "rep_abi_v1") == 0 || strcmp(name, "rep_abi_v2") == 0 ||
-                            strcmp(name, "rep_abi_v3") == 0 || strcmp(name, "rep_storage_v1") == 0 ||
-                            strcmp(name, "rep_audio_v1") == 0);
+    for (size_t i = 0; i < sizeof(abi_table) / sizeof(abi_table[0]); i++) {
+        if (abi_table[i].abi == abi_version) {
+            return &abi_table[i];
+        }
+    }
+    return NULL;
 }
 
-/* The ABI's own table, plus the storage and audio extensions for ABI 3. */
+bool roundie_elf_import_allowed(const char *name)
+{
+    if (name == NULL) {
+        return false;
+    }
+    for (size_t i = 0; i < sizeof(abi_table) / sizeof(abi_table[0]); i++) {
+        if (roundie_elf_import_matches(name, abi_table[i].abi)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool roundie_elf_import_matches(const char *name, uint32_t abi_version)
 {
-    if (abi_version == 1) {
-        return strcmp(name, "rep_abi_v1") == 0;
+    const roundie_elf_abi_t *abi = roundie_elf_abi(abi_version);
+    if (name == NULL || abi == NULL || abi->imports == NULL) {
+        return false;
     }
-    if (abi_version == 2) {
-        return strcmp(name, "rep_abi_v2") == 0;
+    for (const char *const *import = abi->imports; *import != NULL; import++) {
+        if (strcmp(name, *import) == 0) {
+            return true;
+        }
     }
-    return strcmp(name, "rep_abi_v3") == 0 || strcmp(name, "rep_storage_v1") == 0 ||
-        strcmp(name, "rep_audio_v1") == 0;
+    return false;
+}
+
+static uint32_t read_u32(const uint8_t *bytes)
+{
+    uint32_t value;
+    memcpy(&value, bytes, sizeof(value));
+    return value;
+}
+
+bool roundie_elf_manifest_parse(const void *input, size_t size, roundie_elf_manifest_t *out,
+                                char error[ROUNDIE_ELF_ERROR_SIZE])
+{
+#define CHECK(condition, message) do { \
+    if (!(condition)) { \
+        snprintf(error, ROUNDIE_ELF_ERROR_SIZE, "%s", message); \
+        return false; \
+    } \
+} while (0)
+    if (out == NULL || error == NULL) {
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+    error[0] = '\0';
+    CHECK(input != NULL && size >= sizeof(rep4_manifest_header_t), "manifest-size");
+    const uint8_t *bytes = input;
+    rep4_manifest_header_t header;
+    memcpy(&header, bytes, sizeof(header));
+    CHECK(header.magic == REP4_MANIFEST_MAGIC && header.abi == REP4_ABI, "manifest-version");
+    CHECK(header.count >= 1 && header.count <= REP4_MANIFEST_MAX_SERVICES, "manifest-count");
+    CHECK(header.struct_size == sizeof(header) + header.count * sizeof(rep4_service_decl_t) &&
+          header.struct_size == size, "manifest-size");
+    CHECK((header.permissions & ~REP_PERMISSION_KNOWN) == 0, "manifest-permissions");
+    CHECK(header.reserved[0] == 0 && header.reserved[1] == 0 && header.reserved[2] == 0,
+          "manifest-reserved");
+    for (uint32_t i = 0; i < header.count; i++) {
+        rep4_service_decl_t declaration;
+        memcpy(&declaration, bytes + sizeof(header) + i * sizeof(declaration), sizeof(declaration));
+        CHECK(declaration.service != 0 && declaration.major != 0, "manifest-declaration");
+        CHECK((declaration.flags & ~REP4_DECL_REQUIRED) == 0, "manifest-declaration-flags");
+        /* Feature bits are a requirement; optional use declares none. */
+        if ((declaration.flags & REP4_DECL_REQUIRED) == 0) {
+            CHECK(declaration.features[0] == 0 && declaration.features[1] == 0, "manifest-use-features");
+        }
+        if (i > 0) {
+            CHECK(declaration.service > out->services[i - 1].service, "manifest-order");
+        }
+        out->services[i] = declaration;
+    }
+    /* Sorted, so core (service 1) is first when present. */
+    CHECK(out->services[0].service == REP_SVC_CORE &&
+          (out->services[0].flags & REP4_DECL_REQUIRED) != 0, "manifest-core-required");
+    out->permissions = header.permissions;
+    out->count = header.count;
+    return true;
+#undef CHECK
 }
 
 bool roundie_elf_validate(const void *input, size_t size, roundie_elf_info_t *out,
@@ -131,13 +216,23 @@ bool roundie_elf_validate_xtensa(const void *input, size_t size, roundie_elf_inf
         const char *name = string(bytes, &names, current.sh_name);
         CHECK(name != NULL, "section-name-bounds");
         if (strcmp(name, ".rep.abi") == 0) {
-            uint32_t words[3];
-            CHECK(current.sh_type == SHT_PROGBITS && current.sh_size == sizeof(words), "ABI-metadata");
-            memcpy(words, bytes + current.sh_offset, sizeof(words));
-            CHECK(words[0] == UINT32_C(0x31504552) &&
-                  (words[1] == REP_ABI_VERSION || words[1] == 2 || words[1] == 3) && words[2] == 12,
-                  "ABI-version");
-            out->abi_version = words[1];
+            CHECK(current.sh_type == SHT_PROGBITS && current.sh_size >= 12 && current.sh_size % 4 == 0,
+                  "ABI-metadata");
+            uint32_t magic = read_u32(bytes + current.sh_offset);
+            uint32_t abi = read_u32(bytes + current.sh_offset + 4);
+            CHECK(magic == UINT32_C(0x31504552) && roundie_elf_abi(abi) != NULL, "ABI-version");
+            if (abi == REP4_ABI) {
+                roundie_elf_manifest_t manifest;
+                if (!roundie_elf_manifest_parse(bytes + current.sh_offset, current.sh_size, &manifest, error)) {
+                    return false;
+                }
+                out->manifest_offset = current.sh_offset;
+                out->manifest_size = current.sh_size;
+            } else {
+                CHECK(current.sh_size == 12, "ABI-metadata");
+                CHECK(read_u32(bytes + current.sh_offset + 8) == 12, "ABI-version");
+            }
+            out->abi_version = abi;
             metadata++;
         }
         for (int j = 0; j < 5; j++) {
@@ -180,6 +275,7 @@ bool roundie_elf_validate_xtensa(const void *input, size_t size, roundie_elf_inf
                   b->address + b->size <= a->address, "overlapping-load-sections");
         }
     }
+    const roundie_elf_abi_t *abi = roundie_elf_abi(out->abi_version);
     bool entry_symbol = false;
     for (unsigned i = 0; i < header.e_shnum; i++) {
         Elf32_Shdr symbols = section(bytes, &header, i);
@@ -204,15 +300,15 @@ bool roundie_elf_validate_xtensa(const void *input, size_t size, roundie_elf_inf
                 }
                 out->imports++;
             }
-            if (strcmp(name, out->abi_version == 1 ? "rep_app_entry" :
-                out->abi_version == 2 ? "rep_app_entry_v2" : "rep_app_entry_v3") == 0) {
+            if (strcmp(name, abi->entry_symbol) == 0) {
                 CHECK(symbol.st_value == header.e_entry && ELF32_ST_TYPE(symbol.st_info) == STT_FUNC &&
                       symbol.st_shndx < header.e_shnum && symbol.st_shndx != SHN_UNDEF, "entry-symbol");
                 entry_symbol = true;
             }
         }
     }
-    CHECK(entry_symbol && out->imports > 0, "missing-entry-or-service-import");
+    /* ABI 1-3 need a service table import; ABI 4 refused every import above. */
+    CHECK(entry_symbol && (abi->imports == NULL || out->imports > 0), "missing-entry-or-service-import");
     for (unsigned i = 0; i < header.e_shnum; i++) {
         Elf32_Shdr relocations = section(bytes, &header, i);
         if (relocations.sh_type != SHT_RELA) {

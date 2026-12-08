@@ -661,7 +661,8 @@ bool roundie_elf_storage_take(void *data, size_t *length)
 
 static uintptr_t resolver(const char *name)
 {
-    if (!roundie_elf_import_allowed(name)) {
+    /* The ABI table's row: ABI 4 binds nothing (docs/device-services.md 3.2). */
+    if (!roundie_elf_import_matches(name, status.abi_version)) {
         ESP_LOGE("elf", "Rejected import: %s", name != NULL ? name : "(null)");
         return 0;
     }
@@ -1163,6 +1164,17 @@ bool roundie_elf_execute(const uint8_t *bytes, size_t size)
     status.code_bytes = info.code_bytes;
     status.data_bytes = info.data_bytes;
     status.abi_version = info.abi_version;
+    /* One start path per ABI; an ABI without one here is refused before
+     * loading, never routed to another ABI's path. */
+    switch (status.abi_version) {
+    case 1:
+    case 2:
+    case 3:
+        break;
+    default:
+        snprintf(status.error, sizeof(status.error), "abi-runtime-unavailable");
+        goto cleanup;
+    }
     if (!roundie_elf_loader_reserve(&status.before, &info)) {
         snprintf(status.error, sizeof(status.error), "executable-memory-reserve");
         goto cleanup;
@@ -1190,7 +1202,7 @@ bool roundie_elf_execute(const uint8_t *bytes, size_t size)
         goto cleanup;
     }
     started = roundie_time_us();
-    if (status.abi_version >= 2) {
+    if (status.abi_version == 2 || status.abi_version == 3) {
         typedef const rep_descriptor_v2_t *(*entry_v2_t)(const rep_api_v2_t *);
         entry_v2_t entry_v2;
         roundie_elf_entry_t loaded = roundie_elf_loader_entry();

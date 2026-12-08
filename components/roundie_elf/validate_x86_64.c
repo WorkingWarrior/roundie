@@ -8,6 +8,7 @@
  * resolvers, IRELATIVE), no TLS, no writable code. Every rejection names its
  * rule. No allocation or execution; input may be unaligned. */
 #include "roundie_elf_validate.h"
+#include "roundie_elf_manifest.h"
 #include <elf.h>
 #include <stdio.h>
 #include <string.h>
@@ -284,11 +285,22 @@ bool roundie_elf_validate_x86_64(const void *input, size_t size, roundie_elf_inf
         CHECK(name != NULL, "section-name-bounds");
         if (strcmp(name, ".rep.abi") == 0) {
             uint32_t words[3];
-            CHECK(current.sh_type == SHT_PROGBITS && current.sh_size == sizeof(words), "ABI-metadata");
+            CHECK(current.sh_type == SHT_PROGBITS && current.sh_size >= sizeof(words) &&
+                  current.sh_size % 4 == 0, "ABI-metadata");
             memcpy(words, image.bytes + current.sh_offset, sizeof(words));
-            CHECK(words[0] == UINT32_C(0x31504552) &&
-                  (words[1] == REP_ABI_VERSION || words[1] == 2 || words[1] == 3) && words[2] == 12,
-                  "ABI-version");
+            CHECK(words[0] == UINT32_C(0x31504552) && roundie_elf_abi(words[1]) != NULL, "ABI-version");
+            if (words[1] == REP4_ABI) {
+                roundie_elf_manifest_t manifest;
+                if (!roundie_elf_manifest_parse(image.bytes + current.sh_offset, (size_t)current.sh_size,
+                                                &manifest, error)) {
+                    return false;
+                }
+                out->manifest_offset = (uint32_t)current.sh_offset;
+                out->manifest_size = (uint32_t)current.sh_size;
+            } else {
+                CHECK(current.sh_size == sizeof(words), "ABI-metadata");
+                CHECK(words[2] == 12, "ABI-version");
+            }
             out->abi_version = words[1];
             metadata++;
         }
@@ -335,8 +347,8 @@ bool roundie_elf_validate_x86_64(const void *input, size_t size, roundie_elf_inf
 
     /* Symbols: imports from the ABI's allowlist; nothing that runs at load. */
     bool entry_symbol = false;
-    const char *entry_name = out->abi_version == 1 ? "rep_app_entry" :
-        out->abi_version == 2 ? "rep_app_entry_v2" : "rep_app_entry_v3";
+    const roundie_elf_abi_t *abi = roundie_elf_abi(out->abi_version);
+    const char *entry_name = abi->entry_symbol;
     const char *strings = (const char *)image.bytes + strings_offset;
     for (uint64_t i = 1; i < symbol_count; i++) {
         Elf64_Sym symbol;
@@ -370,7 +382,8 @@ bool roundie_elf_validate_x86_64(const void *input, size_t size, roundie_elf_inf
     }
     CHECK(header.e_entry != 0 && mapped(&image, header.e_entry, 1, PF_X), "entry-address");
     out->entry = (uint32_t)header.e_entry;
-    CHECK(entry_symbol && out->imports > 0, "missing-entry-or-service-import");
+    /* ABI 1-3 need a service table import; ABI 4 refused every import above. */
+    CHECK(entry_symbol && (abi->imports == NULL || out->imports > 0), "missing-entry-or-service-import");
     for (unsigned i = 0; i < image.load_count; i++) {
         if ((image.loads[i].p_flags & PF_X) != 0) {
             out->sections[0] = (roundie_elf_section_t){(uint32_t)image.loads[i].p_vaddr,

@@ -122,6 +122,20 @@ relocation types the loader supports. Today's v1–v3 examples link with
 `-nostdlib`, so compiler helpers appear as imports and are refused
 (`tests/elf_compat_probe.c`); ABI 4 applications link those helpers statically.
 
+**Linking libgcc (VERIFIED 2026-12-08, GNU ld 2.45 of `esp-15.2.0_20251204`).**
+A `-shared` Xtensa link that pulls a libgcc member such as `_udivdi3.o`
+aborts inside ld ("double free or corruption"); discarding `.eh_frame` with a
+linker script fails instead with an internal error in
+`elf_xtensa_finish_dynamic_sections`. The member's `.eh_frame` triggers it
+(removing that section from the extracted object makes the link succeed).
+The build recipe in `examples/rep4_probe_elf/CMakeLists.txt` therefore links
+in three steps: a partial link (`-r`) of the application objects with
+`-lgcc`, removal of `.eh_frame` (ABI 4 has no unwinding), then the `-shared`
+link. The result has zero undefined symbols, `__udivdi3` as a local symbol
+and only `R_XTENSA_RELATIVE` relocations. This is a toolchain workaround,
+not an ABI rule; the SDK build (E4) adopts it until a fixed toolchain is
+pinned.
+
 This replaces, for ABI 4, the roadmap EABI decision "verified imports declare
 SDK use". Use is declared in the manifest instead (§3.5), and the checks at
 install, launch and call keep the same strength (none of them is isolation, §7).
@@ -179,6 +193,16 @@ uses:     list of (service, major, min_minor)                optional use
 permissions: bitmask (MIC, NETWORK, REMOVABLE_STORAGE)       consent, §7.3
 ```
 
+- **Where (architectural decision, 2026-12-08, reversible until the freeze).**
+  The declarations live in the ELF's `.rep.abi` section, whose layout is
+  `rep4_manifest_header_t` followed by `count` `rep4_service_decl_t`
+  (`include/rep/rep4.h`, macro `REP4_MANIFEST`). The ELF is therefore
+  self-describing: the validator checks the structure (magic, ABI 4, exact
+  size, count 1..32, strictly ascending services, known permission and flag
+  bits, zero reserved fields, no feature bits on optional use, a required
+  `core` declaration first) wherever an ELF is validated, and RPK2 copies the
+  same record instead of defining a second format. Whether the device meets
+  each requirement is a launch check, not a structural one.
 - Manager refuses transfer when a `requires` entry cannot be met on the
   device; firmware checks again at install and at launch.
 - `service_get` for a service in neither list returns `REP_ERR_DENIED`
@@ -1019,11 +1043,11 @@ app + EXIT during a request (detached), storage write + USB storage mode
 
 | # | Test | Kind | Status |
 |---|---|---|---|
-| T1 | Layout of every data struct identical on xtensa-esp32s3 (gcc), riscv32 ilp32 and ilp32f (gcc), x86-64 and i386 (gcc), AArch64, Armv7E-M and RV32 (clang); native tables match per pointer width | compile-only, `tests/abi4/check_abi4_layout.py` | **VERIFIED** for the foundation draft (8/8 targets; a mutation with a misplaced `uint64_t` fails on all targets) |
-| T2 | Header matrix C11/C17/C23, C++17/C++20 with gcc, clang, g++, clang++, `-Wall -Wextra -pedantic -Werror` | compile-only, same script | **VERIFIED** for the draft (10/10) |
-| T3 | Every public ABI 4 header added to T1/T2, with a golden layout manifest diffed in CI | compile-only | SPECIFIED, to do with the headers |
+| T1 | Layout of every data struct identical on xtensa-esp32s3 (gcc), riscv32 ilp32 and ilp32f (gcc), x86-64 and i386 (gcc), AArch64, Armv7E-M and RV32 (clang); native tables match per pointer width | compile-only, `tests/abi4/check_abi4_layout.py` | **VERIFIED** for `include/rep/rep4.h` (8/8 targets; a mutation with a misplaced `uint64_t` fails on all targets) |
+| T2 | Header matrix C11/C17/C23, C++17/C++20 with gcc, clang, g++, clang++, `-Wall -Wextra -pedantic -Werror` | compile-only, same script | **VERIFIED** for `include/rep/rep4.h` (10/10) |
+| T3 | Every public ABI 4 header added to T1/T2, with a golden layout manifest diffed in CI | compile-only | **VERIFIED** for `include/rep/rep4.h` (golden `EXPECTED_DATA` in `check_abi4_layout.py`, run by `tests/test_abi4_layout.py`) |
 | T4 | Struct extension: smaller, larger (zero tail), larger (non-zero tail), non-zero reserved, unknown input flags | host unit test | SPECIFIED |
-| T5 | Loader: ABI 4 ELF with any undefined symbol refused; ABI 4 metadata refused by firmware without ABI 4 (not routed to v3); v1–v3 example apps unchanged | host + target | SPECIFIED |
+| T5 | Loader: ABI 4 ELF with any undefined symbol refused; ABI 4 metadata refused by firmware without ABI 4 (not routed to v3); v1–v3 example apps unchanged | host + target | **VERIFIED on host and by target compilation** (`tests/test_abi4_loader.py`, `tests/test_rep4_manifest.c`): `examples/rep4_probe_elf` built with Xtensa GCC 15.2.0 is accepted with 0 imports and `__udivdi3` linked in; variants with a firmware import, an ABI 3 table import, ABI 5 metadata and a manifest without core are refused, by the Xtensa and the x86-64 validator; the validator of `dce62ad` refuses the probe (`ABI-metadata`); v1–v3 host suites unchanged. The manager refuses ABI 4 before loading (`abi-runtime-unavailable`) until the core v1 runtime lands. Running v1–v3 examples on the board: PENDING (F7) |
 | T6 | Handles: stale after close, after revoke, after instance restart; forged values; idempotent release; generation retirement | host unit test | SPECIFIED |
 | T7 | Teardown order and linearization: completion vs STOP race, cancel vs complete, revoke during a callback, detached write finishing after unload | host (fake workers) + target | SPECIFIED |
 | T8 | Event classes: FIFO overflow drops only stream events; completions and terminal notices exactly once; order by sequence | host | SPECIFIED |
@@ -1035,8 +1059,8 @@ app + EXIT during a request (detached), storage write + USB storage mode
 
 | # | Condition | Status |
 |---|---|---|
-| F1 | Foundation types (§4, §9.1, `core` v1) reviewed and published as headers passing T1–T3 | BLOCKED: headers not written (draft only) |
-| F2 | Loader dispatch table, zero-import validator for ABI 4, negative tests T5 | BLOCKED |
+| F1 | Foundation types (§4, §9.1, `core` v1) reviewed and published as headers passing T1–T3 | **MET** (`include/rep/rep4.h`, `dce62ad`; T1–T3 verified) |
+| F2 | Loader dispatch table, zero-import validator for ABI 4, negative tests T5 | **MET on host and in target compilation** (T5); board part in F7 |
 | F3 | Handle scheme, tombstones and idempotent release (T6) implemented in the runtime | BLOCKED |
 | F4 | Teardown aligned with §8.4, including UNLOAD_BLOCKED and detached operations (T7) | BLOCKED |
 | F5 | Event classes and dispatcher (T8) implemented: reserved terminal records outside the FIFO, wake-on-post, revoked-not-stale handles; suspend no longer discards completions or terminal notices | BLOCKED |

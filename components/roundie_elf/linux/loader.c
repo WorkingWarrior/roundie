@@ -155,14 +155,6 @@ static bool verify_bindings(const uint8_t *image, roundie_elf_resolver_t resolve
         bindings_match(plt, values[DT_PLTRELSZ] / sizeof(Elf64_Rela), symbols, strings, resolver);
 }
 
-static const char *entry_name(uint32_t abi_version)
-{
-    if (abi_version == 1) {
-        return "rep_app_entry";
-    }
-    return abi_version == 2 ? "rep_app_entry_v2" : "rep_app_entry_v3";
-}
-
 int roundie_elf_loader_relocate(const uint8_t *bytes, size_t size, roundie_elf_resolver_t resolver)
 {
     file = memfd_create("rep-app", MFD_CLOEXEC | MFD_ALLOW_SEALING);
@@ -231,7 +223,8 @@ int roundie_elf_loader_relocate(const uint8_t *bytes, size_t size, roundie_elf_r
         goto done;
     }
     entry_address = base + header->e_entry;
-    void *named = dlsym(handle, entry_name(info.abi_version));
+    /* Validated above, so the ABI has a row. */
+    void *named = dlsym(handle, roundie_elf_abi(info.abi_version)->entry_symbol);
     if (named == NULL || (uintptr_t)named != entry_address) {
         result = LOADER_ENTRY;
         goto done;
