@@ -1,0 +1,318 @@
+/* ABI 4 event dispatcher (components/roundie_elf/rep4_events.c), conformance
+ * test T8 of docs/device-services.md section 16: stream overflow drops only
+ * stream events, oldest first, and reports the loss; terminal notices and
+ * completions are delivered exactly once; state updates coalesce; delivery
+ * follows sequence order; suspend/resume; purge; reset at stop.
+ * Host unit test under ASan/UBSan. */
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+#include "../components/roundie_elf/rep4_events.h"
+
+static rep4_event_queue_t queue;
+
+static rep_event_v4_t event(uint16_t kind, rep_handle_t handle, uint32_t value)
+{
+    rep_event_v4_t result;
+    memset(&result, 0, sizeof(result));
+    result.kind = kind;
+    result.handle = handle;
+    result.payload_length = sizeof(value);
+    memcpy(result.data, &value, sizeof(value));
+    return result;
+}
+
+static uint32_t value_of(const rep_event_v4_t *delivered)
+{
+    uint32_t value = 0;
+    memcpy(&value, delivered->data, sizeof(value));
+    return value;
+}
+
+static rep_event_v4_t take(void)
+{
+    rep_event_v4_t delivered;
+    assert(rep4_events_next(&queue, &delivered));
+    return delivered;
+}
+
+static void post_stream(rep_handle_t handle, uint32_t value)
+{
+    rep_event_v4_t posted = event(1, handle, value);
+    assert(rep4_events_post_stream(&queue, &posted) == REP_OK);
+}
+
+static uint32_t reserve(rep4_record_class_t record_class)
+{
+    uint32_t index = REP4_EVENT_RECORDS;
+    assert(rep4_events_reserve(&queue, record_class, &index) == REP_OK);
+    assert(index < REP4_EVENT_RECORDS);
+    return index;
+}
+
+static void assert_empty(void)
+{
+    rep_event_v4_t delivered;
+    assert(!rep4_events_pending(&queue));
+    assert(!rep4_events_next(&queue, &delivered));
+}
+
+static void test_stream_overflow(void)
+{
+    rep4_events_init(&queue);
+    uint32_t total = REP4_EVENT_STREAM_CAPACITY + 5U;
+    for (uint32_t i = 0; i < total; i++) {
+        post_stream(7, i);
+    }
+    /* The oldest five were dropped; the first delivery reports them. */
+    rep_event_v4_t first = take();
+    assert(value_of(&first) == 5);
+    assert((first.flags & REP_EVENT_F_DROPPED) != 0 && first.dropped == 5);
+    for (uint32_t i = 6; i < total; i++) {
+        rep_event_v4_t next = take();
+        assert(value_of(&next) == i);
+        assert((next.flags & REP_EVENT_F_DROPPED) == 0 && next.dropped == 0);
+    }
+    assert_empty();
+    assert(queue.total_dropped == 5);
+}
+
+/* A full stream never displaces a reserved notice, and the count of lost
+ * stream events goes to the next stream event, not to the notice. */
+static void test_overflow_spares_reserved(void)
+{
+    rep4_events_init(&queue);
+    uint32_t terminal = reserve(REP4_RECORD_TERMINAL);
+    uint32_t state = reserve(REP4_RECORD_STATE);
+    rep_event_v4_t notice = event(2, 0, 100);
+    assert(rep4_events_post_terminal(&queue, terminal, &notice) == REP_OK);
+    rep_event_v4_t tick = event(3, 0, 200);
+    assert(rep4_events_post_state(&queue, state, &tick) == REP_OK);
+    for (uint32_t i = 0; i < 3U * REP4_EVENT_STREAM_CAPACITY; i++) {
+        post_stream(9, i);
+    }
+    rep_event_v4_t delivered = take();
+    assert(delivered.kind == 2 && value_of(&delivered) == 100);
+    assert(delivered.flags == REP_EVENT_F_GUARANTEED && delivered.dropped == 0);
+    delivered = take();
+    assert(delivered.kind == 3 && value_of(&delivered) == 200 && delivered.flags == 0);
+    delivered = take();
+    assert(delivered.kind == 1 && value_of(&delivered) == 2U * REP4_EVENT_STREAM_CAPACITY);
+    assert(delivered.dropped == 2U * REP4_EVENT_STREAM_CAPACITY);
+    for (uint32_t i = 1; i < REP4_EVENT_STREAM_CAPACITY; i++) {
+        (void)take();
+    }
+    assert_empty();
+}
+
+static void test_terminal_exactly_once(void)
+{
+    rep4_events_init(&queue);
+    uint32_t index = reserve(REP4_RECORD_TERMINAL);
+    rep_event_v4_t completion = event(4, 0x10000001, 1);
+    assert(rep4_events_post_terminal(&queue, index, &completion) == REP_OK);
+    /* A second post through the same reservation is refused. */
+    assert(rep4_events_post_terminal(&queue, index, &completion) == REP_ERR_INVALID);
+    rep_event_v4_t delivered = take();
+    assert(delivered.kind == 4 && (delivered.flags & REP_EVENT_F_GUARANTEED) != 0);
+    assert_empty();
+    assert(rep4_events_post_terminal(&queue, index, &completion) == REP_ERR_INVALID);
+    assert_empty();
+    /* The wrong class, a free record and a long payload are refused. */
+    assert(rep4_events_post_state(&queue, index, &completion) == REP_ERR_INVALID);
+    rep4_events_release(&queue, index);
+    assert(rep4_events_post_terminal(&queue, index, &completion) == REP_ERR_INVALID);
+    uint32_t other = reserve(REP4_RECORD_TERMINAL);
+    completion.payload_length = REP_EVENT_DATA_SIZE + 1U;
+    assert(rep4_events_post_terminal(&queue, other, &completion) == REP_ERR_INVALID);
+    assert(rep4_events_post_stream(&queue, &completion) == REP_ERR_INVALID);
+    assert(rep4_events_post_terminal(&queue, REP4_EVENT_RECORDS, &completion) == REP_ERR_INVALID);
+    assert_empty();
+}
+
+/* A terminal notice is the handle's last event: its pending stream events
+ * are purged, others are kept, and the purge is not reported as a loss. */
+static void test_terminal_purges_handle(void)
+{
+    rep4_events_init(&queue);
+    uint32_t index = reserve(REP4_RECORD_TERMINAL);
+    post_stream(0x20, 1);
+    post_stream(0x21, 2);
+    post_stream(0x20, 3);
+    rep_event_v4_t notice = event(5, 0x20, 9);
+    notice.flags = REP_EVENT_F_TERMINAL;
+    assert(rep4_events_post_terminal(&queue, index, &notice) == REP_OK);
+    post_stream(0x21, 4);
+    rep_event_v4_t delivered = take();
+    assert(delivered.handle == 0x21 && value_of(&delivered) == 2 && delivered.dropped == 0);
+    delivered = take();
+    assert(delivered.kind == 5 && delivered.flags == (REP_EVENT_F_TERMINAL | REP_EVENT_F_GUARANTEED));
+    delivered = take();
+    assert(delivered.handle == 0x21 && value_of(&delivered) == 4 && delivered.dropped == 0);
+    assert_empty();
+}
+
+static void test_state_coalescing(void)
+{
+    rep4_events_init(&queue);
+    uint32_t index = reserve(REP4_RECORD_STATE);
+    post_stream(1, 10);
+    rep_event_v4_t update = event(6, 0, 1);
+    assert(rep4_events_post_state(&queue, index, &update) == REP_OK);
+    post_stream(1, 11);
+    update = event(6, 0, 2);
+    assert(rep4_events_post_state(&queue, index, &update) == REP_OK);
+    post_stream(1, 12);
+    /* The coalesced record moves to its newest update's position. */
+    rep_event_v4_t delivered = take();
+    assert(delivered.kind == 1 && value_of(&delivered) == 10);
+    delivered = take();
+    assert(delivered.kind == 1 && value_of(&delivered) == 11);
+    delivered = take();
+    assert(delivered.kind == 6 && value_of(&delivered) == 2 && delivered.flags == REP_EVENT_F_COALESCED);
+    delivered = take();
+    assert(delivered.kind == 1 && value_of(&delivered) == 12);
+    assert_empty();
+    /* Delivered: the next update is not coalesced. */
+    update = event(6, 0, 3);
+    assert(rep4_events_post_state(&queue, index, &update) == REP_OK);
+    delivered = take();
+    assert(value_of(&delivered) == 3 && delivered.flags == 0);
+    assert(queue.total_coalesced == 1);
+    /* Release discards a pending update. */
+    assert(rep4_events_post_state(&queue, index, &update) == REP_OK);
+    rep4_events_release(&queue, index);
+    assert_empty();
+    assert(rep4_events_post_state(&queue, index, &update) == REP_ERR_INVALID);
+}
+
+static void test_reservation_limit(void)
+{
+    rep4_events_init(&queue);
+    uint32_t indexes[REP4_EVENT_RECORDS];
+    for (uint32_t i = 0; i < REP4_EVENT_RECORDS; i++) {
+        indexes[i] = reserve(i % 2U == 0 ? REP4_RECORD_TERMINAL : REP4_RECORD_STATE);
+    }
+    uint32_t index = 0;
+    assert(rep4_events_reserve(&queue, REP4_RECORD_STATE, &index) == REP_ERR_LIMIT);
+    assert(rep4_events_reserve(&queue, (rep4_record_class_t)0, &index) == REP_ERR_INVALID);
+    /* A delivered terminal record stays reserved until released. */
+    rep_event_v4_t notice = event(2, 0, 0);
+    assert(rep4_events_post_terminal(&queue, indexes[0], &notice) == REP_OK);
+    (void)take();
+    assert(rep4_events_reserve(&queue, REP4_RECORD_STATE, &index) == REP_ERR_LIMIT);
+    rep4_events_release(&queue, indexes[0]);
+    assert(reserve(REP4_RECORD_STATE) == indexes[0]);
+}
+
+static void test_suspend_resume(void)
+{
+    rep4_events_init(&queue);
+    uint32_t terminal = reserve(REP4_RECORD_TERMINAL);
+    uint32_t state = reserve(REP4_RECORD_STATE);
+    uint32_t quiet = reserve(REP4_RECORD_STATE);
+    post_stream(1, 1);
+    post_stream(1, 2);
+    rep_event_v4_t update = event(6, 0, 1);
+    assert(rep4_events_post_state(&queue, state, &update) == REP_OK);
+    rep4_events_suspend(&queue);
+    /* Nothing is delivered while suspended. */
+    assert_empty();
+    post_stream(1, 3);
+    update = event(6, 0, 2);
+    assert(rep4_events_post_state(&queue, state, &update) == REP_OK);
+    rep_event_v4_t notice = event(2, 0, 7);
+    assert(rep4_events_post_terminal(&queue, terminal, &notice) == REP_OK);
+    assert_empty();
+    rep4_events_resume(&queue);
+    rep_event_v4_t delivered = take();
+    assert(delivered.kind == 6 && value_of(&delivered) == 2);
+    assert(delivered.flags == (REP_EVENT_F_COALESCED | REP_EVENT_F_GAP));
+    delivered = take();
+    assert(delivered.kind == 2 && delivered.flags == (REP_EVENT_F_GUARANTEED | REP_EVENT_F_GAP));
+    assert_empty();
+    /* The next stream event reports the pause and the three lost events. */
+    post_stream(1, 4);
+    update = event(6, 0, 3);
+    assert(rep4_events_post_state(&queue, quiet, &update) == REP_OK);
+    delivered = take();
+    assert(value_of(&delivered) == 4 && delivered.dropped == 3);
+    assert(delivered.flags == (REP_EVENT_F_DROPPED | REP_EVENT_F_GAP));
+    delivered = take();
+    assert(delivered.kind == 6 && delivered.flags == 0);
+    post_stream(1, 5);
+    delivered = take();
+    assert(delivered.flags == 0 && delivered.dropped == 0);
+    assert_empty();
+    /* Resume without suspend changes nothing. */
+    rep4_events_resume(&queue);
+    post_stream(1, 6);
+    delivered = take();
+    assert(delivered.flags == 0);
+    /* An update coalesced after resume keeps the gap of the one it replaced. */
+    update = event(6, 0, 4);
+    assert(rep4_events_post_state(&queue, state, &update) == REP_OK);
+    rep4_events_suspend(&queue);
+    rep4_events_resume(&queue);
+    update = event(6, 0, 5);
+    assert(rep4_events_post_state(&queue, state, &update) == REP_OK);
+    delivered = take();
+    assert(value_of(&delivered) == 5);
+    assert(delivered.flags == (REP_EVENT_F_COALESCED | REP_EVENT_F_GAP));
+}
+
+static void test_reset_at_stop(void)
+{
+    rep4_events_init(&queue);
+    uint32_t index = reserve(REP4_RECORD_TERMINAL);
+    rep_event_v4_t notice = event(2, 0, 0);
+    assert(rep4_events_post_terminal(&queue, index, &notice) == REP_OK);
+    post_stream(1, 1);
+    rep4_events_suspend(&queue);
+    uint32_t sequence = queue.next_sequence;
+    rep4_events_reset(&queue);
+    assert(!queue.suspended && queue.next_sequence == sequence && queue.dropped == 0);
+    assert_empty();
+    assert(rep4_events_post_terminal(&queue, index, &notice) == REP_ERR_INVALID);
+    for (uint32_t i = 0; i < REP4_EVENT_RECORDS; i++) {
+        (void)reserve(REP4_RECORD_STATE);
+    }
+}
+
+/* Delivery order across classes is production order, also when the
+ * sequence counter wraps. */
+static void test_order_across_wrap(void)
+{
+    rep4_events_init(&queue);
+    queue.next_sequence = UINT32_MAX - 3U;
+    uint32_t terminal = reserve(REP4_RECORD_TERMINAL);
+    uint32_t state = reserve(REP4_RECORD_STATE);
+    post_stream(1, 0);
+    rep_event_v4_t update = event(6, 0, 1);
+    assert(rep4_events_post_state(&queue, state, &update) == REP_OK);
+    post_stream(1, 2);
+    rep_event_v4_t notice = event(2, 0, 3);
+    assert(rep4_events_post_terminal(&queue, terminal, &notice) == REP_OK);
+    post_stream(1, 4);
+    post_stream(1, 5);
+    for (uint32_t expected = 0; expected <= 5; expected++) {
+        rep_event_v4_t delivered = take();
+        assert(value_of(&delivered) == expected);
+    }
+    assert_empty();
+}
+
+int main(void)
+{
+    test_stream_overflow();
+    test_overflow_spares_reserved();
+    test_terminal_exactly_once();
+    test_terminal_purges_handle();
+    test_state_coalescing();
+    test_reservation_limit();
+    test_suspend_resume();
+    test_reset_at_stop();
+    test_order_across_wrap();
+    puts("rep4 events: OK");
+    return 0;
+}

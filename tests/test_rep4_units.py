@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 UNITS = {
     "handles": ("tests/test_rep4_handles.c", "components/roundie_elf/rep4_handles.c"),
     "struct": ("tests/test_rep4_struct.c", "components/roundie_elf/rep4_struct.c"),
+    "events": ("tests/test_rep4_events.c", "components/roundie_elf/rep4_events.c"),
 }
 
 
@@ -31,6 +32,9 @@ class Rep4UnitTests(unittest.TestCase):
 
     def test_struct(self):
         self.run_unit("struct")
+
+    def test_events(self):
+        self.run_unit("events")
 
 
 if __name__ == "__main__":

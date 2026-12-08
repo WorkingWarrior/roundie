@@ -630,7 +630,8 @@ typedef struct {
     uint32_t payload_length; /* 0..24 */
     uint64_t monotonic_us;   /* when the reported state held */
     int32_t status;          /* final status or reason */
-    uint32_t dropped;        /* with F_DROPPED: events lost since last delivery */
+    uint32_t dropped;        /* with F_DROPPED: stream events lost since the
+                                previous stream event delivered */
     uint8_t data[24];        /* per-kind data struct */
 } rep_event_v4_t;            /* 64 B */
 ```
@@ -643,15 +644,33 @@ The event pointer is valid only during `on_event`.
 | Class | Storage | Guarantee while RUNNING | Overflow |
 |---|---|---|---|
 | **Lifecycle** | runtime control path | always delivered as callbacks | cannot overflow |
-| **Terminal notices** (`REVOKED`, `EXPIRED`, session `COMPLETED`) | flag in the handle's tombstone | exactly once | cannot overflow: one per handle, bounded by `max_handles` |
-| **Completions** | operation table | exactly once | cannot overflow: bounded by `max_operations` |
-| **State** (battery, display state, time change, service state, timer ticks) | dirty flag per source | latest value, `F_COALESCED` | cannot overflow: one per source |
-| **Stream** (motion samples, input moves, audio levels) | per-instance FIFO | best effort | drop oldest, `F_DROPPED` and `dropped` on the next event of that source |
+| **Terminal notices** (`REVOKED`, `EXPIRED`, session `COMPLETED`) | terminal record reserved at admission | exactly once | cannot overflow: one record per handle |
+| **Completions** | terminal record reserved at admission | exactly once | cannot overflow: bounded by `max_operations` |
+| **State** (battery, display state, time change, service state, timer ticks) | state record per source | latest value, `F_COALESCED` | cannot overflow: one per source |
+| **Stream** (motion samples, input moves, audio levels) | per-instance FIFO | best effort | drop oldest; `F_DROPPED` and `dropped` on the next stream event delivered |
 
 Input `DOWN`/`UP`/`CANCEL` are terminal-or-state records of a gesture table, so
 a gesture always ends with `UP` or `CANCEL` (roadmap E2).
 
 The FIFO holds only stream events. Its capacity is `limits.event_queue_capacity`.
+Terminal and state records together are bounded by `max_operations`.
+
+`dropped` counts per instance FIFO, not per source: it is the number of stream
+events lost (overflow, or discarded at suspend) since the previous stream event
+was delivered, and it is attached to the next stream event delivered, whatever
+its source. A per-source count would need storage per source in a FIFO that
+has none; an application that needs per-source loss uses `read_batch` rings.
+Purging a handle's stream events when it closes or becomes terminal is not a
+loss and is not counted.
+
+**Suspend and resume.** At suspend, delivery pauses; the FIFO is discarded and
+counted in `dropped`; stream events posted while suspended are counted too.
+Terminal and state records keep what they hold, and state records keep
+coalescing. At resume, every record still pending and the next stream event
+carry `F_GAP`. At stop the dispatcher forgets every record and stream event.
+
+Implementation: `components/roundie_elf/rep4_events.c` (pure, under the
+runtime lock), verified by T8 on host (§16); not yet wired into the runtime.
 
 ### 9.3 Order (SPECIFIED)
 
@@ -1055,7 +1074,7 @@ app + EXIT during a request (detached), storage write + USB storage mode
 | T5 | Loader: ABI 4 ELF with any undefined symbol refused; ABI 4 metadata refused by firmware without ABI 4 (not routed to v3); v1–v3 example apps unchanged | host + target | **VERIFIED on host and by target compilation** (`tests/test_abi4_loader.py`, `tests/test_rep4_manifest.c`): `examples/rep4_probe_elf` built with Xtensa GCC 15.2.0 is accepted with 0 imports and `__udivdi3` linked in; variants with a firmware import, an ABI 3 table import, ABI 5 metadata and a manifest without core are refused, by the Xtensa and the x86-64 validator; the validator of `dce62ad` refuses the probe (`ABI-metadata`); v1–v3 host suites unchanged. The manager refuses ABI 4 before loading (`abi-runtime-unavailable`) until the core v1 runtime lands. Running v1–v3 examples on the board: PENDING (F7) |
 | T6 | Handles: stale after close, after revoke, after instance restart; forged values; idempotent release; generation retirement | host unit test | **VERIFIED** for the handle table (`tests/test_rep4_handles.c`: every single-bit forgery, 2·10⁶ random values, a full 2²⁰-generation cycle without a repeat, then retirement) |
 | T7 | Teardown order and linearization: completion vs STOP race, cancel vs complete, revoke during a callback, detached write finishing after unload | host (fake workers) + target | SPECIFIED |
-| T8 | Event classes: FIFO overflow drops only stream events; completions and terminal notices exactly once; order by sequence | host | SPECIFIED |
+| T8 | Event classes: FIFO overflow drops only stream events; completions and terminal notices exactly once; order by sequence | host | VERIFIED on host (`tests/test_rep4_events.c`, c11 and c2x, ASan/UBSan, mutation-checked); runtime wiring PENDING |
 | T9 | No foreign access: workers and GUI never dereference application ranges (instrumented build asserting addresses) | target | SPECIFIED |
 | T10 | Lease caps, expiry, user override, low battery | host + device | SPECIFIED / PENDING thresholds |
 | T11 | Call-site checks on Xtensa and RISC-V: `uint64_t` out-parameters and status returns through function pointers between separately compiled objects | target toolchains, executed on board or simulator | PENDING (no RISC-V board) |
@@ -1068,7 +1087,7 @@ app + EXIT during a request (detached), storage write + USB storage mode
 | F2 | Loader dispatch table, zero-import validator for ABI 4, negative tests T5 | **MET on host and in target compilation** (T5); board part in F7 |
 | F3 | Handle scheme, tombstones and idempotent release (T6) implemented in the runtime | PARTIAL: table implemented and T6 verified on host; wiring into the manager comes with core v1 |
 | F4 | Teardown aligned with §8.4, including UNLOAD_BLOCKED and detached operations (T7) | BLOCKED |
-| F5 | Event classes and dispatcher (T8) implemented: reserved terminal records outside the FIFO, wake-on-post, revoked-not-stale handles; suspend no longer discards completions or terminal notices | BLOCKED |
+| F5 | Event classes and dispatcher (T8) implemented: reserved terminal records outside the FIFO, wake-on-post, revoked-not-stale handles; suspend no longer discards completions or terminal notices | PARTIAL: dispatcher implemented and T8 verified on host; revoked-not-stale in the handle table (T6); wake-on-post and runtime wiring come with core v1 |
 | F6 | RPK2 `requires`/`uses`/`permissions` fields and checks at install and launch | BLOCKED (part of EABI) |
 | F7 | One device run of the EABI gate on both boards with an ABI 4 stopwatch and sound app | PENDING |
 | F8 | Measured values for §9.5 limits on both boards | PENDING (values may change later; only the fields freeze) |
