@@ -27,6 +27,11 @@ class ElfTests(unittest.TestCase):
             subprocess.run(["cmake", "-S", str(ROOT / "examples/event_elf"), "-B", event], env=env, check=True, capture_output=True)
             subprocess.run(["cmake", "--build", event], env=env, check=True, capture_output=True)
             self.assertEqual(roundie_elf.inspect(Path(event) / "event.app.elf")["abi"], 2)
+            probe = str(Path(temporary) / "probe")
+            subprocess.run(["cmake", "-S", str(ROOT / "examples/rep4_probe_elf"), "-B", probe,
+                            "-DREP4_TEST_VARIANT=0"], env=env, check=True, capture_output=True)
+            subprocess.run(["cmake", "--build", probe], env=env, check=True, capture_output=True)
+            self.assertEqual(roundie_elf.inspect(Path(probe) / "probe.app.elf")["abi"], 4)
             executable = str(Path(temporary) / "tests")
             subprocess.run(["cc", "-std=gnu2x", "-Wall", "-Wextra", "-Werror", "-g",
                             "-fsanitize=address,undefined", "-pthread",
@@ -38,7 +43,8 @@ class ElfTests(unittest.TestCase):
                             "-I" + str(ROOT / "components/roundie_audio/include"),
                             str(ROOT / "tests/test_elf.c"), str(ROOT / "components/roundie_elf/validate.c"),
                             "-o", executable], check=True)
-            subprocess.run([executable, str(Path(example) / "hello.app.elf"), str(Path(event) / "event.app.elf")], check=True, timeout=20)
+            subprocess.run([executable, str(Path(example) / "hello.app.elf"), str(Path(event) / "event.app.elf"),
+                            str(Path(probe) / "probe.app.elf")], check=True, timeout=20)
             staging = str(Path(temporary) / "staging")
             staging_command = ["cc", "-std=gnu2x", "-Wall", "-Wextra", "-Werror", "-g",
                             "-fsanitize=address,undefined", "-ffunction-sections", "-Wl,--gc-sections",

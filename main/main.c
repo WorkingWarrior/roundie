@@ -1191,6 +1191,7 @@ void app_main(void)
     roundie_boot_history_record(nvs_error == ESP_OK);
     roundie_local_time_init(nvs_error == ESP_OK, roundie_wall_clock_valid);
     roundie_elf_set_clock_source(roundie_local_time_now);
+    roundie_elf_set_firmware_version(esp_app_get_description()->version);
     roundie_boot_status_t boot;
     roundie_boot_status(&boot);
     ESP_LOGI(TAG, "BootGuard reset=%lu retained=%u failures=%lu safe=%u reason=%s trial=%u fault_remaining=%lu",

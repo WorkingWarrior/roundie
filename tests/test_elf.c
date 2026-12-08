@@ -9,6 +9,10 @@
 /* Compile actual manager, including private ownership checks, with a mocked
  * IDF/loader backend. No Xtensa code is executed on the host. */
 #include "../components/roundie_elf/manager.c"
+#include "../components/roundie_elf/rep4_core.c"
+#include "../components/roundie_elf/rep4_events.c"
+#include "../components/roundie_elf/rep4_handles.c"
+#include "../components/roundie_elf/rep4_struct.c"
 #include "../components/roundie_elf/executor.c"
 #include "../components/roundie_elf/idf/loader.c"
 #include "../components/roundie_elf/crash.c"
@@ -342,15 +346,237 @@ static const rep_descriptor_v2_t *runtime_entry(const rep_api_v2_t *table)
     return &runtime_descriptor;
 }
 
+/* ABI 4 host application driving the manager's core v1 table. abi4_mode:
+ * 0 full lifecycle, 1 init fails after allocating, 2 descriptor size wrong,
+ * 3 handles of the previous instance are stale and on_event fails. The data
+ * section is abi4_data; locals are on the executor stack and rejected. */
+static unsigned abi4_mode;
+static const rep_core_v1_t *abi4_core;
+static unsigned abi4_calls[7]; /* init start event suspend resume stop destroy */
+static rep_handle_t abi4_previous[2];
+static struct {
+    const void *table;
+    rep_service_info_t info;
+    rep_limits_t limits;
+    rep_system_info_t system;
+    rep_handle_status_t handle;
+    uint64_t now;
+    void *memory;
+    void *kept;
+    rep_handle_t timers[6];
+    rep_event_v4_t events[8];
+    uint32_t event_count;
+    uint32_t words[4];
+    char text[8];
+} abi4_data;
+
+static int32_t abi4_init(const rep_context_v4_t *context)
+{
+    const rep_core_v1_t *core = abi4_core;
+    uint32_t id = context->instance;
+    abi4_calls[0]++;
+    assert(context->abi == REP4_ABI && context->struct_size == sizeof(*context));
+    if (abi4_mode == 1) {
+        assert(core->alloc(id, 32, &abi4_data.kept) == REP_OK);
+        return -5; /* destroy runs; the system frees the allocation */
+    }
+    if (abi4_mode == 3) {
+        assert(core->handle_close(id, abi4_previous[0]) == REP_ERR_STALE);
+        abi4_data.handle.struct_size = sizeof(abi4_data.handle);
+        assert(core->handle_status(id, abi4_previous[1], &abi4_data.handle) == REP_ERR_STALE);
+        return REP_OK;
+    }
+    /* Caller and pointer rules (section 4.4). */
+    const void *local = NULL;
+    char local_text[4] = {'a', 'b', 'c', 'd'};
+    assert(core->service_get(id + 1, REP_SVC_CORE, 1, 0, &abi4_data.table) == REP_ERR_INVALID);
+    assert(core->service_get(id, REP_SVC_CORE, 1, 0, &local) == REP_ERR_INVALID && local == NULL);
+    assert(core->service_get(id, REP_SVC_CORE, 1, 0, NULL) == REP_ERR_INVALID);
+    assert(core->service_get(id, REP_SVC_CORE, 1, 0,
+                             (const void **)(void *)((char *)abi4_data.words + 2)) == REP_ERR_INVALID);
+    /* Access (section 3.3): the core table is the only contract implemented. */
+    assert(core->service_get(id, REP_SVC_CORE, 1, 0, &abi4_data.table) == REP_OK);
+    assert(abi4_data.table == core);
+    assert(core->service_get(id, REP_SVC_CORE, 2, 0, &abi4_data.table) == REP_ERR_UNSUPPORTED);
+    assert(abi4_data.table == NULL);
+    assert(core->service_get(id, REP_SVC_CORE, 1, 1, &abi4_data.table) == REP_ERR_UNSUPPORTED);
+    assert(core->service_get(id, REP_SVC_TIME, 1, 0, &abi4_data.table) == REP_ERR_UNSUPPORTED);
+    abi4_data.info.struct_size = sizeof(abi4_data.info);
+    assert(core->service_info(id, REP_SVC_CORE, &abi4_data.info) == REP_OK);
+    assert(abi4_data.info.state == REP_SVC_PRESENT && abi4_data.info.major_max == 1);
+    abi4_data.limits.struct_size = sizeof(abi4_data.limits);
+    assert(core->limits(id, &abi4_data.limits) == REP_OK);
+    assert(abi4_data.limits.timer_quota == REP4_TIMER_QUOTA);
+    assert(abi4_data.limits.timer_min_period_us == REP4_TIMER_MIN_PERIOD_US);
+    assert(abi4_data.limits.heap_quota_bytes == REP4_HEAP_QUOTA_BYTES);
+    assert(abi4_data.limits.alloc_alignment == REP4_ALLOC_ALIGNMENT);
+    abi4_data.system.struct_size = sizeof(abi4_data.system);
+    assert(core->system_info(id, &abi4_data.system) == REP_OK);
+    assert(abi4_data.system.abi == REP4_ABI && strcmp(abi4_data.system.firmware_version, "test-4.0") == 0);
+    assert(strcmp(abi4_data.system.locale, "en") == 0);
+    memcpy(abi4_data.text, "hello", 5);
+    assert(core->log(id, REP_LOG_INFO, abi4_data.text + 1, 4) == REP_OK); /* unaligned text is fine */
+    assert(core->log(id, REP_LOG_INFO, local_text, sizeof(local_text)) == REP_ERR_INVALID);
+    assert(core->log(id, REP_LOG_DEBUG + 1, abi4_data.text, 5) == REP_ERR_INVALID);
+    assert(core->log(id, REP_LOG_INFO, abi4_data.text, REP_LOG_MAX_BYTES + 1) == REP_ERR_INVALID);
+    assert(core->monotonic_us(id, &abi4_data.now) == REP_OK && abi4_data.now != 0);
+    /* SDK allocations: quota, alignment, ownership, use as an output. */
+    assert(core->alloc(id, 0, &abi4_data.memory) == REP_ERR_INVALID);
+    assert(core->alloc(id, REP4_HEAP_QUOTA_BYTES + 1, &abi4_data.memory) == REP_ERR_LIMIT);
+    assert(abi4_data.memory == NULL);
+    assert(core->alloc(id, 64, &abi4_data.memory) == REP_OK);
+    assert(((uintptr_t)abi4_data.memory & (REP4_ALLOC_ALIGNMENT - 1U)) == 0);
+    assert(core->service_get(id, REP_SVC_CORE, 1, 0, (const void **)abi4_data.memory) == REP_OK);
+    assert(core->release(id, abi4_data.memory) == REP_OK);
+    assert(core->release(id, abi4_data.memory) == REP_ERR_STALE);
+    assert(core->release(id, NULL) == REP_ERR_INVALID);
+    assert(core->alloc(id, 64, &abi4_data.memory) == REP_OK);
+    assert(core->alloc(id, 32, &abi4_data.kept) == REP_OK); /* never released by the app */
+    return REP_OK;
+}
+
+static int32_t abi4_start(const rep_context_v4_t *context)
+{
+    const rep_core_v1_t *core = abi4_core;
+    uint32_t id = context->instance;
+    rep_handle_t *timers = abi4_data.timers;
+    abi4_calls[1]++;
+    if (abi4_mode == 3) {
+        assert(core->timer_start(id, REP4_TIMER_MIN_PERIOD_US, 0, &timers[0]) == REP_OK);
+        return REP_OK;
+    }
+    assert(core->timer_start(id, REP4_TIMER_MIN_PERIOD_US - 1, 0, &timers[0]) == REP_ERR_INVALID);
+    assert(timers[0] == 0);
+    assert(core->timer_start(id, 100000, 0x2, &timers[0]) == REP_ERR_INVALID);
+    assert(core->timer_start(id, 100000, 0, &timers[0]) == REP_OK && timers[0] != 0);
+    assert(core->timer_start(id, 200000, REP_TIMER_F_ONE_SHOT, &timers[1]) == REP_OK);
+    assert(core->timer_start(id, 50000, 0, &timers[2]) == REP_OK);
+    assert(core->timer_start(id, 50000, 0, &timers[3]) == REP_OK);
+    assert(core->timer_start(id, 50000, 0, &timers[5]) == REP_ERR_LIMIT && timers[5] == 0);
+    assert(core->handle_close(id, timers[2]) == REP_OK);
+    assert(core->handle_close(id, timers[2]) == REP_OK); /* idempotent on the tombstone */
+    assert(core->handle_close(id, timers[3]) == REP_OK);
+    abi4_data.handle.struct_size = sizeof(abi4_data.handle);
+    assert(core->handle_status(id, timers[2], &abi4_data.handle) == REP_OK);
+    assert(abi4_data.handle.state == REP_HANDLE_CLOSED && abi4_data.handle.service == REP_SVC_CORE);
+    assert(core->handle_status(id, timers[0], &abi4_data.handle) == REP_OK);
+    assert(abi4_data.handle.state == REP_HANDLE_OPEN);
+    assert(core->handle_close(id + 1, timers[0]) == REP_ERR_INVALID);
+    return REP_OK;
+}
+
+static int32_t abi4_event(const rep_context_v4_t *context, const rep_event_v4_t *event)
+{
+    abi4_calls[2]++;
+    assert(abi4_data.event_count < sizeof(abi4_data.events) / sizeof(abi4_data.events[0]));
+    abi4_data.events[abi4_data.event_count] = *event;
+    abi4_data.event_count++;
+    if (abi4_mode == 3) {
+        return -5;
+    }
+    if (event->handle == abi4_data.timers[1]) {
+        /* A fired one-shot stays open until the application closes it. */
+        abi4_data.handle.struct_size = sizeof(abi4_data.handle);
+        assert(abi4_core->handle_status(context->instance, event->handle, &abi4_data.handle) == REP_OK);
+        assert(abi4_data.handle.state == REP_HANDLE_OPEN);
+    }
+    return REP_OK;
+}
+
+static int32_t abi4_suspend(const rep_context_v4_t *context)
+{
+    abi4_calls[3]++;
+    /* Comes due while suspended: fires once with F_GAP at resume. */
+    assert(abi4_core->timer_start(context->instance, 100000, REP_TIMER_F_ONE_SHOT, &abi4_data.timers[4]) ==
+           REP_OK);
+    return REP_OK;
+}
+
+static int32_t abi4_resume(const rep_context_v4_t *context)
+{
+    abi4_calls[4]++;
+    /* Resources may be acquired again after RESUME. */
+    assert(abi4_core->timer_start(context->instance, 300000, REP_TIMER_F_ONE_SHOT, &abi4_data.timers[5]) ==
+           REP_OK);
+    return REP_OK;
+}
+
+static int32_t abi4_stop(const rep_context_v4_t *context)
+{
+    const rep_core_v1_t *core = abi4_core;
+    uint32_t id = context->instance;
+    abi4_calls[5]++;
+    /* Section 8.4: handles are already closed and no new resource is granted;
+     * reading state, closing and releasing still work. */
+    abi4_data.handle.struct_size = sizeof(abi4_data.handle);
+    assert(core->handle_status(id, abi4_data.timers[0], &abi4_data.handle) == REP_OK);
+    assert(abi4_data.handle.state == REP_HANDLE_CLOSED && abi4_data.handle.final_status == REP_ERR_STOPPING);
+    assert(core->handle_close(id, abi4_data.timers[0]) == REP_OK);
+    rep_handle_t *spare = &abi4_data.timers[2];
+    assert(core->timer_start(id, 100000, 0, spare) == REP_ERR_STOPPING && *spare == 0);
+    assert(core->alloc(id, 16, &abi4_data.memory) == REP_ERR_STOPPING && abi4_data.memory == NULL);
+    if (abi4_data.kept != NULL) {
+        assert(core->release(id, abi4_data.kept) == REP_OK);
+    }
+    return REP_OK;
+}
+
+static int32_t abi4_destroy(const rep_context_v4_t *context)
+{
+    (void)context;
+    abi4_calls[6]++;
+    return REP_OK;
+}
+
+static rep_descriptor_v4_t abi4_descriptor = {
+    REP4_ABI, sizeof(abi4_descriptor), abi4_init, abi4_start, abi4_event,
+    abi4_suspend, abi4_resume, abi4_stop, abi4_destroy,
+};
+
+static const rep_descriptor_v4_t *abi4_entry(const rep_core_v1_t *core)
+{
+    abi4_core = core;
+    abi4_descriptor.struct_size = abi4_mode == 2 ? 8U : (uint32_t)sizeof(abi4_descriptor);
+    return &abi4_descriptor;
+}
+
+static void abi4_relocate(esp_elf_t *elf)
+{
+    const uintptr_t functions[] = {(uintptr_t)abi4_entry, (uintptr_t)abi4_init, (uintptr_t)abi4_start,
+        (uintptr_t)abi4_event, (uintptr_t)abi4_suspend, (uintptr_t)abi4_resume, (uintptr_t)abi4_stop,
+        (uintptr_t)abi4_destroy};
+    uintptr_t first = functions[0];
+    uintptr_t last = first;
+    for (unsigned i = 1; i < sizeof(functions) / sizeof(functions[0]); i++) {
+        if (functions[i] < first) {
+            first = functions[i];
+        }
+        if (functions[i] > last) {
+            last = functions[i];
+        }
+    }
+    elf->sec[ELF_SEC_TEXT] = (esp_elf_sec_t){first, last - first + 16, 0};
+    elf->sec[ELF_SEC_RODATA] = (esp_elf_sec_t){(uintptr_t)&abi4_descriptor, sizeof(abi4_descriptor), 0};
+    elf->sec[ELF_SEC_DATA] = (esp_elf_sec_t){(uintptr_t)&abi4_data, sizeof(abi4_data), 0};
+    typedef const rep_descriptor_v4_t *(*entry_v4_t)(const rep_core_v1_t *);
+    entry_v4_t entry_v4 = abi4_entry;
+    memcpy(&elf->entry, &entry_v4, sizeof(entry_v4));
+}
+
 int esp_elf_relocate(esp_elf_t *elf, const uint8_t *bytes)
 {
     (void)bytes;
     load_count++;
     assert(roundie_elf_crash_current_phase() == ROUNDIE_ELF_PHASE_LOAD);
-    assert(resolve(status.abi_version == 1 ? "rep_abi_v1" :
-        status.abi_version == 2 ? "rep_abi_v2" : "rep_abi_v3") ==
-        (status.abi_version == 1 ? (uintptr_t)rep_abi_v1 :
-         status.abi_version == 2 ? (uintptr_t)rep_abi_v2 : (uintptr_t)rep_abi_v3));
+    if (status.abi_version == REP4_ABI) {
+        /* ABI 4 binds nothing (docs/device-services.md section 3.2). */
+        assert(resolve("rep_abi_v1") == 0 && resolve("rep_abi_v2") == 0 && resolve("rep_abi_v3") == 0);
+    } else {
+        assert(resolve(status.abi_version == 1 ? "rep_abi_v1" :
+            status.abi_version == 2 ? "rep_abi_v2" : "rep_abi_v3") ==
+            (status.abi_version == 1 ? (uintptr_t)rep_abi_v1 :
+             status.abi_version == 2 ? (uintptr_t)rep_abi_v2 : (uintptr_t)rep_abi_v3));
+    }
     assert(resolve("malloc") == 0 && resolve("xTaskCreate") == 0 && resolve(NULL) == 0);
     assert(resolve("rep_storage_v1") == (status.abi_version == 3 ? (uintptr_t)rep_storage_v1 : 0));
     assert(resolve("rep_audio_v1") == (status.abi_version == 3 ? (uintptr_t)rep_audio_v1 : 0));
@@ -361,6 +587,10 @@ int esp_elf_relocate(esp_elf_t *elf, const uint8_t *bytes)
     elf->pdata = heap_caps_malloc(128, 0);
     if (mode == 2) {
         return -22;
+    }
+    if (status.abi_version == REP4_ABI) {
+        abi4_relocate(elf);
+        return 0;
     }
 #ifdef ROUNDIE_UI_INTEGRATION
     if (status.abi_version == 3) {
@@ -1132,9 +1362,173 @@ static void runtime_tests(const char *path)
     puts("ABI2 production lifecycle/events/resources PASS: 12 bounded modes; no Xtensa execution on host");
 }
 
+static void abi4_load(unsigned app_mode, const unsigned char *bytes, size_t size)
+{
+    abi4_mode = app_mode;
+    memset(abi4_calls, 0, sizeof(abi4_calls));
+    memset(&abi4_data, 0, sizeof(abi4_data));
+    roundie_elf_set_allowed(true);
+    assert(roundie_elf_prepare());
+    assert(roundie_elf_execute(bytes, size));
+}
+
+/* Unloaded with nothing left: memory, handles, events, ELF image. */
+static void abi4_unloaded(uint32_t generation)
+{
+    assert(status.state == ROUNDIE_ELF_UNLOADED && live_bytes == 0 && allocations_live == 0);
+    roundie_elf_status_t result;
+    roundie_elf_status(&result);
+    assert(result.resources_outstanding == 0 && result.queue_depth == 0 && result.alloc_bytes == 0);
+    assert(core4.phase == REP4_PHASE_IDLE && rep4_handles_count(&core4.handles, generation) == 0);
+    assert(!rep4_core_next(&core4, &abi4_data.events[0]));
+    /* No call path into the unloaded instance: the table refuses its id. */
+    abi4_data.limits.struct_size = sizeof(abi4_data.limits);
+    assert(abi4_core->limits(generation, &abi4_data.limits) == REP_ERR_INVALID);
+    unsigned callbacks = status.callbacks;
+    roundie_elf_step(esp_timer_get_time());
+    assert(status.callbacks == callbacks);
+}
+
+static const rep_event_v4_t *abi4_find(rep_handle_t handle)
+{
+    for (uint32_t i = 0; i < abi4_data.event_count; i++) {
+        if (abi4_data.events[i].handle == handle) {
+            return &abi4_data.events[i];
+        }
+    }
+    assert(false);
+    return NULL;
+}
+
+static uint32_t abi4_expirations(const rep_event_v4_t *event)
+{
+    rep_core_timer_event_t tick;
+    assert(event->service == REP_SVC_CORE && event->kind == REP_CORE_EVENT_TIMER);
+    assert(event->payload_length == sizeof(tick));
+    memcpy(&tick, event->data, sizeof(tick));
+    return tick.expirations;
+}
+
+static void abi4_runtime_tests(const char *path)
+{
+    FILE *source = fopen(path, "rb");
+    assert(source != NULL);
+    fixture_size = fread(fixture, 1, sizeof(fixture), source);
+    assert(fclose(source) == 0);
+    roundie_elf_set_firmware_version("test-4.0");
+    mock_step = 1000;
+
+    /* Lifecycle with core calls, timers, suspend/resume and ordered stop. */
+    abi4_load(0, fixture, fixture_size);
+    uint32_t generation = status.instance;
+    assert(status.abi_version == REP4_ABI && status.state == ROUNDIE_ELF_RUNNING && status.error[0] == '\0');
+    assert(abi4_calls[0] == 1 && abi4_calls[1] == 1 && abi4_calls[2] == 0);
+    assert(roundie_elf_post(generation, 1) == ESP_ERR_INVALID_STATE); /* no ABI 2 mailbox */
+    uint32_t timers_before = status.timers_delivered;
+    roundie_elf_step(esp_timer_get_time());
+    assert(abi4_calls[2] == 0);
+    mock_clock += 250000; /* the periodic timer is one period late */
+    for (unsigned i = 0; i < 3; i++) {
+        roundie_elf_step(esp_timer_get_time());
+    }
+    assert(abi4_data.event_count == 2 && status.timers_delivered - timers_before == 2);
+    assert(abi4_expirations(abi4_find(abi4_data.timers[0])) == 2); /* counted, not replayed */
+    assert(abi4_expirations(abi4_find(abi4_data.timers[1])) == 1);
+    assert((abi4_find(abi4_data.timers[1])->flags & REP_EVENT_F_GAP) == 0);
+
+    control_step(ROUNDIE_ELF_SUSPEND);
+    assert(status.state == ROUNDIE_ELF_SUSPENDED && abi4_calls[3] == 1 && abi4_data.timers[4] != 0);
+    unsigned callbacks_before = status.callbacks;
+    mock_clock += 1000000;
+    roundie_elf_step(esp_timer_get_time());
+    assert(status.callbacks == callbacks_before && core4.phase == REP4_PHASE_SUSPENDED);
+    control_step(ROUNDIE_ELF_RESUME);
+    assert(status.state == ROUNDIE_ELF_RUNNING && abi4_calls[4] == 1 && abi4_data.timers[5] != 0);
+    roundie_elf_step(esp_timer_get_time());
+    assert(abi4_data.event_count == 3);
+    assert(abi4_data.events[2].handle == abi4_data.timers[4]);
+    assert((abi4_data.events[2].flags & REP_EVENT_F_GAP) != 0);
+    assert(abi4_expirations(&abi4_data.events[2]) == 1);
+    /* The periodic timer restarted its phase: no burst for the suspended second. */
+    roundie_elf_step(esp_timer_get_time());
+    assert(abi4_data.event_count == 3);
+    mock_clock += 100000;
+    roundie_elf_step(esp_timer_get_time());
+    assert(abi4_data.event_count == 4 && abi4_data.events[3].handle == abi4_data.timers[0]);
+    assert(abi4_expirations(&abi4_data.events[3]) == 1);
+
+    roundie_elf_status_t before;
+    roundie_elf_status(&before);
+    control_step(ROUNDIE_ELF_STOP);
+    assert(status.state == ROUNDIE_ELF_STOPPED && abi4_calls[5] == 1 && status.error[0] == '\0');
+    roundie_elf_status_t after;
+    roundie_elf_status(&after);
+    /* Periodic, fired one-shot, GAP one-shot and resume one-shot: all closed by the system. */
+    assert(after.resources_reclaimed - before.resources_reclaimed == 4);
+    control_step(ROUNDIE_ELF_STOP); /* idempotent */
+    assert(abi4_calls[5] == 1 && abi4_calls[6] == 0);
+    abi4_previous[0] = abi4_data.timers[0];
+    abi4_previous[1] = abi4_data.timers[1];
+    control_step(ROUNDIE_ELF_UNLOAD);
+    assert(abi4_calls[6] == 1);
+    abi4_unloaded(generation); /* the unreleased 64-byte allocation was reclaimed */
+
+    /* The next instance: previous handles are stale; an event failure unloads. */
+    abi4_load(3, fixture, fixture_size);
+    generation = status.instance;
+    assert(status.state == ROUNDIE_ELF_RUNNING && abi4_calls[0] == 1 && abi4_calls[1] == 1);
+    assert(abi4_data.timers[0] != abi4_previous[0] && abi4_data.timers[0] != abi4_previous[1]);
+    mock_clock += 60000;
+    roundie_elf_step(esp_timer_get_time());
+    assert(abi4_calls[2] == 1 && strcmp(status.error, "callback-event") == 0);
+    assert(abi4_calls[5] == 1 && abi4_calls[6] == 1);
+    abi4_unloaded(generation);
+
+    /* init fails: no start or stop, destroy still runs, nothing leaks. */
+    abi4_load(1, fixture, fixture_size);
+    generation = status.instance;
+    assert(strcmp(status.error, "callback-init") == 0);
+    assert(abi4_calls[0] == 1 && abi4_calls[1] == 0 && abi4_calls[5] == 0 && abi4_calls[6] == 1);
+    abi4_unloaded(generation);
+
+    /* Wrong descriptor size: no application callback at all. */
+    abi4_load(2, fixture, fixture_size);
+    generation = status.instance;
+    assert(strcmp(status.error, "application-descriptor") == 0);
+    for (unsigned i = 0; i < 7; i++) {
+        assert(abi4_calls[i] == 0);
+    }
+    abi4_unloaded(generation);
+
+    /* Launch check: the optional TIME declaration made REQUIRED fails before
+     * relocation, since the firmware implements no time service yet. */
+    unsigned char *patched = malloc(fixture_size);
+    assert(patched != NULL);
+    memcpy(patched, fixture, fixture_size);
+    roundie_elf_info_t info;
+    char error[ROUNDIE_ELF_ERROR_SIZE];
+    assert(roundie_elf_validate(patched, fixture_size, &info, error));
+    size_t declaration = info.manifest_offset + sizeof(rep4_manifest_header_t) + sizeof(rep4_service_decl_t);
+    rep4_service_decl_t time;
+    memcpy(&time, patched + declaration, sizeof(time));
+    assert(time.service == REP_SVC_TIME && time.flags == 0);
+    time.flags = REP4_DECL_REQUIRED;
+    memcpy(patched + declaration, &time, sizeof(time));
+    unsigned loads = load_count;
+    abi4_load(0, patched, fixture_size);
+    generation = status.instance;
+    assert(strcmp(status.error, "manifest-unsupported:0x0a") == 0 && load_count == loads);
+    for (unsigned i = 0; i < 7; i++) {
+        assert(abi4_calls[i] == 0);
+    }
+    abi4_unloaded(generation);
+    free(patched);
+    puts("ABI4 core v1 lifecycle/timers/suspend/stop order/stale handles/launch check PASS; host only");
+}
+
 int main(int argc, char **argv)
 {
-    assert(argc == 3);
+    assert(argc == 3 || argc == 4);
     FILE *source = fopen(argv[1], "rb");
     assert(source != NULL);
     fixture_size = fread(fixture, 1, sizeof(fixture), source);
@@ -1205,6 +1599,9 @@ int main(int argc, char **argv)
     assert(roundie_elf_submit(fixture, fixture_size) == ESP_ERR_INVALID_STATE);
     assert(!roundie_elf_busy() && allocations_live == 0);
     runtime_tests(argv[2]);
+    if (argc == 4) {
+        abi4_runtime_tests(argv[3]);
+    }
     printf("ELF production validation/lifecycle PASS; loads=%u deinit=%u callbacks=%u\n",
            load_count, deinit_count, callback_count);
     return 0;

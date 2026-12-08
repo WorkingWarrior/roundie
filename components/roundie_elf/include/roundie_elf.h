@@ -154,6 +154,8 @@ typedef struct {
 typedef bool (*roundie_elf_clock_source_t)(roundie_elf_clock_t *out);
 /* Before the executor starts; NULL disables clock events. */
 void roundie_elf_set_clock_source(roundie_elf_clock_source_t source);
+/* Before the executor starts: reported by ABI 4 core.system_info(). */
+void roundie_elf_set_firmware_version(const char *version);
 
 #if ROUNDIE_TARGET_LINUX_X64
 /* Desktop executor: monotonic time at which its current manager call (load,

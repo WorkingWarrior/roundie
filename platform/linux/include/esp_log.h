@@ -10,3 +10,4 @@
 #define ESP_LOGE(tag, format, ...) ROUNDIE_DESKTOP_LOG("E", tag, format __VA_OPT__(, ) __VA_ARGS__)
 #define ESP_LOGW(tag, format, ...) ROUNDIE_DESKTOP_LOG("W", tag, format __VA_OPT__(, ) __VA_ARGS__)
 #define ESP_LOGI(tag, format, ...) ROUNDIE_DESKTOP_LOG("I", tag, format __VA_OPT__(, ) __VA_ARGS__)
+#define ESP_LOGD(tag, format, ...) ROUNDIE_DESKTOP_LOG("D", tag, format __VA_OPT__(, ) __VA_ARGS__)

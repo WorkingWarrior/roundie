@@ -15,6 +15,10 @@
 #include "roundie_audio.h"
 #endif
 #include "roundie_app_ui.h"
+#include "rep/rep4.h"
+#include "rep4_core.h"
+#include "rep4_struct.h"
+#include "roundie_elf_manifest.h"
 
 static roundie_lock_t lock = ROUNDIE_LOCK_INITIALIZER;
 static roundie_elf_status_t status;
@@ -626,6 +630,253 @@ static void release_audio(void)
 #endif
 }
 
+/* ---- ABI 4 core v1 (docs/device-services.md sections 4.4, 12.1, 13) ----
+ * Executor only, inside a callback of the instance; otherwise
+ * REP_ERR_INVALID. The state behind it is rep4_core.c. Pointer arguments are
+ * 4-byte aligned (log text excepted) and lie in the loaded image or an SDK
+ * allocation, never on the executor stack. */
+static rep4_core_t core4;
+static bool core4_ready;
+static roundie_elf_manifest_t manifest4;
+static rep_descriptor_v4_t lifecycle4;
+static char firmware_version[32];
+
+void roundie_elf_set_firmware_version(const char *version)
+{
+    snprintf(firmware_version, sizeof(firmware_version), "%s", version != NULL ? version : "");
+}
+
+static bool core4_caller(uint32_t instance)
+{
+    return owner(instance) && status.abi_version == REP4_ABI;
+}
+
+static bool core4_output(const void *pointer, uint32_t bytes)
+{
+    return pointer != NULL && ((uintptr_t)pointer & 3U) == 0 && writable_range(pointer, bytes);
+}
+
+/* An output struct: its first word is the caller's buffer size. */
+static bool core4_struct_output(void *pointer)
+{
+    return core4_output(pointer, sizeof(uint32_t)) && core4_output(pointer, rep4_struct_size(pointer));
+}
+
+/* Section 8.4 LP1 passed, or the system withdrew permission to run. */
+static bool core4_stopping(void)
+{
+    return !atomic_load(&allowed) || status.state == ROUNDIE_ELF_STOPPING ||
+        status.state == ROUNDIE_ELF_UNLOADING || core4.phase == REP4_PHASE_STOPPING;
+}
+
+static int32_t core4_service_info(uint32_t instance, uint32_t service, rep_service_info_t *out)
+{
+    if (!core4_caller(instance) || !core4_struct_output(out)) {
+        return REP_ERR_INVALID;
+    }
+    rep_service_info_t known;
+    rep4_core_service_info(&core4, service, &known);
+    status.api_calls++;
+    return rep4_struct_write(out, sizeof(known), &known, sizeof(known));
+}
+
+static int32_t core4_service_get(uint32_t instance, uint32_t service, uint32_t major, uint32_t min_minor,
+                                 const void **out_table)
+{
+    if (!core4_caller(instance) || !core4_output(out_table, sizeof(*out_table))) {
+        return REP_ERR_INVALID;
+    }
+    const void *table = NULL;
+    int32_t result = rep4_core_service_get(&core4, service, major, min_minor, &table);
+    memcpy(out_table, &table, sizeof(table));
+    status.api_calls++;
+    return result;
+}
+
+static int32_t core4_limits(uint32_t instance, rep_limits_t *out)
+{
+    if (!core4_caller(instance) || !core4_struct_output(out)) {
+        return REP_ERR_INVALID;
+    }
+    rep_limits_t known;
+    rep4_core_limits(&core4, &known);
+    status.api_calls++;
+    return rep4_struct_write(out, sizeof(known), &known, sizeof(known));
+}
+
+static int32_t core4_system_info(uint32_t instance, rep_system_info_t *out)
+{
+    if (!core4_caller(instance) || !core4_struct_output(out)) {
+        return REP_ERR_INVALID;
+    }
+    rep_system_info_t known;
+    memset(&known, 0, sizeof(known));
+    known.struct_size = sizeof(known);
+    known.abi = REP4_ABI;
+    known.flags = 0; /* no preference source yet (section 12.1) */
+    snprintf(known.firmware_version, sizeof(known.firmware_version), "%s", firmware_version);
+    snprintf(known.locale, sizeof(known.locale), "%s", "en");
+    status.api_calls++;
+    return rep4_struct_write(out, sizeof(known), &known, sizeof(known));
+}
+
+static int32_t core4_log(uint32_t instance, uint32_t level, const char *text, uint32_t length)
+{
+    if (!core4_caller(instance) || level > REP_LOG_DEBUG || length > REP_LOG_MAX_BYTES || text == NULL ||
+        (length != 0 && !loaded_range(text, length, false) && !owned_range(text, length))) {
+        return REP_ERR_INVALID;
+    }
+    status.api_calls++;
+    if (level == REP_LOG_ERROR) {
+        ESP_LOGE("rep_app", "instance=%" PRIu32 " %.*s", instance, (int)length, text);
+    } else if (level == REP_LOG_WARNING) {
+        ESP_LOGW("rep_app", "instance=%" PRIu32 " %.*s", instance, (int)length, text);
+    } else if (level == REP_LOG_INFO) {
+        ESP_LOGI("rep_app", "instance=%" PRIu32 " %.*s", instance, (int)length, text);
+    } else {
+        ESP_LOGD("rep_app", "instance=%" PRIu32 " %.*s", instance, (int)length, text);
+    }
+    return REP_OK;
+}
+
+static int32_t core4_monotonic_us(uint32_t instance, uint64_t *out)
+{
+    if (!core4_caller(instance) || !core4_output(out, sizeof(*out))) {
+        return REP_ERR_INVALID;
+    }
+    uint64_t now = (uint64_t)roundie_time_us();
+    memcpy(out, &now, sizeof(now));
+    status.api_calls++;
+    return REP_OK;
+}
+
+static int32_t core4_alloc(uint32_t instance, uint32_t bytes, void **out)
+{
+    if (!core4_caller(instance) || !core4_output(out, sizeof(*out))) {
+        return REP_ERR_INVALID;
+    }
+    void *pointer = NULL;
+    memcpy(out, &pointer, sizeof(pointer));
+    if (bytes == 0) {
+        return REP_ERR_INVALID;
+    }
+    if (core4_stopping()) {
+        return REP_ERR_STOPPING;
+    }
+    if (bytes > REP4_HEAP_QUOTA_BYTES - status.alloc_bytes) {
+        return REP_ERR_LIMIT;
+    }
+    for (unsigned i = 0; i < 4; i++) {
+        if (allocations[i].pointer != NULL) {
+            continue;
+        }
+        pointer = roundie_elf_loader_alloc(bytes);
+        if (pointer == NULL) {
+            return REP_ERR_NO_MEMORY;
+        }
+        allocations[i].pointer = pointer;
+        allocations[i].bytes = bytes;
+        allocations[i].generation = instance;
+        status.alloc_bytes += bytes;
+        if (status.alloc_bytes > status.alloc_peak) {
+            status.alloc_peak = status.alloc_bytes;
+        }
+        status.api_calls++;
+        status.resources_acquired++;
+        memcpy(out, &pointer, sizeof(pointer));
+        return REP_OK;
+    }
+    return REP_ERR_LIMIT;
+}
+
+/* Allowed while stopping (section 8.4): SDK allocations are freed at step 9. */
+static int32_t core4_release(uint32_t instance, void *pointer)
+{
+    if (!core4_caller(instance) || pointer == NULL) {
+        return REP_ERR_INVALID;
+    }
+    return app_release(instance, pointer) == 0 ? REP_OK : REP_ERR_STALE;
+}
+
+static int32_t core4_timer_start(uint32_t instance, uint32_t period_us, uint32_t flags, rep_handle_t *out)
+{
+    if (!core4_caller(instance) || !core4_output(out, sizeof(*out))) {
+        return REP_ERR_INVALID;
+    }
+    rep_handle_t handle = 0;
+    int32_t result = REP_ERR_STOPPING;
+    if (!core4_stopping()) {
+        result = rep4_core_timer_start(&core4, roundie_time_us(), period_us, flags, &handle);
+    }
+    memcpy(out, &handle, sizeof(handle));
+    status.api_calls++;
+    if (result == REP_OK) {
+        status.resources_acquired++;
+    }
+    return result;
+}
+
+static int32_t core4_handle_close(uint32_t instance, rep_handle_t handle)
+{
+    if (!core4_caller(instance)) {
+        return REP_ERR_INVALID;
+    }
+    uint32_t before = rep4_handles_count(&core4.handles, instance);
+    int32_t result = rep4_core_handle_close(&core4, handle);
+    if (rep4_handles_count(&core4.handles, instance) < before) {
+        status.resources_released++;
+    }
+    status.api_calls++;
+    return result;
+}
+
+static int32_t core4_handle_status(uint32_t instance, rep_handle_t handle, rep_handle_status_t *out)
+{
+    if (!core4_caller(instance) || !core4_struct_output(out)) {
+        return REP_ERR_INVALID;
+    }
+    rep_handle_status_t known;
+    int32_t result = rep4_core_handle_status(&core4, handle, &known);
+    status.api_calls++;
+    if (result != REP_OK) {
+        return result;
+    }
+    return rep4_struct_write(out, sizeof(known), &known, sizeof(known));
+}
+
+static const rep_core_v1_t core_v1 = {
+    {REP_SVC_CORE, 1, 0, sizeof(rep_core_v1_t), 0},
+    core4_service_info, core4_service_get, core4_limits, core4_system_info, core4_log,
+    core4_monotonic_us, core4_alloc, core4_release, core4_timer_start, core4_handle_close,
+    core4_handle_status,
+};
+
+/* Contracts this firmware implements for ABI 4 (section 3.3). */
+static const rep4_service_t services4[] = {
+    {REP_SVC_CORE, 1, 0, REP_SVC_PRESENT, 0, 0, 0, {0, 0}, &core_v1},
+};
+
+/* Once per boot. The seeds are not secret (section 7.1); they only keep
+ * handle values from repeating the previous boot's in the common case. */
+static void core4_boot(void)
+{
+    if (core4_ready) {
+        return;
+    }
+    uint32_t seeds[REP4_HANDLE_SLOTS];
+    uint64_t mix = (uint64_t)roundie_time_us() ^ (uint64_t)(uintptr_t)&core4;
+    for (uint32_t i = 0; i < REP4_HANDLE_SLOTS; i++) {
+        mix += UINT64_C(0x9E3779B97F4A7C15);
+        uint64_t value = mix;
+        value = (value ^ (value >> 30)) * UINT64_C(0xBF58476D1CE4E5B9);
+        value = (value ^ (value >> 27)) * UINT64_C(0x94D049BB133111EB);
+        value = value ^ (value >> 31);
+        seeds[i] = (uint32_t)value;
+    }
+    rep4_core_init(&core4, services4, sizeof(services4) / sizeof(services4[0]), seeds);
+    core4_ready = true;
+}
+
 bool roundie_elf_storage_set(const void *data, size_t length)
 {
     if (roundie_elf_busy() || storage.dirty || length > REP_STORAGE_CAPACITY ||
@@ -765,6 +1016,19 @@ static int32_t invoke(rep_callback_v2_t callback)
     return result;
 }
 
+static int32_t invoke4(rep_callback_v4_t callback)
+{
+    rep_context_v4_t context = {REP4_ABI, sizeof(context), status.instance, 0};
+    int64_t started = roundie_time_us();
+    callback_state(true);
+    int32_t result = callback(&context);
+    callback_finished(started);
+    if (status.app_result == 0) {
+        status.app_result = result;
+    }
+    return result;
+}
+
 static void clear_events(void)
 {
     roundie_lock(&lock);
@@ -793,11 +1057,19 @@ static bool stop_lifecycle(void)
             status.resources_released++;
         }
         state(ROUNDIE_ELF_STOPPING);
+        if (status.abi_version == REP4_ABI) {
+            /* Section 8.4 steps 1 and 3: handles closed and events cleared
+             * before on_stop, which may still release and read state. */
+            status.resources_reclaimed += rep4_core_stop(&core4);
+        }
         if (ui_owned) {
             roundie_ui_close_admission(status.instance);
         }
-        if (lifecycle_started && invoke(lifecycle.stop) != 0 && status.error[0] == '\0') {
-            snprintf(status.error, sizeof(status.error), "callback-stop");
+        if (lifecycle_started) {
+            int32_t stopped = status.abi_version == REP4_ABI ? invoke4(lifecycle4.stop) : invoke(lifecycle.stop);
+            if (stopped != 0 && status.error[0] == '\0') {
+                snprintf(status.error, sizeof(status.error), "callback-stop");
+            }
         }
         release_audio(); /* after stop, so the app may close its own stream there */
         lifecycle_stopped = true;
@@ -821,11 +1093,15 @@ static void unload(void)
     int64_t started = roundie_time_us();
     state(ROUNDIE_ELF_UNLOADING);
     if (lifecycle_initialized) {
-        if (invoke(lifecycle.destroy) != 0 && status.error[0] == '\0') {
+        int32_t destroyed = status.abi_version == REP4_ABI ? invoke4(lifecycle4.destroy) : invoke(lifecycle.destroy);
+        if (destroyed != 0 && status.error[0] == '\0') {
             snprintf(status.error, sizeof(status.error), "callback-destroy");
         }
     }
     lifecycle_initialized = false;
+    if (status.abi_version == REP4_ABI && core4_ready) {
+        rep4_core_end(&core4); /* after on_destroy, the last application code */
+    }
     if (ui_owned) {
         if (!roundie_ui_retire(status.instance)) {
             snprintf(status.error, sizeof(status.error), "ui-retirement-pending");
@@ -836,6 +1112,7 @@ static void unload(void)
     }
     lifecycle_started = false;
     memset(&lifecycle, 0, sizeof(lifecycle));
+    memset(&lifecycle4, 0, sizeof(lifecycle4));
     for (unsigned i = 0; i < 4; i++) {
         if (allocations[i].pointer != NULL) {
             roundie_elf_loader_free(allocations[i].pointer);
@@ -899,7 +1176,7 @@ static esp_err_t post_with_origin(uint32_t instance, uint32_t type, uint32_t val
     esp_err_t result = ESP_OK;
     roundie_lock(&lock);
     if (!atomic_load(&allowed) || !mailbox.admitting || instance != snapshot.instance ||
-        snapshot.abi_version < 2 || snapshot.state != ROUNDIE_ELF_RUNNING) {
+        (snapshot.abi_version != 2 && snapshot.abi_version != 3) || snapshot.state != ROUNDIE_ELF_RUNNING) {
         mailbox.rejected++;
         budget.rejected++;
         budget_boot.rejected++;
@@ -994,6 +1271,47 @@ esp_err_t roundie_elf_post(uint32_t instance, uint32_t value)
     return post_event(instance, REP2_EVENT_USER, value, roundie_time_us());
 }
 
+/* One ABI 4 event per step, as for ABI 2 and 3; admission is linearized
+ * against control requests under the lock. */
+static void step4(int64_t now_us)
+{
+    rep4_core_tick(&core4, now_us);
+    rep_event_v4_t event;
+    bool dispatch = false;
+    roundie_lock(&lock);
+    if (mailbox.admitting && atomic_load(&allowed)) {
+        dispatch = rep4_core_next(&core4, &event);
+    }
+    roundie_unlock(&lock);
+    if (!dispatch) {
+        return;
+    }
+    rep_context_v4_t context = {REP4_ABI, sizeof(context), status.instance, 0};
+    int64_t started = roundie_time_us();
+    uint32_t latency = (uint32_t)((uint64_t)started - event.monotonic_us);
+    if (latency > status.latency_max_us) {
+        status.latency_max_us = latency;
+    }
+    roundie_lock(&lock);
+    budget_latency(&budget, latency);
+    budget_latency(&budget_boot, latency);
+    roundie_unlock(&lock);
+    callback_state(true);
+    int32_t result = lifecycle4.on_event(&context, &event);
+    callback_finished(started);
+    status.events_delivered++;
+    if (event.service == REP_SVC_CORE && event.kind == REP_CORE_EVENT_TIMER) {
+        status.timers_delivered++;
+    }
+    if (result != 0) {
+        status.app_result = result;
+        snprintf(status.error, sizeof(status.error), "callback-event");
+        unload();
+    } else {
+        state(status.state);
+    }
+}
+
 void roundie_elf_step(int64_t now_us)
 {
     if (executor == ROUNDIE_THREAD_NONE || roundie_thread_self() != executor || callback_active) {
@@ -1025,10 +1343,14 @@ void roundie_elf_step(int64_t now_us)
     } else if (control == ROUNDIE_ELF_SUSPEND) {
         state(ROUNDIE_ELF_SUSPENDING);
         int64_t started = roundie_time_us();
-        result = invoke(lifecycle.suspend);
+        result = status.abi_version == REP4_ABI ? invoke4(lifecycle4.suspend) : invoke(lifecycle.suspend);
         status.suspend_us = (uint32_t)(roundie_time_us() - started);
         /* Already queued ordinary work is canceled, never replayed on resume. */
         clear_events();
+        if (status.abi_version == REP4_ABI) {
+            /* Stream events are dropped; completions and state are held. */
+            rep4_core_suspend(&core4);
+        }
         if (ui_owned && !roundie_ui_transition(status.instance, ROUNDIE_UI_HIDE)) {
             result = -1;
         }
@@ -1036,7 +1358,12 @@ void roundie_elf_step(int64_t now_us)
     } else if (control == ROUNDIE_ELF_RESUME) {
         state(ROUNDIE_ELF_RESUMING);
         int64_t started = roundie_time_us();
-        result = invoke(lifecycle.resume);
+        if (status.abi_version == REP4_ABI) {
+            rep4_core_resume(&core4, now_us);
+            result = invoke4(lifecycle4.resume);
+        } else {
+            result = invoke(lifecycle.resume);
+        }
         if (result == 0 && ui_owned && !roundie_ui_transition(status.instance, ROUNDIE_UI_SHOW)) {
             result = -1;
         }
@@ -1063,6 +1390,10 @@ void roundie_elf_step(int64_t now_us)
         return;
     }
     if (status.state != ROUNDIE_ELF_RUNNING || status.abi_version < 2 || shutdown) {
+        return;
+    }
+    if (status.abi_version == REP4_ABI) {
+        step4(now_us);
         return;
     }
     if (status.timer_handle != 0 && now_us >= timer_due_us) {
@@ -1171,6 +1502,22 @@ bool roundie_elf_execute(const uint8_t *bytes, size_t size)
     case 2:
     case 3:
         break;
+    case REP4_ABI: {
+        /* Launch check of the manifest's REQUIRED services (section 3.5). */
+        if (!roundie_elf_manifest_parse(bytes + info.manifest_offset, info.manifest_size, &manifest4,
+                                        status.error)) {
+            goto cleanup;
+        }
+        core4_boot();
+        uint32_t failed = 0;
+        int32_t checked = rep4_core_check_manifest(&core4, &manifest4, &failed);
+        if (checked != REP_OK) {
+            snprintf(status.error, sizeof(status.error), "%s:0x%02" PRIx32,
+                     checked == REP_ERR_DENIED ? "manifest-denied" : "manifest-unsupported", failed);
+            goto cleanup;
+        }
+        break;
+    }
     default:
         snprintf(status.error, sizeof(status.error), "abi-runtime-unavailable");
         goto cleanup;
@@ -1202,6 +1549,66 @@ bool roundie_elf_execute(const uint8_t *bytes, size_t size)
         goto cleanup;
     }
     started = roundie_time_us();
+    if (status.abi_version == REP4_ABI) {
+        typedef const rep_descriptor_v4_t *(*entry_v4_t)(const rep_core_v1_t *);
+        entry_v4_t entry_v4;
+        roundie_elf_entry_t loaded = roundie_elf_loader_entry();
+        _Static_assert(sizeof(entry_v4) == sizeof(loaded), "Loader entry pointer");
+        memcpy(&entry_v4, &loaded, sizeof(entry_v4));
+        round_ui = false;
+        clock_app = false;
+        clock_sent = false;
+        clock_check_us = 0;
+        rep4_core_begin(&core4, status.instance, &manifest4);
+        callback_state(true);
+        const rep_descriptor_v4_t *descriptor4 = entry_v4(&core_v1);
+        callback_finished(started);
+        if (((uintptr_t)descriptor4 & 3U) != 0 || !loaded_range(descriptor4, sizeof(*descriptor4), false) ||
+            descriptor4->abi != REP4_ABI || descriptor4->struct_size != sizeof(*descriptor4)) {
+            snprintf(status.error, sizeof(status.error), "application-descriptor");
+            goto cleanup;
+        }
+        lifecycle4 = *descriptor4;
+        const rep_callback_v4_t callbacks4[] = {lifecycle4.init, lifecycle4.start, lifecycle4.suspend,
+            lifecycle4.resume, lifecycle4.stop, lifecycle4.destroy};
+        for (unsigned i = 0; i < sizeof(callbacks4) / sizeof(callbacks4[0]); i++) {
+            if (!loaded_range((const void *)callbacks4[i], 3, true)) {
+                snprintf(status.error, sizeof(status.error), "application-callback");
+                goto cleanup;
+            }
+        }
+        if (!loaded_range((const void *)lifecycle4.on_event, 3, true) || !atomic_load(&allowed)) {
+            snprintf(status.error, sizeof(status.error), "application-event-or-policy");
+            goto cleanup;
+        }
+        /* Destroy is required even after a failed init to release partial state. */
+        lifecycle_initialized = true;
+        started = roundie_time_us();
+        int32_t initialized = invoke4(lifecycle4.init);
+        status.init_us = (uint32_t)(roundie_time_us() - started);
+        if (initialized != 0) {
+            snprintf(status.error, sizeof(status.error), "callback-init");
+            goto cleanup;
+        }
+        state(ROUNDIE_ELF_INITIALIZED);
+        if (!atomic_load(&allowed)) {
+            snprintf(status.error, sizeof(status.error), "system-policy");
+            goto cleanup;
+        }
+        state(ROUNDIE_ELF_STARTING);
+        lifecycle_started = true; /* stop also cleans a partially failed start */
+        if (invoke4(lifecycle4.start) != 0 || !atomic_load(&allowed)) {
+            snprintf(status.error, sizeof(status.error), "callback-start-or-policy");
+            goto cleanup;
+        }
+        status.executed = true;
+        status.during = memory();
+        state(ROUNDIE_ELF_RUNNING);
+        roundie_lock(&lock);
+        mailbox.admitting = atomic_load(&allowed) && !mailbox.shutdown && mailbox.control == 0;
+        roundie_unlock(&lock);
+        return true;
+    }
     if (status.abi_version == 2 || status.abi_version == 3) {
         typedef const rep_descriptor_v2_t *(*entry_v2_t)(const rep_api_v2_t *);
         entry_v2_t entry_v2;
