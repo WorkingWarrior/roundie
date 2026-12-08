@@ -78,6 +78,20 @@ def native_expected(pointer_size):
     }
 
 
+def host_tool(name):
+    """A host compiler or binutil from PATH, skipping ESP-IDF's tool
+    directories: with export.sh sourced, its clang comes first and has no
+    multilib for the bare targets below."""
+    tools = os.path.realpath(ESP_TOOLS)
+    for directory in os.environ.get("PATH", "").split(os.pathsep):
+        if os.path.realpath(directory).startswith(tools + os.sep):
+            continue
+        candidate = shutil.which(name, path=directory)
+        if candidate is not None:
+            return candidate
+    return None
+
+
 def find_tool(pattern):
     matches = sorted(glob.glob(os.path.join(ESP_TOOLS, pattern)))
     if matches:
@@ -107,16 +121,18 @@ def targets():
                        [riscv, "-march=rv32imafc_zicsr", "-mabi=ilp32f"], prefix + "objcopy"))
     else:
         result.append(("riscv32 gcc", None, None))
-    host_objcopy = shutil.which("objcopy")
-    if shutil.which("gcc"):
-        result.append(("x86-64 gcc", ["gcc", "-m64"], host_objcopy))
-        result.append(("i386 gcc", ["gcc", "-m32"], host_objcopy))
-    if shutil.which("clang"):
-        llvm_objcopy = shutil.which("llvm-objcopy") or host_objcopy
+    host_objcopy = host_tool("objcopy")
+    gcc = host_tool("gcc")
+    if gcc is not None:
+        result.append(("x86-64 gcc", [gcc, "-m64"], host_objcopy))
+        result.append(("i386 gcc", [gcc, "-m32"], host_objcopy))
+    clang = host_tool("clang")
+    if clang is not None:
+        llvm_objcopy = host_tool("llvm-objcopy") or host_objcopy
         for name, triple in (("aarch64 clang", "aarch64-none-elf"),
                              ("armv7e-m clang", "thumbv7em-none-eabi"),
                              ("riscv32 rv32imac clang", "riscv32-unknown-elf")):
-            result.append((name, ["clang", "--target=" + triple, "-ffreestanding"],
+            result.append((name, [clang, "--target=" + triple, "-ffreestanding"],
                            llvm_objcopy))
     return result
 
@@ -150,17 +166,19 @@ def header_matrix(workdir):
             handle.write('#include "%s"\nint rep4_header_probe;\n' % HEADER)
     matrix = []
     for compiler in ("gcc", "clang"):
-        if shutil.which(compiler):
+        path = host_tool(compiler)
+        if path is not None:
             for standard in ("c11", "c17", "c23"):
-                matrix.append(([compiler, "-std=" + standard], source_c))
+                matrix.append(([path, "-std=" + standard], source_c))
     for compiler in ("g++", "clang++"):
-        if shutil.which(compiler):
+        path = host_tool(compiler)
+        if path is not None:
             for standard in ("c++17", "c++20"):
-                matrix.append(([compiler, "-std=" + standard], source_cpp))
+                matrix.append(([path, "-std=" + standard], source_cpp))
     for command, source in matrix:
         run = subprocess.run(command + ["-fsyntax-only", "-Wall", "-Wextra", "-pedantic",
                                         "-Werror", source], capture_output=True, text=True)
-        label = " ".join(command)
+        label = " ".join([os.path.basename(command[0])] + command[1:])
         status = "ok" if run.returncode == 0 else "FAIL"
         print("header  %-22s %s" % (label, status))
         if run.returncode != 0:
