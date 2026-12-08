@@ -849,6 +849,36 @@ Review note: the v3 timer floor (50 ms, one timer) is too slow for a game
 loop; frame pacing comes from `draw` (`FRAME_DONE`), and timer limits are
 runtime values.
 
+Implementation decisions (`components/roundie_elf/rep4_core.c`, wired in
+`manager.c`; host-verified, not yet measured on a board):
+
+- A timer is a handle of type TIMER with one reserved STATE record (§9.1).
+  `REP_CORE_EVENT_TIMER` carries `expirations`, the ticks posted and not yet
+  delivered; a late executor counts the periods that passed and never
+  replays them as a burst.
+- A fired one-shot timer stays OPEN and idle until the application closes
+  it, so `handle_status` stays meaningful and the close is idempotent.
+- At SUSPEND timers pause. At RESUME a periodic timer restarts its phase
+  (no catch-up for the suspended time); a one-shot that came due while
+  suspended fires once with `REP_EVENT_F_GAP`; a one-shot not yet due keeps
+  its absolute deadline. Timers may be started again in `on_resume`.
+- At STOP (§8.4 steps 1 and 3) every handle of the instance is closed with
+  `REP_ERR_STOPPING` and the event queue is cleared before `on_stop` runs; in
+  `on_stop`, `timer_start` and `alloc` return `REP_ERR_STOPPING`, while
+  `handle_status`, `handle_close` and `release` still work.
+- Pointer arguments (§4.4) must be 4-byte aligned and inside the loaded
+  image's writable sections or an SDK allocation of the instance; pointers
+  to the executor stack are refused with `REP_ERR_INVALID`. Log text is
+  exempt from the alignment rule and may also be in read-only data.
+- Initial runtime limits: 4 timers, 50 ms minimum period, 4096 bytes of core
+  heap in at most 4 allocations, 4-byte alignment, 100 ms callback budget.
+  They are placeholders until F8 measures them.
+- `system_info` reports `flags` 0 and locale `en`: there is no preference
+  source yet. The desktop build sets no firmware version.
+- The firmware implements only `core` 1.0 for ABI 4 so far. A manifest that
+  REQUIRES any other service fails the launch with
+  `manifest-unsupported:0xNN`; an optional (USE) declaration does not.
+
 ### 12.2 `ui`
 
 The v3 widget set and round widgets rebased on ABI 4 status codes, plus the
@@ -1071,10 +1101,10 @@ app + EXIT during a request (detached), storage write + USB storage mode
 | T2 | Header matrix C11/C17/C23, C++17/C++20 with gcc, clang, g++, clang++, `-Wall -Wextra -pedantic -Werror` | compile-only, same script | **VERIFIED** for `include/rep/rep4.h` (10/10) |
 | T3 | Every public ABI 4 header added to T1/T2, with a golden layout manifest diffed in CI | compile-only | **VERIFIED** for `include/rep/rep4.h` (golden `EXPECTED_DATA` in `check_abi4_layout.py`, run by `tests/test_abi4_layout.py`) |
 | T4 | Struct extension: smaller, larger (zero tail), larger (non-zero tail), non-zero reserved, unknown input flags | host unit test | **VERIFIED** for the size rules (`tests/test_rep4_struct.c`, `rep4_struct.c`); reserved fields and input flags are per-call checks, with the core v1 runtime |
-| T5 | Loader: ABI 4 ELF with any undefined symbol refused; ABI 4 metadata refused by firmware without ABI 4 (not routed to v3); v1–v3 example apps unchanged | host + target | **VERIFIED on host and by target compilation** (`tests/test_abi4_loader.py`, `tests/test_rep4_manifest.c`): `examples/rep4_probe_elf` built with Xtensa GCC 15.2.0 is accepted with 0 imports and `__udivdi3` linked in; variants with a firmware import, an ABI 3 table import, ABI 5 metadata and a manifest without core are refused, by the Xtensa and the x86-64 validator; the validator of `dce62ad` refuses the probe (`ABI-metadata`); v1–v3 host suites unchanged. The manager refuses ABI 4 before loading (`abi-runtime-unavailable`) until the core v1 runtime lands. Running v1–v3 examples on the board: PENDING (F7) |
+| T5 | Loader: ABI 4 ELF with any undefined symbol refused; ABI 4 metadata refused by firmware without ABI 4 (not routed to v3); v1–v3 example apps unchanged | host + target | **VERIFIED on host and by target compilation** (`tests/test_abi4_loader.py`, `tests/test_rep4_manifest.c`): `examples/rep4_probe_elf` built with Xtensa GCC 15.2.0 is accepted with 0 imports and `__udivdi3` linked in; variants with a firmware import, an ABI 3 table import, ABI 5 metadata and a manifest without core are refused, by the Xtensa and the x86-64 validator; the validator of `dce62ad` refuses the probe (`ABI-metadata`); v1–v3 host suites unchanged. The manager now loads ABI 4 through the core v1 runtime (`tests/test_elf.c`, `abi4_runtime_tests`, with the probe's real manifest and a patched REQUIRED declaration). Running v1–v3 examples on the board: PENDING (F7) |
 | T6 | Handles: stale after close, after revoke, after instance restart; forged values; idempotent release; generation retirement | host unit test | **VERIFIED** for the handle table (`tests/test_rep4_handles.c`: every single-bit forgery, 2·10⁶ random values, a full 2²⁰-generation cycle without a repeat, then retirement) |
-| T7 | Teardown order and linearization: completion vs STOP race, cancel vs complete, revoke during a callback, detached write finishing after unload | host (fake workers) + target | SPECIFIED |
-| T8 | Event classes: FIFO overflow drops only stream events; completions and terminal notices exactly once; order by sequence | host | VERIFIED on host (`tests/test_rep4_events.c`, c11 and c2x, ASan/UBSan, mutation-checked); runtime wiring PENDING |
+| T7 | Teardown order and linearization: completion vs STOP race, cancel vs complete, revoke during a callback, detached write finishing after unload | host (fake workers) + target | PARTIAL: the §8.4 order for core resources is VERIFIED on host (`tests/test_elf.c`: handles closed with `REP_ERR_STOPPING` before `on_stop`, no new resource in `on_stop`, `on_destroy` after a failed `init`, SDK memory reclaimed, the table refusing the unloaded instance, mutation-checked). No service has workers yet, so the races, `UNLOAD_BLOCKED` and detached operations remain SPECIFIED |
+| T8 | Event classes: FIFO overflow drops only stream events; completions and terminal notices exactly once; order by sequence | host | VERIFIED on host (`tests/test_rep4_events.c`, c11 and c2x, ASan/UBSan, mutation-checked); wired for core timers and verified through the manager on host (delivery, `F_GAP` after resume, events cleared at STOP) |
 | T9 | No foreign access: workers and GUI never dereference application ranges (instrumented build asserting addresses) | target | SPECIFIED |
 | T10 | Lease caps, expiry, user override, low battery | host + device | SPECIFIED / PENDING thresholds |
 | T11 | Call-site checks on Xtensa and RISC-V: `uint64_t` out-parameters and status returns through function pointers between separately compiled objects | target toolchains, executed on board or simulator | PENDING (no RISC-V board) |
@@ -1085,10 +1115,10 @@ app + EXIT during a request (detached), storage write + USB storage mode
 |---|---|---|
 | F1 | Foundation types (§4, §9.1, `core` v1) reviewed and published as headers passing T1–T3 | **MET** (`include/rep/rep4.h`, `dce62ad`; T1–T3 verified) |
 | F2 | Loader dispatch table, zero-import validator for ABI 4, negative tests T5 | **MET on host and in target compilation** (T5); board part in F7 |
-| F3 | Handle scheme, tombstones and idempotent release (T6) implemented in the runtime | PARTIAL: table implemented and T6 verified on host; wiring into the manager comes with core v1 |
-| F4 | Teardown aligned with §8.4, including UNLOAD_BLOCKED and detached operations (T7) | BLOCKED |
-| F5 | Event classes and dispatcher (T8) implemented: reserved terminal records outside the FIFO, wake-on-post, revoked-not-stale handles; suspend no longer discards completions or terminal notices | PARTIAL: dispatcher implemented and T8 verified on host; revoked-not-stale in the handle table (T6); wake-on-post and runtime wiring come with core v1 |
-| F6 | RPK2 `requires`/`uses`/`permissions` fields and checks at install and launch | BLOCKED (part of EABI) |
+| F3 | Handle scheme, tombstones and idempotent release (T6) implemented in the runtime | **MET on host**: the manager's core v1 uses the table for timers; stale handles across instances and idempotent close verified through the manager (`tests/test_elf.c`) |
+| F4 | Teardown aligned with §8.4, including UNLOAD_BLOCKED and detached operations (T7) | PARTIAL: the §8.4 order is implemented and verified on host for core resources (T7); `UNLOAD_BLOCKED` and detached operations wait for the first service with workers |
+| F5 | Event classes and dispatcher (T8) implemented: reserved terminal records outside the FIFO, wake-on-post, revoked-not-stale handles; suspend no longer discards completions or terminal notices | PARTIAL: dispatcher implemented and T8 verified on host; revoked-not-stale in the handle table (T6); wired into the manager for core timers; wake-on-post waits for the first cross-task producer (no ABI 4 service posts from another task yet) |
+| F6 | RPK2 `requires`/`uses`/`permissions` fields and checks at install and launch | PARTIAL: the launch check of the ELF manifest (REQUIRED services, majors, minors, features, install-time permissions) is implemented and verified on host; the RPK2 install-time fields and checks are not implemented |
 | F7 | One device run of the EABI gate on both boards with an ABI 4 stopwatch and sound app | PENDING |
 | F8 | Measured values for §9.5 limits on both boards | PENDING (values may change later; only the fields freeze) |
 
