@@ -1,403 +1,968 @@
-# Device services for applications (ABI 4 service catalog)
+# Device services for applications (ABI 4)
 
-**Status: proposal for EABI, 2026-12-08. Not an architectural decision yet.**
-It defines how applications reach every peripheral of the device through
-system services, and the semantics they share. Services are implemented in
-stages ([roadmap](roadmap.md)); this document fixes the shape of all of them
-before ABI 4 is frozen, so that later stages add tables without changing the
-common contract.
+Normative contract of the ABI 4 foundation and the device service catalog.
+Services are implemented in stages ([roadmap](roadmap.md)). This document
+fixes the foundation they share, so that adding or extending a service, or
+supporting another board or chip, does not need another ABI generation.
 
-Labels used below: **Fact** (source in the repository), **Decision** (already
-recorded elsewhere, with a link), **Proposal** (this document, open until
-accepted), **Pending** (an experiment with a method and a pass criterion).
+**Status (2026-12-08).** The user accepted the 17-service catalog, the service
+IDs and the five §9 decisions of the first draft, with the requirements listed
+in §0.2. The architecture review below revised the draft. **ABI 4 is not
+frozen**; §17 lists the conditions. No firmware service has been implemented
+for ABI 4.
 
-## 1. Goals and non-goals
+## 0. How to read this document
+
+### 0.1 Labels
+
+| Label | Meaning |
+|---|---|
+| **VERIFIED** | Confirmed by code (file:line) or by a test run, named in place |
+| **SPECIFIED** | Design decision; normative for ABI 4 implementations and applications |
+| **PENDING** | Needs a hardware test or measurement; method and criterion given |
+| **BLOCKED** | Must be resolved before ABI 4 can be frozen (§17) |
+
+"Must", "must not" and "may" are normative in SPECIFIED text.
+
+### 0.2 Accepted requirements (user decision, 2026-12-08)
+
+1. Service IDs are permanent and never reused.
+2. The microphone has a mandatory system recording indicator and a global
+   switch that applications cannot bypass. §7 states the scope of that
+   guarantee: it holds on every path through the SDK and the system, and a
+   native application that programs hardware directly is outside it.
+3. Applications may request keep-screen-on, brightness and sleep inhibition.
+   The system keeps overriding control (§11).
+4. The microphone stage comes after E4c, with one shared arbitration for audio
+   input and output (§12.7, roadmap).
+5. Resource limits and queue depths are set by measurement and readable at
+   runtime (`core.limits`, service descriptors).
+
+## 1. Goals, non-goals, trust
 
 Goals:
 
-- An application can use every peripheral of the device that is useful to
-  applications: display, touch, speaker, microphones, motion sensor, battery
-  and power state, time, storage (internal and removable), randomness and,
-  later, network.
-- The interface does not depend on the board. An application learns what the
-  device offers (services, feature bits, numeric descriptors), never which
-  board it runs on.
-- The system arbitrates every shared resource, attributes every resource to
-  an application instance, and releases everything automatically on stop.
+- Applications can use every peripheral of the device that is useful to them,
+  through system services, without knowing the board.
+- One foundation (ABI 4) carries independently versioned service contracts.
+- The system arbitrates shared resources, attributes every resource to an
+  application instance and reclaims everything without the application's
+  cooperation.
 
-Non-goals (unchanged architecture, REP §§1.4, 4–10, AGENTS.md):
+Non-goals (REP §§1.4, 4–10, AGENTS.md): no bus, register, GPIO, driver, LVGL,
+FreeRTOS or ESP-IDF object in the ABI; no background execution of an unloaded
+ELF; no process isolation. The trust model is in §7.
 
-- No access to buses, registers, GPIO, drivers, LVGL, FreeRTOS or ESP-IDF
-  objects. There is no "raw I²C" or "raw framebuffer" service.
-- No background execution of an unloaded ELF. Work that must outlive the
-  application (deadlines, alarms) is owned by the system.
-- No isolation claim. A native ELF is trusted, unisolated code; the symbol
-  allowlist and manifest declarations are compatibility and UX controls, not
-  memory protection (REP §21.1).
+## 2. Verified baseline (firmware at `fa9093c`)
 
-## 2. Facts this design rests on
-
-| Fact | Source |
-|---|---|
-| Today an application can import `rep_abi_v3` (log, time, allocator, one periodic timer, up to 8 widgets), `rep_storage_v1` (one 512 B blob) and `rep_audio_v1` (one PCM stream). No other device service is exported. | [manager.c](../components/roundie_elf/manager.c) resolver, [validate.c](../components/roundie_elf/validate.c) |
-| Touch reaches applications only as widget events; v3 states "no raw touch". | [rep_app_v3.h](../include/rep/rep_app_v3.h) |
-| Battery data exists in firmware for both boards, but only watch faces (RWF) receive it. | [roundie_board.h](../components/roundie_board/include/roundie_board.h), [rwf_face_v1.h](../include/rwf/rwf_face_v1.h) |
-| Both boards carry an ES7210 microphone ADC on the same I²S clocks as the ES8311 output codec. Neither board has a microphone driver in this repository. | [1.85B audit](hardware-audit.md), [1.75C audit](hardware-audit-1.75c.md) |
-| Both boards carry a QMI8658 IMU on the shared I²C bus. No driver exists; interrupt routing is unverified on both. | same audits, roadmap E5 |
-| 1.85B has a PCF85063 RTC and a BQ27220 gauge (voltage, current, temperature, capacity). 1.75C has no external RTC and an AXP2101 PMIC that reports no current, temperature or capacity. | audits, 1.75C `board.c` |
-| 1.85B documents a microSD slot (SDMMC, no driver). The 1.75C audit lists no card slot. | audits |
-| BOOT (GPIO0) is the system power-menu key on both boards. The 1.85B PWR key has no MCU signal; the 1.75C PWR key reaches GPIO3, unused. | audits, [power-manager.md](power-manager.md) |
-| The UI coordinate space is 360 × 360 on both boards; 1.75C scales to 466 × 466. | roadmap E2/E6 |
-| Screen off keeps LVGL and applications running. | [power-manager.md](power-manager.md) |
-
-**Decisions already recorded** (roadmap EABI): one ABI number (4); modular
-service getters; a 64 B event with 24 B of payload; manifest hard
-requirements as `(service_id, feature_mask)`; imports verified as the
-declaration of SDK use; distinct non-fatal codes for "busy" and "stopping".
-
-## 3. Discovery: services, features, descriptors
-
-Three levels, each answering a different question:
-
-1. **Symbol** — *does this firmware implement the service contract?* The
-   application imports `rep_<service>_v<N>`. A firmware that does not know the
-   symbol refuses the ELF at install and at launch (existing loader rule; weak
-   imports are not used, roadmap EABI). This is the SDK level, not the hardware.
-2. **Feature mask** — *what does this device offer now?* `rep_core->service_info()`
-   returns the state and feature bits of any service ID, including services the
-   application did not import. A getter returns `NULL` when the service has no
-   features on this device; the application then runs without it.
-3. **Descriptor** — *how much of it?* Each service table has `describe()`,
-   which fills a versioned, service-specific struct: ranges, rates, geometry,
-   channel counts. Applications use numbers from the descriptor, not constants
-   tied to a board.
-
-The manifest lists **hard requirements** `(service_id, feature_mask)`. Manager
-compares them with the device before transfer; firmware checks them again at
-install and at launch. Anything not listed is optional: the application imports
-the getter, checks features at runtime and degrades.
-
-Service state:
-
-| State | Meaning | Example |
+| # | Fact | Evidence |
 |---|---|---|
-| `ABSENT` | No hardware or no implementation on this device. Permanent for this boot. | Removable storage on 1.75C |
-| `PRESENT` | Usable, subject to arbitration. | Speaker |
-| `UNAVAILABLE` | Hardware exists but the system holds it or it failed; `reason` says why. A `SERVICE_STATE` event announces every change. | IMU failed its probe; card removed |
+| V1 | ABI 1–3 ELFs import table getters by name; the allowlist is five names, checked per declared ABI in three places. | `validate.c:44-62`, `manager.c:662-681` |
+| V2 | An unresolved import refuses the ELF at install and launch. | `validate.c:201`, `manager.c:680` |
+| V3 | `.rep.abi` accepts ABI 1, 2, 3; entry selection falls through to v3 and the start path to v2 for any other value. | `validate.c:138, 207-208`, `validate_x86_64.c:290, 338`, `manager.c:1207` |
+| V4 | Every getter is exact-version (`required_version != V1` → NULL) and every struct check is `struct_size != sizeof`. | `manager.c:408, 461, 477, 527, 602, 310, 1220`; `bridge.c:178, 304, 386` |
+| V5 | ABI calls are accepted only on the executor, inside a callback, for the current instance. | `manager.c:212-216` |
+| V6 | Instance ids are a per-boot `uint32` counter, refused at `UINT32_MAX`. Timer and UI handles are global per-boot counters; audio stream handles wrap (skipping 0). | `manager.c:161-172, 417-422`; `bridge.c:326-343`; `audio.c:428-433` |
+| V7 | No worker, GUI or DMA path touches application memory: UI text, PCM and the blob are copied on the executor. | `manager.c:278, 513, 571`; `resource-manager.md` |
+| V8 | An exception or stack-guard hit in an ELF panics and restarts the device; a crash record survives in RTC no-init memory. A callback that does not return trips the task watchdog (10 s) and restarts. No forced unload exists. | `executor_stack.c:209`, `executor.c:89-113`, `main.c:1168-1189`, `sdkconfig.defaults` |
+| V9 | Teardown runs on the executor between callbacks, so no ELF frame is on the stack at unload. The UI destroy acknowledgement is retried without bound; the audio release gives up after 200 ms and proceeds (safe because the ring holds copies). | `manager.c:779-864, 998`; `bridge.c:477-528`; `audio.c:484-513` |
+| V10 | SUSPEND/RESUME exist in the runtime, discard queued events and pause the timer, and are triggered only by the diagnostics protocol. The launcher and PowerManager unload instead. Audio is not closed on suspend. | `manager.c:1024-1034`; callers: `elf_diagnostics.c:256` only; `launcher.c:413` |
+| V11 | Light sleep ends any foreground application and relaunches Home afterwards; a running app never blocks sleep. Light sleep is entered only on explicit request (power menu, RW1). Audio busy refuses sleep. | `power-management-m8-b.md` §"Behaviour change"; `power.c:139-159`; `power_manager.c` (comment at 183-184 is stale) |
+| V12 | Power inhibitors: 8 slots, kinds CPU_AWAKE / DISPLAY_AWAKE / NO_DEEP_SLEEP, 10 min maximum, no renewal, no application owner; expiry is logged as a leak. No low-battery or charging policy exists. | `inhibit.h:17-26`, `inhibit.c:36-109`, `power_manager.c` |
+| V13 | Both boards have an ES7210 microphone ADC on the same MCLK/BCLK/LRCK as the ES8311 output codec; no microphone driver exists. Both have a QMI8658 without a driver. 1.85B: BQ27220 gauge, PCF85063 RTC, microSD slot. 1.75C: AXP2101 (voltage, percent, charging only), no RTC, no card slot in the audit. | `hardware-audit.md`, `hardware-audit-1.75c.md`, 1.75C `board.c:757` |
+| V14 | The existing REP headers (v1–v3) do not compile as C++ (`_Static_assert` at namespace scope, no `extern "C"`); `rwf_face_v1.h` uses `requires` as a member name, a C++20 keyword. | g++ 15 and host g++, this review |
+| V15 | The ELF validator checks structure, relocations and import names only; `.text` is arbitrary machine code, loaded into PSRAM in the firmware address space. The stack guard detects overflow only and its fault path is untested on a board. | `validate.c:149-157`, `idf/executor_stack.c:1-28` |
 
-**Board independence rules** (Proposal):
+## 3. Versioning
 
-- Coordinates are logical 360 × 360 pixels with the round shape described by
-  the display descriptor. Scaling is the system's job.
-- Physical quantities use fixed SI-derived integer units: mV, mA, 0.1 °C, mg,
-  milli-degrees per second, Hz, percent.
-- Board differences in fidelity are feature bits (for example battery current
-  exists only where the gauge measures it), never board identifiers.
-- No call returns a board name, chip name or pin. System diagnostics keep those.
+### 3.1 Two layers (SPECIFIED)
 
-## 4. Common ABI 4 types (Proposal)
+**Foundation (ABI generation 4).** The things the loader and every service
+share: the ELF entry convention, the application descriptor, the callback
+context, the event record, the status-code space, handle rules, the service
+table header, the struct-extension rules (§4) and the `core` service. Only an
+incompatible change to one of these creates ABI 5.
+
+**Service contracts.** Each service has a permanent ID and a contract
+identified by `(service_id, major, minor)`:
+
+- `major` changes only for an incompatible change; it selects a different
+  table type (`rep_audio_out_v2_t`).
+- `minor` counts compatible revisions of one major; the table's `struct_size`
+  says which members exist.
+
+Adding a service, or a minor revision of one, changes nothing in the
+foundation and no existing binary.
+
+### 3.2 No imports: services are obtained at run time (SPECIFIED)
+
+An ABI 4 ELF imports **no symbol**. It defines `rep_app_entry_v4(const
+rep_core_v1_t *core)` and the `.rep.abi` metadata. It obtains every other
+service with `core->service_get(instance, service, major, min_minor, &table)`.
+
+Reason: an unresolved import refuses the whole ELF (V2). With one symbol per
+service, an application that could run without a microphone could not even
+load on firmware that lacks `rep_audio_in`, and a removed getter would break
+every installed application. Run-time lookup lets an application degrade, and
+lets firmware drop or replace a major without breaking the loader. The ELF
+validator for ABI 4 refuses any undefined symbol, which also removes the
+three-place allowlist (V1) from ABI 4.
+
+This replaces, for ABI 4, the roadmap EABI decision "verified imports declare
+SDK use". Use is declared in the manifest instead (§3.5), and the checks at
+install, launch and call keep the same strength (none of them is isolation, §7).
+
+### 3.3 Negotiation (SPECIFIED)
+
+`service_get(service, major, min_minor, &table)` returns:
+
+| Result | Condition |
+|---|---|
+| `REP_OK`, table with `minor >= min_minor` | contract supported, service present, permission granted |
+| `REP_ERR_UNSUPPORTED` | firmware does not implement this major, or implements only a lower minor, or the device lacks the service |
+| `REP_ERR_DENIED` | not declared in the manifest, refused by the user, or disabled globally |
+| `REP_ERR_UNAVAILABLE` | present and permitted, but held by the system or faulted; retry after `SERVICE_STATE` |
+
+`service_info()` distinguishes the cases precisely (major range, minor, state,
+permission, features) without obtaining a table. Precedence when several
+apply: UNSUPPORTED, DENIED, UNAVAILABLE, BUSY. A table, once returned, stays
+valid for the life of the instance, even if the service becomes unavailable;
+its calls then return `REP_ERR_UNAVAILABLE`.
+
+An application that wants an optional member of a newer minor requests the
+oldest minor it can run with and tests the member:
 
 ```c
-/* Status: every operation returns int32_t. Handles come back through an out
- * parameter, unlike v3 where 0 meant "refused" with no reason. */
-#define REP_OK               0
-#define REP_ERR_INVALID     (-1)  /* bad argument, pointer outside app memory */
-#define REP_ERR_STALE       (-2)  /* handle of another type, owner or generation */
-#define REP_ERR_UNSUPPORTED (-3)  /* feature absent on this device */
-#define REP_ERR_UNAVAILABLE (-4)  /* present, but held by the system or faulted */
-#define REP_ERR_BUSY        (-5)  /* transient: retry later; not an error */
-#define REP_ERR_LIMIT       (-6)  /* per-instance quota reached */
-#define REP_ERR_STOPPING    (-7)  /* instance is stopping; not an error */
-#define REP_ERR_DENIED      (-8)  /* not declared in the manifest or user setting */
-#define REP_ERR_NO_MEMORY   (-9)
-#define REP_ERR_IO          (-10)
-
-typedef uint32_t rep_handle_t; /* opaque, nonzero, never reused within a boot */
-
-typedef struct {
-    uint32_t struct_size;
-    uint16_t service;     /* REP_SVC_* */
-    uint16_t state;       /* REP_SVC_ABSENT / PRESENT / UNAVAILABLE */
-    uint32_t max_version; /* highest table version offered */
-    uint32_t features;    /* REP_<SVC>_F_* bits available now */
-    uint32_t reason;      /* REP_REASON_* when UNAVAILABLE */
-} rep_service_info_t;     /* 20 B */
-
-typedef struct {
-    uint16_t service;        /* source service */
-    uint16_t kind;           /* service-defined event kind */
-    uint32_t flags;          /* REP_EVENT_F_COALESCED, _DROPPED, _FINAL, _GAP */
-    rep_handle_t handle;     /* resource the event is about, 0 if none */
-    uint32_t revision;       /* source state revision, for "read latest" */
-    uint32_t correlation;    /* operation id or gesture id */
-    uint32_t payload_length; /* bytes of data[] used, 0..24 */
-    uint64_t monotonic_us;   /* when the reported state held */
-    uint8_t data[24];        /* fits six int32 (one IMU sample) */
-    uint32_t reserved[2];
-} rep_event_v4_t;            /* 64 B, 8-byte aligned on Xtensa and x86-64 */
+#define REP_HAS(table, member) \
+    (offsetof(__typeof__(*(table)), member) + sizeof((table)->member) <= (table)->header.struct_size)
 ```
 
-Every service table starts with `uint32_t version; uint32_t struct_size;`, is
-returned by `rep_<service>_v<N>(uint32_t required_version)`, and takes
-`uint32_t instance` as its first argument, as today. Within one getter, a
-newer `version` only appends members; an incompatible change is a new getter
-name. Layout assertions cover Xtensa and `linux-x64.rep1`, as in the v3 headers.
+(`__typeof__` is accepted by GCC and Clang in C11 and C++ modes; the public
+header will also provide a portable form taking the type name.)
 
-## 5. Resource and access semantics
+### 3.4 Compatible and incompatible changes (SPECIFIED)
 
-### 5.1 Ownership
+Compatible (same major, `minor + 1`):
 
-Every handle belongs to one instance, has a type and a generation, and is
-checked on every call (REP §10.2). Each type has a per-instance quota reported
-in the service descriptor; exceeding it returns `REP_ERR_LIMIT`.
+- append a function to a table, or a field to a data struct (§4.3);
+- add a feature bit, an event kind, a status reason, a flag on input;
+- widen an accepted range.
 
-### 5.2 Access classes
+Applications must ignore unknown event kinds, unknown output flag bits and
+unknown reasons, and must treat unknown negative status codes as failure.
+Firmware must refuse unknown input flag bits and non-zero reserved input
+fields with `REP_ERR_INVALID`; this is what lets an application probe a newer
+flag safely.
 
-| Class | What the app holds | Arbitration | Examples |
-|---|---|---|---|
-| **State read** | nothing | none; returns the last system sample with its `monotonic_us`; never bus I/O on the executor | battery, time, display state |
-| **Subscription** | handle | shared: the system runs the device for the most demanding subscriber (system included) and decimates per subscriber | motion samples, battery changes, screen state |
-| **Session** | handle | exclusive or limited count, priority-based preemption | speaker stream, microphone capture, canvas |
-| **Operation** | operation id | queued to a system worker; states per REP §6.4; one completion event | file I/O, HTTP, resource load |
-| **Vote** | handle | aggregated by a system policy with caps | keep screen on, brightness, sleep inhibit |
+Incompatible (new major): removing or reordering members, changing a type,
+unit or meaning, narrowing a range, making an optional behaviour mandatory.
 
-### 5.3 Non-blocking rule
+### 3.5 Manifest declarations (SPECIFIED; part of RPK2)
 
-No service function waits for a bus, the GUI, Flash or the network on the
-executor. Calls validate, copy and enqueue, or return cached state. Long work
-runs in system workers (`io_worker` for `/storage`, decision in roadmap EABI).
+```text
+requires: list of (service, major, min_minor, feature_mask)   hard requirements
+uses:     list of (service, major, min_minor)                optional use
+permissions: bitmask (MIC, NETWORK, REMOVABLE_STORAGE)       consent, §7.3
+```
 
-### 5.4 Arbitration and preemption (Proposal)
+- Manager refuses transfer when a `requires` entry cannot be met on the
+  device; firmware checks again at install and at launch.
+- `service_get` for a service in neither list returns `REP_ERR_DENIED`
+  (`REP_PERM_NOT_DECLARED`). This keeps the declaration honest for
+  cooperating applications and lets Manager show what an application uses.
+- A requirement is about the device (hardware, contract); a permission is about
+  consent. They are never merged.
 
-Priorities, highest first:
+### 3.6 Deprecation and removal (SPECIFIED)
 
-1. `RECOVERY` — Safe Mode, critical battery handling.
-2. `SYSTEM_ALERT` — alarms and deadlines owned by the system (E4).
-3. `FOREGROUND_APP` — the running application.
-4. `SYSTEM_FEEDBACK` — UI sounds and similar.
+- A major, once released in firmware, is supported for at least the rest of
+  that firmware's ABI generation. `service_info` reports `major_min..major_max`.
+- Deprecation is announced by `REP_SVC_F_DEPRECATED` in the service's feature
+  word and in Manager. Removal of a major is allowed only at a firmware release
+  that also bumps the RPK2 compatibility list; installed applications that
+  `require` it are then reported by Manager before the update and refused at
+  launch with a clear reason. Applications that only `use` it get
+  `REP_ERR_UNSUPPORTED` and degrade.
+- The foundation is never removed silently: firmware keeps executing ABI 1–3
+  ELFs (§3.8) and will keep ABI 4 for the life of ABI 5, if one ever exists.
 
-Rules:
+### 3.7 Old and new combinations (SPECIFIED)
 
-- A higher priority preempts a lower one at once. Preemption invalidates the
-  handle in the system, then posts a `REVOKED` event with a reason. It never
-  waits for the application's callback (roadmap E4c).
-- An equal or lower priority request while the resource is held returns
-  `REP_ERR_BUSY`. With `REP_OPEN_F_NOTIFY` the system posts one `AVAILABLE`
-  event when the resource frees, so the application need not poll.
-- No implicit queueing of sessions and no resume of a preempted session: the
-  application reopens.
-
-### 5.5 Lifecycle binding
-
-| Class | SUSPENDED | STOPPING → UNLOADED |
+| Application | Firmware | Result |
 |---|---|---|
-| State read | allowed | `REP_ERR_STOPPING` after STOPPING |
-| Subscription | paused, no delivery; on resume one event with `_GAP` | detached |
-| Session | per service (table in §6); speaker and microphone are closed with reason `SUSPENDED` | closed; worker acknowledgement awaited before buffers are freed |
-| Operation | continues; completion delivered after resume | cancel requested, completion awaited (REP §6.4, §10.4) |
-| Vote | withdrawn; restored on resume | withdrawn |
+| ABI 4, requires service S v1.0 | newer, S v1.3 | runs; sees a longer table; ignores new kinds |
+| ABI 4, requires S v1.3 | older, S v1.1 | refused by Manager and at install/launch, with the reason |
+| ABI 4, uses S v1.3 | older, S v1.1 | runs; `service_get(S,1,3)` → UNSUPPORTED; asks `(S,1,1)` or degrades |
+| ABI 4, uses S v2 | newer that dropped S v1, has v2 | fine; the app asked for v2 |
+| ABI 4, requires S v1 | newer without S v1 | refused at launch, reported by Manager before the update |
+| ABI 4 | firmware with ABI 1–3 only | refused by the existing validator (V3); a negative test must prove it is not routed to v3 (§16) |
+| ABI 1–3 | ABI 4 firmware | unchanged path (§3.8) |
+| built for xtensa-esp32s3 | RISC-V firmware | refused: binary target mismatch (§4.1) |
 
-Stop order is REP §10.4. No release depends on application code.
+### 3.8 ABI 1–3 (SPECIFIED)
 
-### 5.6 Event delivery and backpressure (Proposal)
+The v1–v3 getters, structures, exact-size checks and return conventions stay
+unchanged and are never extended. ABI 4 services are not reachable from an
+ABI 1–3 ELF. The loader's ABI dispatch becomes one table `{abi, entry symbol,
+allowed imports, start path}` read by the validator and the resolver (fixes the
+fall-through in V3); the v1–v3 rows are copied verbatim and the existing v1–v3
+tests and example apps must pass on firmware that adds ABI 4.
 
-One bounded queue per instance, with:
+## 4. Binary layout and portability
 
-- **Lifecycle** in a separate reserved path (unchanged).
-- **Completions** reserve their queue slot when the operation is admitted; if no
-  slot is free, admission returns `REP_ERR_BUSY`. A completion is never dropped.
-- **State events** coalesce by `(service, kind, handle)`, latest wins, flag
-  `_COALESCED`; the application can read the current state by `revision`.
-- **Streams** (motion samples, audio levels) keep the newest event and set
-  `_DROPPED` with a count in the next event; batch reads come from a system ring.
-- **Input**: moves coalesce; down/up/cancel are not coalesced. If the queue
-  overflows inside a gesture, the gesture ends as `CANCEL` and its state can be
-  read by gesture id (roadmap E2).
+### 4.1 Source portability and binary targets (SPECIFIED)
 
-## 6. Service catalog
+- **Source portability:** an application that uses only the SDK headers and the
+  documented services builds unchanged for every supported target.
+- **Binary compatibility** exists only within one **binary target**: ISA, ABI
+  variant and floating-point ABI. An RPK2 package names its target; the device
+  refuses others. Xtensa binaries never run on RISC-V or the reverse.
+- Binary targets (names are stable identifiers):
 
-Service IDs are stable numbers; getters carry the table version.
+| Target | Status |
+|---|---|
+| `xtensa-esp32s3` (LX7, windowed ABI) | current |
+| `linux-x64.rep1` (desktop runtime, System V LP64) | current, development |
+| `riscv32-ilp32f` (rv32imafc and extensions as the chip offers) | **PENDING**: candidate for ESP32-P4; extension set and loader relocation support to be verified on hardware and with the pinned toolchain |
+| `riscv32-ilp32` | **PENDING**: candidate for soft-float RISC-V chips |
 
-| ID | Getter | Purpose | Class | Suspend behaviour | Stage |
-|---|---|---|---|---|---|
-| 0x01 | `rep_core_v1` | discovery, log, time, allocator, timers, system info | — | timers paused | EABI |
-| 0x02 | `rep_ui_v1` | widget UI (v3 widgets + round widgets) | session (view) | view hidden | EABI; E2 extends |
-| 0x03 | `rep_display_v1` | geometry, screen state, brightness and keep-on votes | state, subscription, vote | votes withdrawn | EABI (state); votes later |
-| 0x04 | `rep_input_v1` | raw pointer in the app view, gestures, buttons | subscription | paused | E2 |
-| 0x05 | `rep_draw_v1` | canvas and package resources | session, operation | frames refused | E6 |
-| 0x06 | `rep_audio_out_v1` | PCM playback, end reason, arbitration | session | closed | EABI (v3 contract + state); E4c arbitration |
-| 0x07 | `rep_audio_in_v1` | microphone capture | session | closed | new stage, after E4c |
-| 0x08 | `rep_motion_v1` | accelerometer, gyroscope, derived motion | subscription | paused | E5 |
-| 0x09 | `rep_power_v1` | battery and supply state, sleep inhibit vote | state, subscription, vote | votes withdrawn | EABI (state); vote open |
-| 0x0A | `rep_time_v1` | wall time read and change events | state, subscription | paused | EABI |
-| 0x0B | `rep_deadline_v1` | system-owned deadlines that outlive the app | operation (system-owned) | unaffected | E4a/b |
-| 0x0C | `rep_storage_v2` | blob + private files + removable volume | operation | continues | EABI (blob, app-data); files later |
-| 0x0D | `rep_settings_v1` | settings domain written by Manager | state, subscription | paused | E3 |
-| 0x0E | `rep_random_v1` | random bytes and ranges | call | — | E1 |
-| 0x0F | `rep_network_v1` | Wi-Fi connectivity demand and state | vote, subscription | demand withdrawn | E7a |
-| 0x10 | `rep_http_v1` | HTTPS requests | operation | continues | E7c |
-| 0x11 | `rep_media_v1` | decoded stream playback | session | closed | E8 |
+ESP32-S31 is listed by the user as a future target; its ISA details are not
+verified in this repository, so no target name is assigned to it yet. A
+package can carry one ELF per target once RPK2 has a section directory (E6);
+until then one package targets one binary target.
 
-IDs 0x12–0xFF are reserved for later services. Hardware that neither board has
-(vibration motor, heart-rate sensor, GNSS, rotary input) gets no ID until a
-board offers it; adding one is a new getter and does not change §§3–5.
+### 4.2 Data structs and native structs (SPECIFIED)
 
-Not offered to applications, by decision of this proposal: the expansion
-connector, UART, GPIO, USB (system-owned: MSC, recovery), OTA, BootGuard and
-raw partitions.
+- **Data structs** carry values only: fixed-width integers and `char` arrays
+  (UTF-8). They have **one layout on every target**, including LP64 hosts and
+  i386. Event, info, limits, request and result structs are data structs.
+- **Native structs** contain pointers: service tables, the descriptor. Their
+  layout follows the target's pointer size; it is asserted per data model
+  (ILP32, LP64).
+- A data struct never contains a pointer. Buffers are passed as `(pointer,
+  length)` function arguments.
 
-### 6.1 `core` (0x01)
+### 4.3 Struct rules (SPECIFIED)
 
-- `service_info(service, out)` — §3.
-- `system_info(out)` — firmware version string, ABI, SDK level, locale tag
-  (BCP 47, UTF-8), 24-hour preference, unit system. No board identity.
-- `log`, `monotonic_us`, `alloc`, `release` — as v3, with status codes.
-- `timer_start(period_ms, flags, out_handle)`, `timer_cancel` — one-shot and
-  periodic; quota in the descriptor (v3 allows one periodic timer).
+1. Types: `uint8_t`, `uint16_t`, `uint32_t`, `int32_t`, `uint64_t`, `int64_t`,
+   `char[N]`. Never C `enum`, `bool`, `float`, `double`, `long`, `size_t`,
+   `intptr_t`, bit-fields or `__attribute__((packed))`. Enumerations and flags
+   are `#define` constants of a fixed-width field type.
+2. 64-bit members sit at offsets that are multiples of 8, and a struct with a
+   64-bit member has a size that is a multiple of 8. (i386 aligns `uint64_t`
+   to 4 inside structs; this rule makes all offsets agree anyway. VERIFIED by
+   the conformance check, §16.)
+3. Padding is explicit (`reserved` members). Reserved members are zero on
+   write; firmware refuses non-zero reserved **input** with `REP_ERR_INVALID`;
+   applications ignore reserved **output**.
+4. **Extension.** Every request, result and info struct starts with
+   `uint32_t struct_size`:
+   - input: the caller sets its compiled size; firmware accepts any size not
+     smaller than the first version of that struct, reads the prefix it knows,
+     and requires any bytes beyond its own size to be zero (else
+     `REP_ERR_UNSUPPORTED`);
+   - output: the caller sets the size of its buffer; firmware writes
+     `min(caller, firmware)` bytes, zero-fills the rest of the caller's struct
+     and stores the number of bytes written in `struct_size`;
+   - members are only appended; the tail padding of an older version is never
+     reused.
+5. Tables start with `rep_table_header_t {service, major, minor, struct_size,
+   reserved}`; members are only appended within a major (§3.3 `REP_HAS`).
+6. The event record (§9.1) is fixed at 64 B for the whole ABI 4 generation; it
+   is not extended by `struct_size`. Per-kind payloads (24 B) are data structs
+   defined in each service header, each with its own size assertion.
+7. Byte order: native. All current and candidate targets are little-endian;
+   a big-endian target would be a new binary target with its own SDK build.
+   Persistent and transmitted formats (RPK2, storage blobs, protocols) define
+   little-endian explicitly. PCM is little-endian on the wire to the system.
 
-### 6.2 `ui` (0x02)
+### 4.4 Calls (SPECIFIED)
 
-The v3 widget contract and round widgets, rebased on ABI 4 status codes and
-events; E2 adds the progress ring and press/hold/cancel on widgets. Coalescing
-of `ui_update` per widget and property is a recorded decision (roadmap, P2).
+- Every table function returns `int32_t` status (or a non-negative count) and
+  takes `uint32_t instance` first.
+- Arguments are only `uint32_t`, `int32_t` and pointers. No struct, `uint64_t`,
+  float or variadic argument or return by value. 64-bit values and structs go
+  through pointers. (VERIFIED on GCC: a 12-byte struct return uses registers on
+  Xtensa and a hidden pointer on RV32, so by-value structs would tie the ABI to
+  one toolchain's convention.)
+- Every pointer argument has an explicit length or capacity in bytes, must be
+  4-byte aligned unless a function says otherwise, and must point into the
+  application's loaded image or an SDK allocation, never the executor stack
+  (existing v3 rule, `manager.c:246-252`). Firmware never keeps an application
+  pointer after the call returns (§10).
+- The only application function pointers are the descriptor callbacks. No
+  service registers a callback; everything is delivered as an event. Firmware
+  checks that every descriptor callback lies in the loaded executable range.
+- Text is UTF-8 with an explicit length; output text is NUL-terminated within
+  its capacity.
 
-### 6.3 `display` (0x03)
+### 4.5 Headers (SPECIFIED)
 
-Descriptor: logical width and height (360), shape (`ROUND`), radius of the
-visible circle, recommended safe inset for touch targets, pixel format for
-`draw` (`RGB565`), and the hint `EMISSIVE` (black costs less power and long
-static content should move). Features: `F_BRIGHTNESS_VOTE`, `F_KEEP_ON_VOTE`,
-`F_EMISSIVE`.
+Public headers compile without warnings as C11, C17, C23, C++17 and C++20 with
+`-Wall -Wextra -pedantic`, use `extern "C"`, and use a `REP_STATIC_ASSERT`
+macro (`static_assert` in C++, `_Static_assert` in C). Layout assertions cover
+ILP32 and LP64. The v1–v3 headers get the same guards in a separate, layout-
+neutral change (V14); `rwf_face_v1.h`'s `requires` member is a C++20 problem to
+be fixed in RWF's own versioning.
 
-- `state(out)` — `ON`, `DIMMED`, `OFF`; events on change. Applications lower
-  their rates while `OFF` instead of being suspended (fact: screen off keeps
-  apps running).
-- `vote_keep_on(out_handle)`, `vote_brightness(percent, out_handle)`,
-  `vote_release(handle)` — foreground only, capped by system policy (maximum
-  duration, maximum brightness on battery), withdrawn on suspend and stop. The
-  user's own brightness setting and the power menu always win.
+## 5. Discovery, availability, permission, arbitration
 
-### 6.4 `input` (0x04)
+Five independent questions, each with one answer channel (SPECIFIED):
 
-- `subscribe(flags, out_handle)` — pointer events inside the application's
-  view in logical coordinates: `DOWN`, `MOVE` (coalesced), `UP`, `CANCEL`,
-  with a gesture id; gesture events `SWIPE`, `LONG_PRESS`. Edge gestures used
-  for system navigation are reserved: when the system takes a gesture, the
-  application receives `CANCEL`.
-- `gesture_state(id, out)` — final state after an overflow.
-- Features: `F_POINTER` (one pointer), `F_BUTTONS` with a button count in the
-  descriptor. Today the count is 0 on both boards: BOOT is the system key, the
-  1.85B PWR key has no MCU signal and the 1.75C PWR line is unused (Pending).
+| Question | Channel | Values |
+|---|---|---|
+| Does firmware implement the contract? | `service_info.major_min..major_max`, `minor_of_max` | range |
+| Is the function physically present? | `service_info.state`, `features` | `ABSENT`, `PRESENT`, `UNAVAILABLE` (+`reason`) |
+| Is it usable right now? | `state == PRESENT` and `SERVICE_STATE` events | — |
+| May this application use it? | `service_info.permission` | `NOT_REQUIRED`, `GRANTED`, `NOT_DECLARED`, `DENIED_BY_USER`, `DISABLED_GLOBALLY` |
+| Who holds it? | result of `open`/`lease` | `REP_OK` or `REP_ERR_BUSY` (+ `AVAILABLE` event on request) |
 
-### 6.5 `draw` (0x05)
+No `READY` or `BUSY` service state exists: "ready" is `PRESENT` with permission,
+and "busy" is an answer to one request, not a property of the service.
 
-A canvas is a widget-sized region inside the view, backed by frames the
-application fills in SDK-allocated memory.
+Feature bits describe capability, never identity. Numeric capability (ranges,
+rates, geometry, channel counts, quotas) comes from each service's
+`describe()` data struct. No call returns a board, chip or pin name.
 
-- `canvas_create(rect, format, frames, out_handle)` — at most the frame count
-  in the descriptor (1 or 2).
-- `frame_acquire(handle, out_frame)` / `frame_submit(handle, frame, dirty_rect)`
-  — a submitted frame belongs to the system until `FRAME_DONE`; a second
-  submit while one is pending returns `REP_ERR_BUSY`.
-- `resource_load(package_index, out_operation)` — package images (I4/I8 with a
-  palette, roadmap E6) prepared by a worker; completion carries a resource
-  handle usable by the canvas.
-- The system scales frames for panels larger than the logical space. Budgets
-  (PSRAM, frame time) come from E6 measurements.
+**Baseline profile (SPECIFIED).** Every REP device provides `core`, `ui`,
+`display` (state and geometry), `input` (one pointer), `power` (battery state),
+`time` and `storage` (blob and private files). An application that requires
+only these runs on every REP device of its binary target.
 
-### 6.6 `audio_out` (0x06)
+## 6. Units and logical device model (SPECIFIED)
 
-The v3 PCM contract (non-blocking `write`, ring, drain, system volume cap),
-plus: state events `STARTED`, `UNDERRUN`, `DRAINED`, `REVOKED(reason)`, the
-end reason readable after close, and priority arbitration (§5.4, E4c).
-Descriptor: sample-rate mask, channel count, ring size.
+- Display: logical 360 × 360 coordinates and a round visible area described by
+  `display.describe()`; the system scales to the panel (1.75C: 466 × 466).
+- Motion: display frame (x right, y up, z out of the screen), mg and mdps.
+- Electrical: mV, mA; temperature 0.1 °C; percentages 0–100.
+- Audio: 16-bit signed PCM; volume as percent of the system level.
+- Time: monotonic microseconds (`uint64_t` via out-parameters); wall time as
+  local days and milliseconds plus UTC offset.
 
-### 6.7 `audio_in` (0x07)
+## 7. Trust model and permissions
 
-- `open(sample_rate, channels, flags, out_handle)` — one capture session.
-  16-bit signed PCM; `read(handle, buffer, capacity)` copies what the system
-  ring holds and never blocks; `LEVEL` events (optional, coalesced) carry RMS
-  and peak for metering without copying samples.
-- Requires a manifest declaration; otherwise `REP_ERR_DENIED`. A system
-  setting can disable microphones for all applications. While capture is
-  active, the system shows a recording indicator outside the application's
-  control. This is a contract and UX control, not isolation (§1).
-- **Shared clocks.** Output and input share MCLK, BCLK and LRCK on both boards
-  (fact, audits). Simultaneous playback and capture therefore need the same
-  sample rate. `F_DUPLEX` is set only after the experiment below; without it,
-  opening capture while playback runs returns `REP_ERR_BUSY`, and vice versa.
-  With it, the second open must match the running rate or gets `REP_ERR_BUSY`.
-- Descriptor: microphone count and which channels carry them, supported rates.
-- Pending: (1) number of populated microphones and ES7210 channel mapping on
-  each board — method: record each channel with a tap near each port;
-  criterion: documented mapping, other channels near silence. (2) duplex —
-  method: play a tone while recording; criterion: no clock glitch on either
-  stream, with the echo level measured.
+### 7.1 What is and is not enforced (SPECIFIED)
 
-### 6.8 `motion` (0x08)
+A native application is trusted, unisolated code in the firmware address space
+(REP §21.1, V15). It can execute any instruction, write any RAM, call any
+firmware address and program any peripheral. The SDK cannot prevent that. The
+firmware guarantees what happens on the paths it owns.
 
-- `subscribe(sensors, period_ms, flags, out_handle)` — the reply contains the
-  granted period. Samples are `int32` triples in mg and mdps in the **display
-  frame**: x to the right of the screen, y to its top, z out of the screen
-  toward the viewer. One accelerometer plus gyroscope sample fills the 24 B
-  payload.
-- `read_latest(handle, out)`; with `F_BATCH`, `read_batch(handle, buf, cap)`
-  from a system ring for rates the event queue should not carry.
-- Derived features, each a bit: `F_ORIENTATION` (face up/down, tilt),
-  `F_TAP`, `F_WAKE_ON_MOTION`, `F_STEPS`. Tap, wake-on-motion and steps depend
-  on the QMI8658 variant and interrupt wiring and stay off until verified
-  (roadmap E5).
-- The sensor runs only while a subscription exists (E5). Rate and power
-  measurements decide the allowed periods.
+| Guarantee | Strength |
+|---|---|
+| SDK calls check owner, handle, permission, quota and state | Enforced on the SDK path |
+| Microphone data is never routed by the system to an application while the global switch is off or permission is absent; the ES7210 and I²S RX are kept off | Enforced on the system path |
+| The recording indicator is shown whenever the system capture path is active; it is drawn by the GUI on the top layer, with no SDK path to hide it | Enforced on the system path |
+| Indicator and switch hold against an application that programs I²S, the ES7210 or I²C directly | **Not guaranteed** |
+| Leases are capped, expire and end at STOP; user actions override them | Enforced on the SDK path |
+| Manifest declarations match use | Enforced for applications that use only the SDK |
+| Stack overflow is detected | Best-effort detection, not isolation (V15) |
+| Memory, Flash and peripheral integrity against arbitrary code | **None** |
 
-### 6.9 `power` (0x09)
+Against a deliberately hostile application the control is provenance: who
+signs and who installs it (REP §21.3–21.4). Manager states this for unsigned
+development packages.
 
-- `battery(out)` — percent (with validity), flags `PRESENT`, `CHARGING`,
-  `EXTERNAL_POWER`, `FULL`, `LOW`, `CRITICAL`; voltage (`F_VOLTAGE`); current
-  (`F_CURRENT`); temperature (`F_TEMPERATURE`). On today's boards the 1.85B
-  gauge offers all three and the 1.75C PMIC offers voltage only.
-- `subscribe` — events on flag change or a percent step, with hysteresis.
-- `vote_sleep_inhibit(max_ms, out_handle)` — `F_SLEEP_INHIBIT`; REP §25 item 25
-  is open and stage 8 deliberately has no application inhibitors. Keep the
-  feature bit off until that decision.
+### 7.2 Permission set (SPECIFIED)
 
-### 6.10 `time` (0x0A)
+Only resources with a privacy or cost consequence need a permission:
 
-- `now(out)` — local days, local milliseconds since midnight, UTC offset,
-  `monotonic_us` at which it held, and flags `VALID`, `PERSISTS_POWER_LOSS`
-  (backed by an independent RTC; set on 1.85B, clear on 1.75C), `SYNCED`.
-- Events: `MINUTE` (existing v3 clock event), `CHANGED` (jump or sync),
-  `ZONE_CHANGED`.
+| Permission | Covers |
+|---|---|
+| `MIC` | `audio_in` |
+| `NETWORK` | `network`, `http`, network use by `media` |
+| `REMOVABLE_STORAGE` | the removable volume of `storage` |
 
-### 6.11 `deadline` (0x0B)
+Power leases, motion, private storage and all other services need no
+permission; they are declared in `uses`/`requires` only.
 
-Roadmap E4a/E4b/E3: deadlines keyed by package ID and a logical key, owned by
-the system after the application unloads, able to wake the device from light
-sleep and shown by a system notification. Arming, reading and cancelling are
-the only application calls; firing never runs application code.
+### 7.3 Consent, checks, revocation (SPECIFIED)
 
-### 6.12 `storage` (0x0C)
+- Consent is given at install: Manager shows the permissions with the package.
+  On the device, Settings → applications shows one switch per granted
+  permission; Quick Settings has the global microphone switch.
+- Checks: install and launch (declarations against the device), `service_get`
+  and every `open` (permission state).
+- Revocation while running (switch off, per-app toggle off): the system
+  invalidates the affected handles first, stops the hardware path, then posts
+  `REVOKED(reason = PERMISSION)`. Later calls return `REP_ERR_DENIED`. The
+  application keeps running.
 
-- The v1 blob stays (512 B, RAM-backed, written after unload).
-- Private files under `/storage/app-data/<id>` (roadmap EABI): `open`, `read`,
-  `write`, `close`, `remove`, `list` as operations on `io_worker`, with a
-  per-application quota. Paths are relative to the volume root; `..` and
-  absolute paths are refused.
-- Volumes: `PRIVATE` (always), `REMOVABLE` (`F_REMOVABLE`; microSD on 1.85B
-  once a driver exists). Removal posts `SERVICE_STATE` and fails open handles
-  with `REP_ERR_UNAVAILABLE`. No access to system partitions or other
-  applications' data.
+## 8. Resources and lifecycle
 
-### 6.13 Settings, random, network, HTTP, media (0x0D–0x11)
+### 8.1 Handles (SPECIFIED)
 
-Contracts as in roadmap E3, E1, E7a–c and E8, expressed with this document's
-classes: settings are state with change events; random is a plain call;
-network is a connectivity vote with state events; HTTP requests and media
-playback are operations and sessions with cancellation acknowledged by a worker.
+- `rep_handle_t` is an opaque, non-zero `uint32_t`, returned only through an
+  out-parameter.
+- Valid only if its type, slot, generation, owner instance and state all match
+  a live entry. Firmware encodes this as `type:4 | slot:8 | generation:20`;
+  the encoding is not part of the ABI and applications must not decode it.
+- Each slot's generation starts at a random value at boot and advances on every
+  release, revocation and expiry. Generations never reset per instance. A slot
+  whose generation would wrap is retired until reboot.
+- Guarantee: a handle of an earlier instance in the same boot is always
+  rejected (the owner check); a handle persisted across a reboot is rejected
+  except with probability 2⁻²⁰ per lookup, and only for the same slot and type.
+  Applications must not persist handles.
+- **Revoked is not stale.** A handle the system revokes (preemption,
+  permission loss, card removal, expiry) stays owned by the instance in state
+  REVOKED until the application closes it or stops. Calls on it return
+  `REP_ERR_UNAVAILABLE`; `core.handle_status` gives the reason. `REP_ERR_STALE`
+  means a programming error only: a closed handle, another instance's handle,
+  or a forged value.
+- Closing a closed, revoked, expired or system-detached handle of the same
+  instance returns `REP_OK` (idempotent).
+- A terminal handle keeps a **tombstone** (final status, reason) until its slot
+  is reused; `core.handle_status(handle, &out)` is the only call that accepts a
+  tombstoned handle.
+- Handle churn exhausting slots is accepted under the trust model (§7.1); it
+  denies service, it does not corrupt memory.
 
-## 7. Implementation map (system side only, not ABI)
+### 8.2 Access classes and state machines (SPECIFIED)
 
-| Feature | 1.85B | 1.75C |
+Linearization points (**LP**) are under the owning service's table lock; once
+an LP is passed, every later call and event observes the new state.
+
+**State read** — no handle, no states. Returns the last system sample with its
+`monotonic_us` and `revision`, copied atomically from a system snapshot; never
+touches a bus on the executor. Allowed in every state, including `on_stop`.
+
+**Subscription**
+
+| From | Trigger | To | LP / notes |
+|---|---|---|---|
+| — | `subscribe` | ACTIVE | entry published |
+| ACTIVE | suspend | PAUSED | no delivery; does not count toward device demand |
+| PAUSED | resume | ACTIVE | one event with `F_GAP` |
+| ACTIVE, PAUSED | `close` / STOPPING | CLOSED | generation advanced |
+| ACTIVE | service becomes unavailable | ACTIVE | `SERVICE_STATE` event; samples stop until available |
+
+**Session** (exclusive or limited count)
+
+| From | Trigger | To | LP / notes |
+|---|---|---|---|
+| — | `open` | ACTIVE | device ownership granted under the arbiter lock |
+| — | `open` while held by equal/higher priority | — | `REP_ERR_BUSY`; with `REP_OPEN_F_NOTIFY` one `AVAILABLE` later |
+| ACTIVE | `close(drain)` | DRAINING → CLOSED | `COMPLETED` event when drained |
+| ACTIVE | `close(now)` | CLOSED | — |
+| ACTIVE, DRAINING | higher-priority claim, permission loss | REVOKED | under the service lock, before the hardware is handed over; later calls return `REP_ERR_UNAVAILABLE`; then `REVOKED(reason)`. A call racing the revoke either completes before the LP or sees REVOKED. Revocation never waits for an application callback |
+| REVOKED | `close` / STOPPING | CLOSED | `REP_OK` |
+| ACTIVE | suspend | REVOKED(`SUSPENDED`) if the service's table in §12 says so | — |
+| any | STOPPING | CLOSED | §8.4 |
+
+**Operation** (REP §6.4 extended)
+
+| From | Trigger | To | LP / notes |
+|---|---|---|---|
+| — | `submit` | PENDING | record inserted; quota checked; input copied |
+| PENDING | worker takes it | RUNNING | — |
+| PENDING, RUNNING | `cancel` | CANCEL_REQUESTED | returns `REP_OK` |
+| RUNNING, CANCEL_REQUESTED | worker ends | READY(COMPLETED, FAILED, CANCELLED) | terminal compare-and-set; the first terminal state wins |
+| READY | delivered | RETIRED | exactly one `COMPLETED` event, `status` = final status |
+| READY | STOPPING | RETIRED | not delivered |
+| PENDING, RUNNING, CANCEL_REQUESTED | STOPPING | DETACHED | worker finishes or cancels on its own buffers (§10) and frees them; no delivery |
+
+`cancel` after READY returns `REP_OK` and the completion is still delivered
+once. A completion is delivered exactly once while the instance is RUNNING;
+while SUSPENDED it waits in the operation table.
+
+**Lease** (power votes, §11)
+
+| From | Trigger | To | LP / notes |
+|---|---|---|---|
+| — | `lease(kind, args)` | ACTIVE | capped by policy; absolute deadline set |
+| ACTIVE | `renew` | ACTIVE | deadline moved, within the cap |
+| ACTIVE | deadline passed | EXPIRED | `EXPIRED` event |
+| ACTIVE | user action, battery or system policy | REVOKED | `REVOKED(reason)` |
+| ACTIVE | suspend | REVOKED(`SUSPENDED`) | not restored; the app requests again after resume |
+| ACTIVE | `close` / STOPPING | CLOSED | — |
+
+### 8.3 Lifecycle behaviour (SPECIFIED)
+
+| Class | SUSPENDED | STOPPING | After UNLOADED |
+|---|---|---|---|
+| State read | allowed | `REP_ERR_STOPPING` | — |
+| Subscription | PAUSED | CLOSED at step 3 | — |
+| Session | per service (§12); revoked ones keep a tombstone | CLOSED at step 3–5 | — |
+| Operation | runs; completion held | READY → RETIRED; running → DETACHED | detached ones may finish |
+| Lease | REVOKED(`SUSPENDED`) | CLOSED | — |
+| Timers | paused; a periodic timer restarts its phase on resume and never accumulates ticks; a one-shot that came due fires once after resume with `F_GAP` | cancelled | — |
+
+SUSPEND has no production trigger today (V10). The contract above is what a
+future trigger (for example a system overlay) must provide; until one exists,
+the launcher unloads applications and PENDING device tests for suspend are not
+required for the freeze.
+
+**Calls in `on_stop` and `on_destroy`.** Allowed: state reads, blob read and
+write (as today, `manager.c:486, 849`), closing or releasing the instance's
+own handles, leases and memory, `log`, and private-file write submissions
+whose data is copied at submission (§10.1); those run DETACHED after the
+instance ends, bounded by the operation quota, and their result is not
+delivered. Refused with `REP_ERR_STOPPING`: new sessions, subscriptions, leases,
+timers, reads and UI changes.
+
+### 8.4 Teardown order (SPECIFIED)
+
+1. **LP1:** STOPPING; admission closed under the runtime lock. New resource
+   calls return `REP_ERR_STOPPING`; releases succeed (idempotent).
+2. A callback that is already running finishes (teardown runs on the executor
+   between callbacks, V9).
+3. Invalidate all handles of the instance (generations advanced, tombstones
+   written); detach subscriptions; end leases; clear the event FIFO; retire
+   READY completions.
+4. Request cancellation of sessions and operations; hardware paths stop feeding
+   application-visible buffers.
+5. Call `on_stop` (bounded by the callback budget). Releases return `REP_OK`;
+   storage writes may be submitted (§8.3).
+6. Wait up to `T_ack` for session and GUI acknowledgements. Operations do not
+   delay unload: they are DETACHED and own their buffers (§10).
+   If an owner that may still read application-visible memory has not
+   acknowledged, the instance enters **UNLOAD_BLOCKED**: the ELF and its
+   memory stay quarantined, launching and package writes are refused, a
+   diagnostic is recorded, and a restart is scheduled when Flash is idle.
+   Memory is never freed on a timeout.
+7. Call `on_destroy`.
+8. Retire the UI tree in the GUI; free system memory lent to the application
+   (frames, §10.3).
+9. Free SDK allocations.
+10. **LP2:** unload the ELF.
+
+Today's order differs (V9: timer detach before `on_stop`, UI wait without bound,
+audio proceeding after 200 ms). §17 lists aligning it.
+
+### 8.5 Faults (SPECIFIED, from V8)
+
+- An exception or stack-guard fault in application code restarts the device; a
+  crash record names the application. There is no in-place recovery, and none
+  is promised: native code may have corrupted system memory.
+- A callback that does not return restarts the device through the task
+  watchdog. Unloading code that may be on the stack is forbidden.
+- EXIT during a long callback waits for the callback; the watchdog bounds the
+  wait. **PENDING:** a shorter executor deadline (method: separate watchdog user
+  for the executor with a 2 s limit; criterion: EXIT on a looping application
+  ends in a crash record and restart within 3 s, no false trigger in the E0
+  stopwatch scenarios).
+- System state that must survive a fault (deadlines, §12.11) is kept outside
+  the instance (RTC no-init memory with CRC or NVS).
+
+## 9. Events and backpressure
+
+### 9.1 Event record (SPECIFIED; layout VERIFIED on 8 targets, §16)
+
+```c
+typedef struct {
+    uint16_t service;        /* REP_SVC_* */
+    uint16_t kind;           /* 0x0001..0x00FF common, 0x0100.. per service */
+    uint32_t flags;          /* REP_EVENT_F_* */
+    rep_handle_t handle;     /* 0 if none */
+    uint32_t revision;       /* source revision */
+    uint32_t correlation;    /* operation or gesture id */
+    uint32_t payload_length; /* 0..24 */
+    uint64_t monotonic_us;   /* when the reported state held */
+    int32_t status;          /* final status or reason */
+    uint32_t dropped;        /* with F_DROPPED: events lost since last delivery */
+    uint8_t data[24];        /* per-kind data struct */
+} rep_event_v4_t;            /* 64 B */
+```
+
+Common kinds: `SERVICE_STATE`, `AVAILABLE`, `REVOKED`, `COMPLETED`, `EXPIRED`.
+The event pointer is valid only during `on_event`.
+
+### 9.2 Delivery classes (SPECIFIED)
+
+| Class | Storage | Guarantee while RUNNING | Overflow |
+|---|---|---|---|
+| **Lifecycle** | runtime control path | always delivered as callbacks | cannot overflow |
+| **Terminal notices** (`REVOKED`, `EXPIRED`, session `COMPLETED`) | flag in the handle's tombstone | exactly once | cannot overflow: one per handle, bounded by `max_handles` |
+| **Completions** | operation table | exactly once | cannot overflow: bounded by `max_operations` |
+| **State** (battery, display state, time change, service state, timer ticks) | dirty flag per source | latest value, `F_COALESCED` | cannot overflow: one per source |
+| **Stream** (motion samples, input moves, audio levels) | per-instance FIFO | best effort | drop oldest, `F_DROPPED` and `dropped` on the next event of that source |
+
+Input `DOWN`/`UP`/`CANCEL` are terminal-or-state records of a gesture table, so
+a gesture always ends with `UP` or `CANCEL` (roadmap E2).
+
+The FIFO holds only stream events. Its capacity is `limits.event_queue_capacity`.
+
+### 9.3 Order (SPECIFIED)
+
+Each produced event gets a sequence number. The dispatcher delivers pending
+items in sequence order across all classes; a coalesced item takes the number
+of its newest update. Consequences:
+
+- for one handle, events arrive in production order, and the terminal notice is
+  the last event for that handle (pending stream events of a handle are purged
+  when it becomes terminal);
+- `REVOKED` is produced after the revocation's LP, so a call made while
+  processing any earlier event already gets `REP_ERR_UNAVAILABLE`;
+- a coalesced state event is delivered at the position of its newest update
+  and reflects the state then; completions and terminal notices carry the
+  service `revision` at their LP, which is the only reliable way to order them
+  against state. (Today's FIFO merge keeps the *older* position,
+  `manager.c:893-924`, which can show a newer state before an older failure.)
+- lifecycle callbacks are not reordered with events: events produced before a
+  lifecycle transition are delivered (or retired) according to §8.3 before the
+  transition's callback.
+
+### 9.4 Producers and a stalled application (SPECIFIED)
+
+- Posting never blocks and never allocates. A producer that finds the FIFO
+  full drops the oldest stream event. Posting wakes the executor, which
+  delivers up to a measured number of events per wake. (Today the executor
+  polls every 10 ms and delivers one event per poll, about 100 events/s at
+  most, and posting does not wake it: `executor.c:88, 110-113`,
+  `manager.c:1077-1086`. Sources faster than the measured rate are offered
+  only as `read_batch` rings.)
+- Admission of an operation, session or gesture reserves its terminal record;
+  if it cannot, the call fails with `REP_ERR_LIMIT` and produces no event.
+  Reserved records are outside the FIFO, so admitted operations can never
+  starve input or timers. (Today one 8-slot FIFO holds everything and drops the
+  newest event when full, `manager.c:929-933`; suspend and stop empty it,
+  `manager.c:783, 1030`.)
+- No system task waits for an application to consume an event.
+- An application cannot refuse delivery; the only way to stop consuming is a
+  callback that does not return, which ends in a restart (§8.5).
+- Nothing is delivered after STOPPING except `on_stop` and `on_destroy`.
+- One application runs at a time (REP §1.4), so there is no inter-application
+  starvation; the executor yields between callbacks, and its priority below the
+  GUI is a measured choice (roadmap P1, commit `61cfddc`).
+
+### 9.5 Limits (SPECIFIED; values PENDING)
+
+`core.limits()` reports `event_queue_capacity`, `max_operations`,
+`max_handles`, `callback_budget_us`, `timer_min_period_us`, `timer_quota`,
+`heap_quota_bytes`, `alloc_alignment`. Service descriptors report their own
+quotas. The values are set from E0-style measurements per device and may
+change between firmware versions; applications read them, never hard-code them.
+
+## 10. Buffers and memory
+
+### 10.1 Rules (SPECIFIED)
+
+1. **Borrowed for the call.** Application pointers passed to a function are
+   read or written only during the call, on the executor. The system copies.
+   This is the default for every service.
+2. **No foreign access.** No system worker, the GUI task, an ISR or a DMA
+   engine ever reads or writes application memory (the ELF image or SDK
+   allocations). (Today true by construction, V7.)
+3. **Copy-in at submission, copy-out after completion.** Operations copy their
+   input into system buffers at `submit`; results stay in system buffers until
+   the application copies them with a read call in a later callback. A DETACHED
+   operation frees its own buffers.
+4. **Lent system buffers.** Where zero-copy pays (canvas frames), the system
+   lends memory it allocated for the instance. The application writes it
+   between `acquire` and `submit`. Its lifetime is the instance: revocation,
+   suspend or preemption change the handle state only; the memory is freed at
+   teardown step 8, after the last application code has run. A write into a
+   revoked frame is harmless.
+5. **Instance memory accounting.** Lent buffers count against
+   `heap_quota_bytes`.
+
+### 10.2 DMA, cache, placement (SPECIFIED)
+
+Applications never see DMA capability, cache lines or memory regions. The
+system places lent buffers where the consumer needs them (internal SRAM or
+PSRAM), aligns them, and performs cache write-back or invalidation at
+`submit`/`acquire`. Descriptors report only `buffer_alignment` and sizes.
+Whether a lent buffer is consumed in place or copied into a DMA band is the
+system's choice (PENDING per service: E6 for frames).
+
+### 10.3 Per service
+
+| Service | Model |
+|---|---|
+| `audio_out` | copy into the system ring (`write`), as v3 |
+| `audio_in` | copy out of the system ring (`read`) |
+| `storage` files | copy-in on write submission, copy-out after read completion; per-operation size limit in the descriptor (I/O is chunked at 4 KiB by `io_worker`, roadmap EABI) |
+| `http` | request copied at submission; response body read in chunks after completion |
+| `draw` | lent frames (rule 4); package resources are system-owned and referenced by handle |
+| `media` | no application buffers |
+| `motion` | `read_batch` copies from the system ring |
+
+## 11. Power leases (SPECIFIED; thresholds PENDING)
+
+### 11.1 Kinds
+
+| Kind | Effect | Feature bit |
+|---|---|---|
+| `KEEP_SCREEN_ON` | postpones the automatic screen timeout | on when PowerManager has DISPLAY_AWAKE leases (stage of `power` v1) |
+| `BRIGHTNESS(percent)` | requests a level within the descriptor's `[min, cap]` | on with brightness control |
+| `SLEEP_INHIBIT` | blocks **automatic** light sleep while held | **off** until automatic sleep exists (today sleep is explicit only, V11) |
+
+System operations (storage, HTTP, media) hold system-owned inhibitors for their
+own duration; applications never lease for them.
+
+### 11.2 Rules
+
+- One lease per kind per instance; foreground only.
+- Every lease has a grant period (proposed 120 s) and an absolute cap of
+  continuous holding without user input (proposed 10 min, the existing
+  inhibitor maximum). `renew` restarts the period within the cap; touch or BOOT
+  resets the cap.
+- Expiry is normal: `EXPIRED` to the application; it is not counted as a leak.
+- Precedence: **user action > critical battery > system policy (OTA, USB
+  storage, Safe Mode, recovery) > application**.
+  - A user screen-off, the power menu, or a user brightness change revokes the
+    matching lease for the rest of the instance (`REVOKED(USER)`).
+  - Explicit sleep from the menu ends the application as today (V11).
+- Aggregation: keep-on and sleep-inhibit are OR-ed with system inhibitors;
+  brightness = min(application request, battery cap), unless the user changed
+  brightness during the instance.
+- Low battery and charging: no policy exists today (V12). Proposed: at LOW
+  revoke keep-on and sleep-inhibit unless charging, cap brightness; at
+  CRITICAL revoke all. **PENDING:** thresholds from E0 current measurements
+  and gauge accuracy on both boards.
+- SUSPEND and STOP end leases (§8.2).
+- Implementation needs an application owner kind in PowerManager inhibitors
+  and a renewal call (V12); `release_owner` exists.
+
+## 12. Service catalog
+
+IDs are permanent (§0.2). Each service below lists: contract, access class,
+lifecycle exceptions, features, and review notes. Major 1 of each is the
+first public contract; services marked "later" get their header in their
+roadmap stage, following this text, and report `ABSENT` until then.
+
+| ID | Service | Classes | Suspend | Stage |
+|---|---|---|---|---|
+| 0x01 | `core` | calls, timers | timers paused | EABI |
+| 0x02 | `ui` | session (view), events | view hidden | EABI; E2 |
+| 0x03 | `display` | state read, subscription | — | EABI |
+| 0x04 | `input` | subscription (gesture records) | paused | E2 |
+| 0x05 | `draw` | session (canvas), lent frames, operation | frames refused (`BUSY`) | E6 |
+| 0x06 | `audio_out` | session | revoked | EABI; E4c |
+| 0x07 | `audio_in` | session | revoked | after E4c |
+| 0x08 | `motion` | subscription | paused | E5 |
+| 0x09 | `power` | state read, subscription, lease | leases revoked | EABI (state); leases later |
+| 0x0A | `time` | state read, subscription | paused | EABI |
+| 0x0B | `deadline` | system-owned records | unaffected | E4a/b |
+| 0x0C | `storage` | calls (blob), operations (files) | operations run | EABI |
+| 0x0D | `settings` | state read, subscription | paused | E3 |
+| 0x0E | `random` | calls | — | E1 |
+| 0x0F | `network` | state read, subscription, lease (connectivity) | lease revoked | E7a |
+| 0x10 | `http` | operations | operations run | E7c |
+| 0x11 | `media` | session | revoked | E8 |
+
+IDs 0x12–0xFFFF are unassigned. Hardware neither board has (vibration motor,
+heart rate, GNSS, rotary input, application buttons) gets an ID when a device
+offers it; that is an additive change (§3.4). The expansion connector, UART,
+GPIO, USB, OTA, BootGuard and partitions are not offered to applications.
+
+### 12.1 `core`
+
+`service_info`, `service_get`, `limits`, `system_info` (firmware version, ABI,
+locale, 24-hour and unit preferences; no board identity), `log`,
+`monotonic_us`, `alloc` (alignment ≥ `alloc_alignment`), `release`,
+`timer_start(period_us, flags)` (periodic or one-shot, minimum and quota from
+`limits`), `handle_close`, `handle_status`. Draft:
+[`tests/abi4/rep4_foundation_draft.h`](../tests/abi4/rep4_foundation_draft.h).
+
+Review note: the v3 timer floor (50 ms, one timer) is too slow for a game
+loop; frame pacing comes from `draw` (`FRAME_DONE`), and timer limits are
+runtime values.
+
+### 12.2 `ui`
+
+The v3 widget set and round widgets rebased on ABI 4 status codes, plus the
+E2 ring and widget gestures, and a `CANVAS` widget type used by `draw`. The UI
+tree is owned by the GUI task; requests are accepted asynchronously (a handle
+is acceptance, not existence, REP §12.4). `ui_update` coalesces per widget and
+property (recorded decision, roadmap P2); non-coalescible requests return
+`REP_ERR_BUSY` when the command queue is full.
+
+### 12.3 `display`
+
+`describe`: logical size, shape, visible radius, safe inset, baseline pixel
+format (`RGB565`, mandatory on every device), additional formats, `EMISSIVE`
+hint. `state`: `ON`, `DIMMED`, `OFF`, with change events. Applications keep
+running while the screen is off (V11 context) and should lower their rates.
+Brightness and keep-on are `power` leases, not `display` calls (one lease
+mechanism).
+
+### 12.4 `input`
+
+Raw pointer events inside the application's view or a canvas, in logical
+coordinates: gesture records with `DOWN`, `MOVE` (stream), `UP`, `CANCEL`,
+gesture id, and `SWIPE`/`LONG_PRESS` recognitions. System edge gestures take
+precedence; the application then receives `CANCEL`. `F_POINTER` (one pointer)
+is in the baseline; `F_BUTTONS` reports 0 buttons on both boards (BOOT is the
+system key; 1.85B PWR has no MCU signal; 1.75C PWR on GPIO3 is unused,
+PENDING).
+
+### 12.5 `draw`
+
+`canvas_attach(ui_canvas_widget, format, frames)`, `frame_acquire`,
+`frame_submit(dirty_rect)`, `FRAME_DONE` events, `resource_load(index)` as an
+operation returning a resource handle. A second submit while one is pending
+returns `REP_ERR_BUSY`. Frames are lent buffers (§10.1 rule 4). Scaling to the
+panel is the system's job. **PENDING (E6):** frame count, PSRAM bandwidth with
+XIP, frame time on both boards.
+
+### 12.6 `audio_out`
+
+v3 semantics (non-blocking `write`, ring, drain, volume as percent of a system
+cap) plus state events (`STARTED`, `UNDERRUN`), the end reason in the
+tombstone, and preemption by the audio arbiter (§12.7). Suspend revokes the
+stream (behaviour change from V10; device test in E4c).
+
+### 12.7 Audio path arbiter (shared by `audio_out`, `audio_in`, `media`, system sounds)
+
+- The arbitrated resource is the I²S clock domain, owned by the audio task;
+  output and input sessions are its clients. Revoking the domain revokes every
+  session on it (reason `CLOCK`). The atomic `busy` flag of today
+  (`audio.c:404-407`, first come first served, no preemption) is replaced by
+  arbitration under the same lock as handle validation.
+- One arbiter owns the I²S clocks and both codecs. Priorities: `RECOVERY` >
+  `SYSTEM_ALERT` (alarms, E4) > `FOREGROUND_APP` > `SYSTEM_FEEDBACK`.
+- Output: one owner. Input: one owner. Duplex (one output and one input open at
+  once) only with `F_DUPLEX` and only at the same sample rate, because MCLK,
+  BCLK and LRCK are shared (V13). A request at another rate while the other
+  direction runs returns `REP_ERR_BUSY`.
+- An alarm preempts output immediately; it preempts input only if the alert
+  needs the clocks at another rate.
+- **PENDING:** duplex on both boards (play a tone while recording; criterion:
+  no clock glitch on either stream, echo level measured).
+
+### 12.8 `audio_in`
+
+`open(rate, channels, flags)`, `read(buffer, capacity)` (copy-out, never
+blocks), optional coalesced `LEVEL` events. Permission `MIC`; indicator and
+global switch per §7.1. `describe`: microphone count and channel mapping,
+rates. **PENDING:** populated microphones and ES7210 channel mapping per board
+(record each channel with a tap near each port; criterion: documented mapping,
+unused channels near silence).
+
+### 12.9 `motion`
+
+`subscribe(sensors, period_us, flags)` (granted period returned), `read_latest`,
+`read_batch` with `F_BATCH`; derived `F_ORIENTATION`, `F_TAP`,
+`F_WAKE_ON_MOTION`, `F_STEPS`, each off until verified on the actual QMI8658
+variant and interrupt wiring (roadmap E5). The sensor runs only while some
+subscription (system or application) is active.
+
+### 12.10 `power`
+
+`battery`: percent with validity, flags (`PRESENT`, `CHARGING`,
+`EXTERNAL_POWER`, `FULL`, `LOW`, `CRITICAL`), voltage (`F_VOLTAGE`), current
+(`F_CURRENT`), temperature (`F_TEMPERATURE`); 1.85B offers all three, 1.75C
+voltage only. Change events with hysteresis. Leases per §11.
+
+### 12.11 `time` and `deadline`
+
+`time`: `now` (local days, milliseconds, UTC offset, flags `VALID`,
+`PERSISTS_POWER_LOSS`, `SYNCED`), events `MINUTE`, `CHANGED`, `ZONE_CHANGED`.
+
+`deadline`: arm, read, cancel only. Records are keyed by package ID, a logical
+key and the package digest, kept across a crash restart (RTC no-init with CRC,
+or NVS), purged on uninstall, and not fired for a different digest. Cancel and
+fire are linearized under the deadline lock; cancel after fire returns
+`REP_ERR_STALE` with reason "fired". Firing never runs application code; it
+uses the audio arbiter at `SYSTEM_ALERT` and a system notification.
+
+### 12.12 `storage`
+
+Blob (v1 semantics, 512 B) and private files under `/storage/app-data/<id>`:
+`open`, `read`, `write`, `close`, `remove`, `list` as operations on `io_worker`,
+copy-in/copy-out (§10), per-application quota, relative paths only (`..` and
+absolute paths refused). Application operations have their own bounded queue,
+separate from `io_worker`'s 2-slot USB queue (`io_worker.c:37`), so recovery
+traffic is never starved. Volumes: `PRIVATE` (baseline), `REMOVABLE`
+(`F_REMOVABLE`, permission `REMOVABLE_STORAGE`; microSD on 1.85B once a driver
+exists). Card removal makes the volume UNAVAILABLE and fails its open files with
+`REP_ERR_UNAVAILABLE`. USB storage mode unloads applications first (existing).
+
+### 12.13 `settings`, `random`
+
+`settings`: read-only domain written by Manager (E3), state with change events.
+`random`: `fill(buffer, length)` and `uniform(min, max, &out)`; not a claim of
+cryptographic quality until E1 measures the source.
+
+### 12.14 `network`, `http`, `media`
+
+- `network`: connectivity state and a connectivity lease (keeps Wi-Fi up for
+  the instance; policy-capped like §11). `http` operations take network demand
+  implicitly; an application needs the lease only to keep a connection warm.
+- `http`: request as an operation; response headers and body read in chunks
+  after completion; cancellation acknowledged by the worker (§8.2).
+- `media`: one decoded stream as a session; it is a client of the audio arbiter
+  at `FOREGROUND_APP` priority, so an application cannot hold both a media
+  session and an `audio_out` stream.
+
+## 13. Concurrency model (SPECIFIED)
+
+- **Context.** All ABI functions run on the Application Executor, only inside a
+  callback of the current instance (V5). Calls from other contexts are refused.
+  No ABI function is callable from an ISR. Applications create no tasks.
+- **Reentrancy.** Callbacks never nest (`manager.c:998`). ABI functions never
+  call application code. An ABI function may be called from any callback,
+  including `on_stop` and `on_destroy`, subject to §8.3.
+- **Callback budget.** A callback runs to completion within
+  `limits.callback_budget_us`, including time spent in ABI functions. Today
+  the 100 ms budget only logs a warning (`manager.c:743-745`); the only hard
+  limit is the 10 s task watchdog, which restarts the device. SPECIFIED: after
+  a measured number of consecutive overruns the system stops the instance with
+  a reason the user can see; the watchdog remains the last resort.
+- **Blocking.** ABI functions never wait for the GUI, a bus (I²C, SPI, SDMMC,
+  I²S), Flash, NVS, LittleFS/VFS, the network or a lower-priority task. Only
+  `io_worker` touches `/storage`; quota, listings and capacity are served to
+  the executor from RAM caches it maintains (the LittleFS mutex is held
+  58–80 ms per 4 KiB chunk by `io_worker`, roadmap E0). An ABI function may
+  take (a) a spinlock for a few microseconds, with no I/O, logging, allocation
+  or bulk copy, or (b) one service mutex whose holders all run at or above
+  the executor's priority and hold it at most 1 ms, taken with a timeout that
+  maps to `REP_ERR_BUSY`. Lock order: service mutex, then spinlock; nothing is
+  taken under a spinlock. (Today audio stream calls may wait up to 50 ms for
+  `stream_mutex`, `audio.c:86, 443`; aligning that is part of E4c.)
+  **PENDING:** maximum ABI call duration measured per service (criterion:
+  below 1 ms at the 99.9th percentile under E0 load).
+- **Lifecycle waits.** Teardown waits (GUI acknowledgement, audio release,
+  worker acknowledgement) are listed in §8.4, bounded, and run under the task
+  watchdog. No system task waits on the executor while holding a lock the
+  executor can request.
+- **Shared rings.** Each ring (audio out, audio in, motion batch) has exactly
+  one producer and one consumer; its memory is freed by the system only after
+  both have acknowledged. Flags shared with the audio task are atomics (today
+  `open`, `closing` and `drain` are read without the lock, `audio.c:215, 280,
+  286`).
+- **Sleep.** In ABI 4 no application stays loaded across light sleep (V11). No
+  timer, frame or operation crosses a sleep; `SLEEP_INHIBIT` stays off. Keeping
+  applications loaded across sleep needs a recorded decision, because it would
+  close a wait cycle: system_worker → GUI parked ← executor transition ←
+  system_worker.
+- **Atomicity.** Each call is atomic for its own service. There is no
+  cross-service transaction; timestamps let applications correlate.
+- **Lock order and arbitration graph (acyclic).** Application-facing services →
+  arbiters (audio path, GUI command queue, network, storage queue) →
+  PowerManager. A component never calls upward while holding a lock.
+  PowerManager learns "busy" from published flags (as audio busy today, V11),
+  not by locking an arbiter; arbiters learn power transitions from events.
+  `media` depends on the audio arbiter; `draw` on `ui`; `deadline` on the audio
+  arbiter and PowerManager; `http` on `network`; nothing depends back.
+- **Priority.** Executor, GUI and worker priorities are measured choices
+  (`61cfddc`: GUI 3 on CPU0, executor 2 on CPU1, `io_worker` 1,
+  `system_worker` 4, audio 4); ABI semantics do not depend on them. Completion
+  latency is not guaranteed while an application saturates the CPU.
+
+## 14. Scenario check
+
+| Scenario | Services | Outcome |
+|---|---|---|
+| Music player | `media` or `audio_out`, `storage`, `display`, `input` | Plays while the screen is off (audio busy refuses explicit-free sleep; screen-off keeps apps running). **Stops when the user leaves the app**: one ELF, no background execution. Continuing playback would need a system-owned media session after unload, an additive `media` feature; user decision (§18). |
+| Dictaphone | `audio_in`, `storage`, `power` lease | 16 kHz mono = 32 kB/s against 83–98 KiB/s measured `io_worker` writes (roadmap E0 §14): feasible with an audio ring that absorbs write stalls; ring size is a descriptor value. Indicator shown. Recording with the screen off needs no lease today (no automatic sleep). |
+| Watch face application | `time`, `display`, `power` | Minute events, `EMISSIVE` hint, battery state; no lease needed. |
+| 2D game | `draw`, `input`, `audio_out`, `ui` | Pacing by `FRAME_DONE`; moves coalesced; down/up never lost; sound by `audio_out`. Frame budget PENDING (E6). |
+| Network application | `http`, `network`, `ui` | Request operation with cancel; network demand implicit; completion exactly once; EXIT detaches the request and the worker frees its buffers. |
+| Motion logger | `motion`, `storage`, `power` lease | `read_batch` plus file writes; with automatic sleep in future, needs `SLEEP_INHIBIT` or sensor FIFO wake (PENDING E5). |
+| Screen-off application | `display` state, timers | Keeps running; timers keep firing; explicit sleep ends it (V11). |
+
+Concurrent use found no cycle: game + alarm (alarm preempts `audio_out`, game
+gets `REVOKED`), dictaphone + alarm at another rate (input revoked), network
+app + EXIT during a request (detached), storage write + USB storage mode
+(application unloaded first, detached writes complete before the restart that
+`io_worker_park` waits for, `power_manager.c:179`).
+
+## 15. Implementation map (system side only, not ABI)
+
+| Function | 1.85B | 1.75C |
 |---|---|---|
 | Display | ST77916 LCD 360 × 360, PWM backlight | CO5300 AMOLED 466 × 466 (scaled), DCS brightness, `EMISSIVE` |
 | Pointer | CST816S | CST9217 |
@@ -407,23 +972,46 @@ playback are operations and sessions with cancellation acknowledged by a worker.
 | Battery | BQ27220: percent, voltage, current, temperature | AXP2101: percent, voltage, charging |
 | Time persistence | PCF85063 | none |
 | Removable storage | microSD (SDMMC), no driver | none in the audit |
-| Application buttons | none | none (PWR on GPIO3 Pending) |
+| Application buttons | none | none (PWR on GPIO3 PENDING) |
 
-## 8. What EABI delivers and what waits
+## 16. Conformance tests
 
-EABI freezes §§3–5: common types, status codes, event layout, discovery,
-service ID registry and lifecycle rules. It ships the services whose data or
-drivers already exist: `core`, `ui`, `display` state, `audio_out`, `storage`
-(blob and app-data), `power` battery state and `time`. Other services get
-their header and getter in their own stage, following §6; until then
-`service_info` reports them `ABSENT`. No placeholder tables or empty
-subsystems are added (AGENTS.md).
+| # | Test | Kind | Status |
+|---|---|---|---|
+| T1 | Layout of every data struct identical on xtensa-esp32s3 (gcc), riscv32 ilp32 and ilp32f (gcc), x86-64 and i386 (gcc), AArch64, Armv7E-M and RV32 (clang); native tables match per pointer width | compile-only, `tests/abi4/check_abi4_layout.py` | **VERIFIED** for the foundation draft (8/8 targets; a mutation with a misplaced `uint64_t` fails on all targets) |
+| T2 | Header matrix C11/C17/C23, C++17/C++20 with gcc, clang, g++, clang++, `-Wall -Wextra -pedantic -Werror` | compile-only, same script | **VERIFIED** for the draft (10/10) |
+| T3 | Every public ABI 4 header added to T1/T2, with a golden layout manifest diffed in CI | compile-only | SPECIFIED, to do with the headers |
+| T4 | Struct extension: smaller, larger (zero tail), larger (non-zero tail), non-zero reserved, unknown input flags | host unit test | SPECIFIED |
+| T5 | Loader: ABI 4 ELF with any undefined symbol refused; ABI 4 metadata refused by firmware without ABI 4 (not routed to v3); v1–v3 example apps unchanged | host + target | SPECIFIED |
+| T6 | Handles: stale after close, after revoke, after instance restart; forged values; idempotent release; generation retirement | host unit test | SPECIFIED |
+| T7 | Teardown order and linearization: completion vs STOP race, cancel vs complete, revoke during a callback, detached write finishing after unload | host (fake workers) + target | SPECIFIED |
+| T8 | Event classes: FIFO overflow drops only stream events; completions and terminal notices exactly once; order by sequence | host | SPECIFIED |
+| T9 | No foreign access: workers and GUI never dereference application ranges (instrumented build asserting addresses) | target | SPECIFIED |
+| T10 | Lease caps, expiry, user override, low battery | host + device | SPECIFIED / PENDING thresholds |
+| T11 | Call-site checks on Xtensa and RISC-V: `uint64_t` out-parameters and status returns through function pointers between separately compiled objects | target toolchains, executed on board or simulator | PENDING (no RISC-V board) |
 
-## 9. Open decisions
+## 17. Conditions for freezing ABI 4
 
-1. Accept this catalog and the service IDs as the ABI 4 baseline.
-2. Microphone policy: mandatory recording indicator and a global switch.
-3. Application votes for keep-on, brightness and sleep inhibit (REP §25 item 25).
-4. Where the microphone stage sits in the roadmap (proposed: after E4c,
-   because it shares arbitration and clocks with playback).
-5. Per-instance quotas and queue depth (REP §25 item 24), from measurements.
+| # | Condition | Status |
+|---|---|---|
+| F1 | Foundation types (§4, §9.1, `core` v1) reviewed and published as headers passing T1–T3 | BLOCKED: headers not written (draft only) |
+| F2 | Loader dispatch table, zero-import validator for ABI 4, negative tests T5 | BLOCKED |
+| F3 | Handle scheme, tombstones and idempotent release (T6) implemented in the runtime | BLOCKED |
+| F4 | Teardown aligned with §8.4, including UNLOAD_BLOCKED and detached operations (T7) | BLOCKED |
+| F5 | Event classes and dispatcher (T8) implemented: reserved terminal records outside the FIFO, wake-on-post, revoked-not-stale handles; suspend no longer discards completions or terminal notices | BLOCKED |
+| F6 | RPK2 `requires`/`uses`/`permissions` fields and checks at install and launch | BLOCKED (part of EABI) |
+| F7 | One device run of the EABI gate on both boards with an ABI 4 stopwatch and sound app | PENDING |
+| F8 | Measured values for §9.5 limits on both boards | PENDING (values may change later; only the fields freeze) |
+
+Items F1–F6 change public contracts or the loader, so the freeze waits for them.
+Per-service contracts (§12) do **not** need to be final for the freeze: each
+service freezes its own major 1 when its stage lands (§3).
+
+## 18. Decisions that need the user
+
+1. Zero-import ABI 4 ELFs with run-time `service_get`, replacing "imports
+   declare SDK use" for ABI 4 (§3.2).
+2. Background audio after leaving an application: not supported in ABI 4's
+   first services; possible later as a system-owned media session (§14).
+3. Consent at install with per-app switches on the device, no first-use
+   dialogs (§7.3).
