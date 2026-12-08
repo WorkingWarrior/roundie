@@ -30,7 +30,7 @@ static bool permitted(const rep4_service_t *entry, const roundie_elf_manifest_t 
 
 static rep4_timer_t *timer_of(rep4_core_t *core, rep_handle_t handle)
 {
-    for (uint32_t i = 0; i < REP4_TIMER_QUOTA; i++) {
+    for (uint32_t i = 0; i < REP4_TIMER_SLOTS; i++) {
         if (core->timers[i].open && core->timers[i].handle == handle) {
             return &core->timers[i];
         }
@@ -63,11 +63,23 @@ static void free_timer(rep4_core_t *core, rep4_timer_t *timer)
 }
 
 void rep4_core_init(rep4_core_t *core, const rep4_service_t *services, uint32_t service_count,
-                    const uint32_t seeds[REP4_HANDLE_SLOTS])
+                    const uint32_t seeds[REP4_HANDLE_SLOTS], const rep_limits_t *limits)
 {
     memset(core, 0, sizeof(*core));
     core->services = services;
     core->service_count = service_count;
+    core->limits = *limits;
+    core->limits.struct_size = sizeof(core->limits);
+    core->limits.event_queue_capacity = REP4_EVENT_STREAM_CAPACITY;
+    core->limits.max_operations = REP4_EVENT_RECORDS;
+    core->limits.max_handles = REP4_HANDLE_SLOTS;
+    if (core->limits.timer_quota == 0 || core->limits.timer_quota > REP4_TIMER_SLOTS) {
+        core->limits.timer_quota = REP4_TIMER_SLOTS;
+    }
+    if (core->limits.timer_min_period_us == 0) {
+        core->limits.timer_min_period_us = 1;
+    }
+    memset(core->limits.reserved, 0, sizeof(core->limits.reserved));
     rep4_handles_init(&core->handles, seeds);
     rep4_events_init(&core->events);
 }
@@ -146,17 +158,7 @@ void rep4_core_service_info(const rep4_core_t *core, uint32_t service, rep_servi
 
 void rep4_core_limits(const rep4_core_t *core, rep_limits_t *out)
 {
-    (void)core;
-    memset(out, 0, sizeof(*out));
-    out->struct_size = sizeof(*out);
-    out->event_queue_capacity = REP4_EVENT_STREAM_CAPACITY;
-    out->max_operations = REP4_EVENT_RECORDS;
-    out->max_handles = REP4_HANDLE_SLOTS;
-    out->callback_budget_us = REP4_CALLBACK_BUDGET_US;
-    out->timer_min_period_us = REP4_TIMER_MIN_PERIOD_US;
-    out->timer_quota = REP4_TIMER_QUOTA;
-    out->heap_quota_bytes = REP4_HEAP_QUOTA_BYTES;
-    out->alloc_alignment = REP4_ALLOC_ALIGNMENT;
+    *out = core->limits;
 }
 
 int32_t rep4_core_service_get(const rep4_core_t *core, uint32_t service, uint32_t major,
@@ -185,17 +187,17 @@ int32_t rep4_core_timer_start(rep4_core_t *core, int64_t now_us, uint32_t period
     if (core->phase == REP4_PHASE_STOPPING || core->phase == REP4_PHASE_IDLE) {
         return REP_ERR_STOPPING;
     }
-    if ((flags & ~REP_TIMER_F_ONE_SHOT) != 0 || period_us < REP4_TIMER_MIN_PERIOD_US) {
+    if ((flags & ~REP_TIMER_F_ONE_SHOT) != 0 || period_us < core->limits.timer_min_period_us) {
         return REP_ERR_INVALID;
     }
-    uint32_t index = REP4_TIMER_QUOTA;
-    for (uint32_t i = 0; i < REP4_TIMER_QUOTA; i++) {
+    uint32_t index = core->limits.timer_quota;
+    for (uint32_t i = 0; i < core->limits.timer_quota; i++) {
         if (!core->timers[i].open) {
             index = i;
             break;
         }
     }
-    if (index == REP4_TIMER_QUOTA) {
+    if (index == core->limits.timer_quota) {
         return REP_ERR_LIMIT;
     }
     uint32_t record = 0;
@@ -218,6 +220,33 @@ int32_t rep4_core_timer_start(rep4_core_t *core, int64_t now_us, uint32_t period
     timer->pending = 0;
     timer->due_us = now_us + (int64_t)period_us;
     *out = handle;
+    return REP_OK;
+}
+
+int32_t rep4_core_timer_set(rep4_core_t *core, int64_t now_us, rep_handle_t handle, uint32_t period_us,
+                            uint32_t flags)
+{
+    if (core->phase == REP4_PHASE_STOPPING || core->phase == REP4_PHASE_IDLE) {
+        return REP_ERR_STOPPING;
+    }
+    rep4_timer_t *timer = handle == 0 ? NULL : timer_of(core, handle);
+    if (timer == NULL) {
+        return REP_ERR_STALE;
+    }
+    if ((flags & ~REP_TIMER_F_ONE_SHOT) != 0 ||
+        (period_us != 0 && period_us < core->limits.timer_min_period_us)) {
+        return REP_ERR_INVALID;
+    }
+    /* A fresh record drops an undelivered tick of the previous arming. */
+    rep4_events_release(&core->events, timer->record);
+    if (rep4_events_reserve(&core->events, REP4_RECORD_STATE, &timer->record) != REP_OK) {
+        return REP_ERR_LIMIT; /* cannot happen: the record just released is free */
+    }
+    timer->running = period_us != 0;
+    timer->one_shot = (flags & REP_TIMER_F_ONE_SHOT) != 0;
+    timer->period_us = period_us;
+    timer->pending = 0;
+    timer->due_us = now_us + (int64_t)period_us;
     return REP_OK;
 }
 
@@ -246,7 +275,7 @@ void rep4_core_tick(rep4_core_t *core, int64_t now_us)
     if (core->phase != REP4_PHASE_ACTIVE) {
         return;
     }
-    for (uint32_t i = 0; i < REP4_TIMER_QUOTA; i++) {
+    for (uint32_t i = 0; i < REP4_TIMER_SLOTS; i++) {
         rep4_timer_t *timer = &core->timers[i];
         if (!timer->open || !timer->running || now_us < timer->due_us) {
             continue;
@@ -297,7 +326,7 @@ void rep4_core_resume(rep4_core_t *core, int64_t now_us)
     }
     core->phase = REP4_PHASE_ACTIVE;
     rep4_events_resume(&core->events);
-    for (uint32_t i = 0; i < REP4_TIMER_QUOTA; i++) {
+    for (uint32_t i = 0; i < REP4_TIMER_SLOTS; i++) {
         rep4_timer_t *timer = &core->timers[i];
         if (!timer->open || !timer->running) {
             continue;

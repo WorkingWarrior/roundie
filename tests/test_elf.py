@@ -35,6 +35,9 @@ class ElfTests(unittest.TestCase):
             executable = str(Path(temporary) / "tests")
             subprocess.run(["cc", "-std=gnu2x", "-Wall", "-Wextra", "-Werror", "-g",
                             "-fsanitize=address,undefined", "-pthread",
+                            # ABI 4 accepts pointers into the callback's real stack
+                            # (section 4.4); ASan's fake stack would move locals to the heap.
+                            "--param=asan-use-after-return=0",
                             "-I" + str(ROOT / "tests/elf_mocks"), "-I" + str(ROOT / "include"),
                             "-I" + str(ROOT / "components/roundie_elf/include"),
                             "-I" + str(ROOT / "components/roundie_platform/include"),

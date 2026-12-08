@@ -325,9 +325,15 @@ until then one package targets one binary target.
   one toolchain's convention.)
 - Every pointer argument has an explicit length or capacity in bytes, must be
   4-byte aligned unless a function says otherwise, and must point into the
-  application's loaded image or an SDK allocation, never the executor stack
-  (existing v3 rule, `manager.c:246-252`). Firmware never keeps an application
-  pointer after the call returns (§10).
+  application's loaded image, an SDK allocation of the instance, or the
+  stack of the callback that is making the call. Firmware never keeps an
+  application pointer after the call returns (§10), so a local variable is a
+  valid argument for every call, including the `submit` of an asynchronous
+  operation (its input is copied at submission). The stack check accepts
+  only the frames between the callback's entry and the service function;
+  a pointer into a system frame above the callback is refused with
+  `REP_ERR_INVALID`. (Decision 2026-12-08, replacing the v3 rule that
+  refused the executor stack; ABI 1–3 keep the old rule.)
 - The only application function pointers are the descriptor callbacks. No
   service registers a callback; everything is delivered as an event. Firmware
   checks that every descriptor callback lies in the loaded executable range.
@@ -722,10 +728,30 @@ of its newest update. Consequences:
 `heap_quota_bytes`, `alloc_alignment`. Service descriptors report their own
 quotas. The values are set from E0-style measurements per device and may
 change between firmware versions; applications read them, never hard-code them.
+Until F8 the firmware takes the configurable ones from Kconfig
+(`ROUNDIE_REP4_*`, menu "ABI 4 runtime limits"); those defaults are
+placeholders, not platform limits. `event_queue_capacity`, `max_operations`
+and `max_handles` are the sizes of the core's static tables.
 
 ## 10. Buffers and memory
 
 ### 10.1 Rules (SPECIFIED)
+
+There are three buffer classes; every pointer parameter of a service
+function belongs to exactly one, and its header comment names it:
+
+| Class | Who owns it | Valid while | May be on the callback stack |
+|---|---|---|---|
+| borrowed | application | the call | yes |
+| submitted | application, copied by the system at `submit` | the `submit` call | yes |
+| lent | system, allocated for the instance | the instance (until teardown step 8) | no (system memory) |
+
+A synchronous call uses only borrowed buffers. An asynchronous operation
+never holds an application pointer: its input is a submitted buffer, copied
+before `submit` returns, and its result is read into a borrowed buffer by a
+later call (`op_read`-style) after the TERMINAL event. So the application can
+free or reuse its buffers as soon as any call returns, and no system worker
+ever needs the application's memory to stay valid (rule 2).
 
 1. **Borrowed for the call.** Application pointers passed to a function are
    read or written only during the call, on the executor. The system copies.
@@ -842,7 +868,8 @@ GPIO, USB, OTA, BootGuard and partitions are not offered to applications.
 locale, 24-hour and unit preferences; no board identity), `log`,
 `monotonic_us`, `alloc` (alignment ≥ `alloc_alignment`), `release`,
 `timer_start(period_us, flags)` (periodic or one-shot, minimum and quota from
-`limits`), `handle_close`, `handle_status`. Header:
+`limits`), `handle_close`, `handle_status`, `timer_set(timer, period_us,
+flags)` (re-arm, change or disarm a timer without a new handle). Header:
 [`include/rep/rep4.h`](../include/rep/rep4.h).
 
 Review note: the v3 timer floor (50 ms, one timer) is too slow for a game
@@ -866,13 +893,24 @@ Implementation decisions (`components/roundie_elf/rep4_core.c`, wired in
   `REP_ERR_STOPPING` and the event queue is cleared before `on_stop` runs; in
   `on_stop`, `timer_start` and `alloc` return `REP_ERR_STOPPING`, while
   `handle_status`, `handle_close` and `release` still work.
+- `timer_set` re-arms a timer from now: a fired one-shot can fire again
+  with the same handle, a periodic timer restarts its phase, and period 0
+  disarms it (the handle stays OPEN and counts against `timer_quota`). An
+  undelivered tick of the previous arming is discarded. Errors leave the
+  timer unchanged: `REP_ERR_STALE` for a closed or foreign handle,
+  `REP_ERR_INVALID` for unknown flags or a nonzero period below the minimum,
+  `REP_ERR_STOPPING` from LP1 on.
 - Pointer arguments (§4.4) must be 4-byte aligned and inside the loaded
-  image's writable sections or an SDK allocation of the instance; pointers
-  to the executor stack are refused with `REP_ERR_INVALID`. Log text is
-  exempt from the alignment rule and may also be in read-only data.
-- Initial runtime limits: 4 timers, 50 ms minimum period, 4096 bytes of core
-  heap in at most 4 allocations, 4-byte alignment, 100 ms callback budget.
-  They are placeholders until F8 measures them.
+  image's writable sections, an SDK allocation of the instance, or the
+  calling callback's stack. Log text is exempt from the alignment rule and
+  may also be in read-only data.
+- Runtime limits come from Kconfig (`ROUNDIE_REP4_TIMER_QUOTA` 4,
+  `..._TIMER_MIN_PERIOD_US` 50000, `..._HEAP_QUOTA_BYTES` 4096,
+  `..._CALLBACK_BUDGET_US` 100000; alignment 4). The core clamps the timer
+  quota to its 16 static slots. `alloc` has no block-count limit: each
+  block is charged its size plus 16 bytes of bookkeeping against
+  `heap_quota_bytes`, and blocks not released are freed at unload. All values
+  are placeholders until F8 measures them.
 - `system_info` reports `flags` 0 and locale `en`: there is no preference
   source yet. The desktop build sets no firmware version.
 - The firmware implements only `core` 1.0 for ABI 4 so far. A manifest that

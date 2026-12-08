@@ -8,6 +8,41 @@ config ROUNDIE_APP_RUNTIME
         Application Executor, package registry and launcher. Independent of
         the development USB transports. Requires the REP partition layout.
 
+menu "ABI 4 runtime limits (placeholders until measured, F8)"
+    depends on ROUNDIE_APP_RUNTIME
+
+config ROUNDIE_REP4_TIMER_QUOTA
+    int "Timers per application instance"
+    range 1 16
+    default 4
+    help
+        Reported by core limits(); applications must read it at run time.
+
+config ROUNDIE_REP4_TIMER_MIN_PERIOD_US
+    int "Minimum timer period in microseconds"
+    range 1000 1000000
+    default 50000
+    help
+        Reported by core limits(); applications must read it at run time.
+
+config ROUNDIE_REP4_HEAP_QUOTA_BYTES
+    int "Core heap quota per instance in bytes"
+    range 1024 1048576
+    default 4096
+    help
+        Covers every core alloc() block and its 16-byte bookkeeping. There is
+        no limit on the number of blocks. Reported by core limits().
+
+config ROUNDIE_REP4_CALLBACK_BUDGET_US
+    int "Callback budget in microseconds"
+    range 1000 1000000
+    default 100000
+    help
+        The run-to-completion budget reported by core limits(). Callbacks over
+        it are counted in the executor budget statistics.
+
+endmenu
+
 config ROUNDIE_POWER
     bool "Enable screen off, the BOOT power menu and light sleep"
     default n

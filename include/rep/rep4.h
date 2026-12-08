@@ -235,8 +235,12 @@ typedef struct {
     uint32_t reserved;
 } rep_core_timer_event_t;
 
+
 /* Core service, major 1. Every function runs only on the executor inside a
- * callback of `instance` (§13); otherwise it returns REP_ERR_INVALID. */
+ * callback of `instance` (§13); otherwise it returns REP_ERR_INVALID.
+ * Pointer arguments are borrowed for the call (§10.1): they may point into the
+ * loaded image, an alloc() block or the calling callback's stack, and the
+ * system never keeps them after the call returns. */
 typedef struct rep_core_v1 {
     rep_table_header_t header; /* REP_SVC_CORE, major 1 */
     int32_t (*service_info)(uint32_t instance, uint32_t service, rep_service_info_t *out);
@@ -252,6 +256,9 @@ typedef struct rep_core_v1 {
                            rep_handle_t *out);
     int32_t (*handle_close)(uint32_t instance, rep_handle_t handle);
     int32_t (*handle_status)(uint32_t instance, rep_handle_t handle, rep_handle_status_t *out);
+    /* Re-arms, changes or disarms (period_us 0) a timer in place; the handle
+     * stays the same and undelivered expirations are discarded. */
+    int32_t (*timer_set)(uint32_t instance, rep_handle_t timer, uint32_t period_us, uint32_t flags);
 } rep_core_v1_t;
 
 typedef int32_t (*rep_callback_v4_t)(const rep_context_v4_t *context);
@@ -308,7 +315,7 @@ REP_STATIC_ASSERT(sizeof(rep4_service_decl_t) == 16, "service declaration");
 REP_STATIC_ASSERT(sizeof(rep4_manifest_header_t) == 32, "manifest header");
 REP_STATIC_ASSERT(sizeof(rep_core_timer_event_t) == 8, "timer payload");
 REP_STATIC_ASSERT(sizeof(rep_table_header_t) == 16, "table header");
-REP_STATIC_ASSERT(sizeof(rep_core_v1_t) == 16 + 11 * sizeof(void *), "core v1 table");
+REP_STATIC_ASSERT(sizeof(rep_core_v1_t) == 16 + 12 * sizeof(void *), "core v1 table");
 REP_STATIC_ASSERT(sizeof(rep_descriptor_v4_t) == 8 + 7 * sizeof(void *), "descriptor v4");
 
 #ifdef __cplusplus

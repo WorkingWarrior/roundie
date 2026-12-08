@@ -354,6 +354,7 @@ static unsigned abi4_mode;
 static const rep_core_v1_t *abi4_core;
 static unsigned abi4_calls[7]; /* init start event suspend resume stop destroy */
 static rep_handle_t abi4_previous[2];
+static const void **abi4_foreign; /* a driver local: above the callback's stack */
 static struct {
     const void *table;
     rep_service_info_t info;
@@ -386,11 +387,13 @@ static int32_t abi4_init(const rep_context_v4_t *context)
         assert(core->handle_status(id, abi4_previous[1], &abi4_data.handle) == REP_ERR_STALE);
         return REP_OK;
     }
-    /* Caller and pointer rules (section 4.4). */
+    /* Caller and pointer rules (section 4.4): the callback's own stack is a valid
+       buffer for the call; memory above the callback (the system's frames) is not. */
     const void *local = NULL;
     char local_text[4] = {'a', 'b', 'c', 'd'};
     assert(core->service_get(id + 1, REP_SVC_CORE, 1, 0, &abi4_data.table) == REP_ERR_INVALID);
-    assert(core->service_get(id, REP_SVC_CORE, 1, 0, &local) == REP_ERR_INVALID && local == NULL);
+    assert(core->service_get(id, REP_SVC_CORE, 1, 0, &local) == REP_OK && local == core);
+    assert(core->service_get(id, REP_SVC_CORE, 1, 0, abi4_foreign) == REP_ERR_INVALID);
     assert(core->service_get(id, REP_SVC_CORE, 1, 0, NULL) == REP_ERR_INVALID);
     assert(core->service_get(id, REP_SVC_CORE, 1, 0,
                              (const void **)(void *)((char *)abi4_data.words + 2)) == REP_ERR_INVALID);
@@ -406,26 +409,42 @@ static int32_t abi4_init(const rep_context_v4_t *context)
     assert(abi4_data.info.state == REP_SVC_PRESENT && abi4_data.info.major_max == 1);
     abi4_data.limits.struct_size = sizeof(abi4_data.limits);
     assert(core->limits(id, &abi4_data.limits) == REP_OK);
-    assert(abi4_data.limits.timer_quota == REP4_TIMER_QUOTA);
-    assert(abi4_data.limits.timer_min_period_us == REP4_TIMER_MIN_PERIOD_US);
-    assert(abi4_data.limits.heap_quota_bytes == REP4_HEAP_QUOTA_BYTES);
-    assert(abi4_data.limits.alloc_alignment == REP4_ALLOC_ALIGNMENT);
+    assert(abi4_data.limits.timer_quota >= 4 && abi4_data.limits.timer_min_period_us <= 50000);
+    assert(abi4_data.limits.heap_quota_bytes >= 1024 && abi4_data.limits.alloc_alignment >= 4);
+    assert(abi4_data.limits.callback_budget_us != 0 && abi4_data.limits.reserved[0] == 0);
+    rep_limits_t on_stack = {.struct_size = sizeof(on_stack)};
+    assert(core->limits(id, &on_stack) == REP_OK && on_stack.timer_quota == abi4_data.limits.timer_quota);
     abi4_data.system.struct_size = sizeof(abi4_data.system);
     assert(core->system_info(id, &abi4_data.system) == REP_OK);
     assert(abi4_data.system.abi == REP4_ABI && strcmp(abi4_data.system.firmware_version, "test-4.0") == 0);
     assert(strcmp(abi4_data.system.locale, "en") == 0);
     memcpy(abi4_data.text, "hello", 5);
     assert(core->log(id, REP_LOG_INFO, abi4_data.text + 1, 4) == REP_OK); /* unaligned text is fine */
-    assert(core->log(id, REP_LOG_INFO, local_text, sizeof(local_text)) == REP_ERR_INVALID);
+    assert(core->log(id, REP_LOG_INFO, local_text, sizeof(local_text)) == REP_OK);
     assert(core->log(id, REP_LOG_DEBUG + 1, abi4_data.text, 5) == REP_ERR_INVALID);
     assert(core->log(id, REP_LOG_INFO, abi4_data.text, REP_LOG_MAX_BYTES + 1) == REP_ERR_INVALID);
     assert(core->monotonic_us(id, &abi4_data.now) == REP_OK && abi4_data.now != 0);
     /* SDK allocations: quota, alignment, ownership, use as an output. */
     assert(core->alloc(id, 0, &abi4_data.memory) == REP_ERR_INVALID);
-    assert(core->alloc(id, REP4_HEAP_QUOTA_BYTES + 1, &abi4_data.memory) == REP_ERR_LIMIT);
+    const uint32_t quota = abi4_data.limits.heap_quota_bytes;
+    const uint32_t alignment = abi4_data.limits.alloc_alignment;
+    assert(core->alloc(id, quota + 1U, &abi4_data.memory) == REP_ERR_LIMIT);
     assert(abi4_data.memory == NULL);
+    /* No count limit: small blocks are refused only when the byte quota is spent. */
+    void *blocks[512];
+    uint32_t count = 0;
+    while (core->alloc(id, 8, &blocks[count]) == REP_OK) {
+        assert(((uintptr_t)blocks[count] & (alignment - 1U)) == 0);
+        count++;
+        assert(count < sizeof(blocks) / sizeof(blocks[0]));
+    }
+    assert(count > 8 && blocks[count] == NULL);
+    assert(count * 8U < quota); /* bookkeeping is charged to the quota */
+    for (uint32_t i = 0; i < count; i++) {
+        assert(core->release(id, blocks[i]) == REP_OK);
+    }
     assert(core->alloc(id, 64, &abi4_data.memory) == REP_OK);
-    assert(((uintptr_t)abi4_data.memory & (REP4_ALLOC_ALIGNMENT - 1U)) == 0);
+    assert(((uintptr_t)abi4_data.memory & (alignment - 1U)) == 0);
     assert(core->service_get(id, REP_SVC_CORE, 1, 0, (const void **)abi4_data.memory) == REP_OK);
     assert(core->release(id, abi4_data.memory) == REP_OK);
     assert(core->release(id, abi4_data.memory) == REP_ERR_STALE);
@@ -441,21 +460,35 @@ static int32_t abi4_start(const rep_context_v4_t *context)
     uint32_t id = context->instance;
     rep_handle_t *timers = abi4_data.timers;
     abi4_calls[1]++;
+    const uint32_t min_period = abi4_data.limits.timer_min_period_us;
     if (abi4_mode == 3) {
-        assert(core->timer_start(id, REP4_TIMER_MIN_PERIOD_US, 0, &timers[0]) == REP_OK);
+        assert(core->timer_start(id, 60000, 0, &timers[0]) == REP_OK);
         return REP_OK;
     }
-    assert(core->timer_start(id, REP4_TIMER_MIN_PERIOD_US - 1, 0, &timers[0]) == REP_ERR_INVALID);
+    assert(core->timer_start(id, min_period - 1U, 0, &timers[0]) == REP_ERR_INVALID);
     assert(timers[0] == 0);
     assert(core->timer_start(id, 100000, 0x2, &timers[0]) == REP_ERR_INVALID);
     assert(core->timer_start(id, 100000, 0, &timers[0]) == REP_OK && timers[0] != 0);
     assert(core->timer_start(id, 200000, REP_TIMER_F_ONE_SHOT, &timers[1]) == REP_OK);
-    assert(core->timer_start(id, 50000, 0, &timers[2]) == REP_OK);
-    assert(core->timer_start(id, 50000, 0, &timers[3]) == REP_OK);
-    assert(core->timer_start(id, 50000, 0, &timers[5]) == REP_ERR_LIMIT && timers[5] == 0);
-    assert(core->handle_close(id, timers[2]) == REP_OK);
+    /* Fill the reported quota; handles may live on the callback stack. */
+    rep_handle_t extra[16];
+    uint32_t started = 0;
+    while (core->timer_start(id, 50000, 0, &extra[started]) == REP_OK) {
+        started++;
+        assert(started < sizeof(extra) / sizeof(extra[0]));
+    }
+    assert(started + 2U == abi4_data.limits.timer_quota && extra[started] == 0);
+    timers[2] = extra[0];
+    for (uint32_t i = 0; i < started; i++) {
+        assert(core->handle_close(id, extra[i]) == REP_OK);
+    }
     assert(core->handle_close(id, timers[2]) == REP_OK); /* idempotent on the tombstone */
-    assert(core->handle_close(id, timers[3]) == REP_OK);
+    /* timer_set re-arms without a new handle; rejections change nothing. */
+    assert(core->timer_set(id, timers[1], 200000, REP_TIMER_F_ONE_SHOT) == REP_OK);
+    assert(core->timer_set(id + 1, timers[1], 200000, 0) == REP_ERR_INVALID);
+    assert(core->timer_set(id, timers[1], min_period - 1U, 0) == REP_ERR_INVALID);
+    assert(core->timer_set(id, timers[1], 200000, 0x2) == REP_ERR_INVALID);
+    assert(core->timer_set(id, timers[2], 200000, 0) == REP_ERR_STALE);
     abi4_data.handle.struct_size = sizeof(abi4_data.handle);
     assert(core->handle_status(id, timers[2], &abi4_data.handle) == REP_OK);
     assert(abi4_data.handle.state == REP_HANDLE_CLOSED && abi4_data.handle.service == REP_SVC_CORE);
@@ -479,6 +512,8 @@ static int32_t abi4_event(const rep_context_v4_t *context, const rep_event_v4_t 
         abi4_data.handle.struct_size = sizeof(abi4_data.handle);
         assert(abi4_core->handle_status(context->instance, event->handle, &abi4_data.handle) == REP_OK);
         assert(abi4_data.handle.state == REP_HANDLE_OPEN);
+        /* Disarming keeps the handle open; the system closes it at stop. */
+        assert(abi4_core->timer_set(context->instance, event->handle, 0, 0) == REP_OK);
     }
     return REP_OK;
 }
@@ -1419,7 +1454,10 @@ static void abi4_runtime_tests(const char *path)
     mock_step = 1000;
 
     /* Lifecycle with core calls, timers, suspend/resume and ordered stop. */
+    const void *driver_local = NULL;
+    abi4_foreign = &driver_local;
     abi4_load(0, fixture, fixture_size);
+    assert(driver_local == NULL);
     uint32_t generation = status.instance;
     assert(status.abi_version == REP4_ABI && status.state == ROUNDIE_ELF_RUNNING && status.error[0] == '\0');
     assert(abi4_calls[0] == 1 && abi4_calls[1] == 1 && abi4_calls[2] == 0);

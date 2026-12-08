@@ -69,7 +69,7 @@ EXPECTED_DATA = {
 def native_expected(pointer_size):
     header = 16
     return {
-        "core.size": header + 11 * pointer_size,
+        "core.size": header + 12 * pointer_size,
         "core.service_info": header,
         "core.handle_status": header + 10 * pointer_size,
         "descriptor.size": 8 + 7 * pointer_size,

@@ -27,13 +27,24 @@ static const rep4_service_t services[] = {
 
 static rep4_core_t core;
 
+/* Deliberately not the firmware defaults: nothing may hard-code them. */
+#define TEST_TIMER_QUOTA 5U
+#define TEST_MIN_PERIOD_US 20000U
+
 static void boot(void)
 {
     uint32_t seeds[REP4_HANDLE_SLOTS];
     for (uint32_t i = 0; i < REP4_HANDLE_SLOTS; i++) {
         seeds[i] = 0x1234U + i * 977U;
     }
-    rep4_core_init(&core, services, sizeof(services) / sizeof(services[0]), seeds);
+    rep_limits_t limits = {
+        .callback_budget_us = 70000,
+        .timer_min_period_us = TEST_MIN_PERIOD_US,
+        .timer_quota = TEST_TIMER_QUOTA,
+        .heap_quota_bytes = 2048,
+        .alloc_alignment = 8,
+    };
+    rep4_core_init(&core, services, sizeof(services) / sizeof(services[0]), seeds, &limits);
 }
 
 static rep4_service_decl_t declaration(uint16_t service, uint16_t major, uint16_t min_minor, uint16_t flags,
@@ -161,9 +172,18 @@ static void test_service_info_and_limits(void)
     assert(info.state == REP_SVC_ABSENT && info.major_min == 0 && info.major_max == 0);
     rep_limits_t limits;
     rep4_core_limits(&core, &limits);
-    assert(limits.struct_size == sizeof(limits) && limits.timer_quota == REP4_TIMER_QUOTA);
-    assert(limits.timer_min_period_us == REP4_TIMER_MIN_PERIOD_US && limits.max_handles == REP4_HANDLE_SLOTS);
-    assert(limits.event_queue_capacity == REP4_EVENT_STREAM_CAPACITY && limits.alloc_alignment >= 4);
+    assert(limits.struct_size == sizeof(limits) && limits.timer_quota == TEST_TIMER_QUOTA);
+    assert(limits.timer_min_period_us == TEST_MIN_PERIOD_US && limits.max_handles == REP4_HANDLE_SLOTS);
+    assert(limits.event_queue_capacity == REP4_EVENT_STREAM_CAPACITY && limits.alloc_alignment == 8);
+    assert(limits.callback_budget_us == 70000 && limits.heap_quota_bytes == 2048);
+    assert(limits.max_operations == REP4_EVENT_RECORDS && limits.reserved[0] == 0);
+    /* Out-of-range configuration is clamped to what the core can hold. */
+    uint32_t seeds[REP4_HANDLE_SLOTS] = {0};
+    rep_limits_t wild = {.timer_quota = 1000, .timer_min_period_us = 0, .reserved = {7, 7, 7}};
+    rep4_core_init(&core, services, 1, seeds, &wild);
+    rep4_core_limits(&core, &limits);
+    assert(limits.timer_quota == REP4_TIMER_SLOTS && limits.timer_min_period_us == 1);
+    assert(limits.reserved[0] == 0 && limits.reserved[2] == 0);
 }
 
 static uint32_t expirations_of(const rep_event_v4_t *event)
@@ -182,7 +202,7 @@ static void test_timers(void)
     rep4_core_begin(&core, 1, &manifest);
     rep_handle_t handle = 0;
     rep_event_v4_t event;
-    assert(rep4_core_timer_start(&core, 0, REP4_TIMER_MIN_PERIOD_US - 1U, 0, &handle) == REP_ERR_INVALID);
+    assert(rep4_core_timer_start(&core, 0, TEST_MIN_PERIOD_US - 1U, 0, &handle) == REP_ERR_INVALID);
     assert(rep4_core_timer_start(&core, 0, 100000, 0x2, &handle) == REP_ERR_INVALID && handle == 0);
     assert(rep4_core_timer_start(&core, 0, 100000, 0, &handle) == REP_OK && handle != 0);
     rep4_core_tick(&core, 99999);
@@ -216,14 +236,73 @@ static void test_timers(void)
     assert(!rep4_core_next(&core, &event));
     assert(rep4_core_handle_status(&core, handle, &status) == REP_OK && status.state == REP_HANDLE_OPEN);
     /* Quota: the fired one-shot still counts until closed. */
-    rep_handle_t more[REP4_TIMER_QUOTA];
-    for (uint32_t i = 0; i + 1U < REP4_TIMER_QUOTA; i++) {
+    rep_handle_t more[TEST_TIMER_QUOTA];
+    for (uint32_t i = 0; i + 1U < TEST_TIMER_QUOTA; i++) {
         assert(rep4_core_timer_start(&core, 0, 50000, 0, &more[i]) == REP_OK);
     }
     rep_handle_t extra = 7;
     assert(rep4_core_timer_start(&core, 0, 50000, 0, &extra) == REP_ERR_LIMIT && extra == 0);
     assert(rep4_core_handle_close(&core, handle) == REP_OK);
     assert(rep4_core_timer_start(&core, 0, 50000, 0, &extra) == REP_OK);
+}
+
+/* timer_set re-arms or disarms a timer without a new handle. */
+static void test_timer_set(void)
+{
+    boot();
+    roundie_elf_manifest_t manifest = default_manifest();
+    rep4_core_begin(&core, 1, &manifest);
+    rep_handle_t handle = 0;
+    rep_event_v4_t event;
+    assert(rep4_core_timer_start(&core, 0, 50000, REP_TIMER_F_ONE_SHOT, &handle) == REP_OK);
+    rep4_core_tick(&core, 50000);
+    assert(rep4_core_next(&core, &event) && event.handle == handle && expirations_of(&event) == 1);
+    /* Re-arm the fired one-shot: same handle, new deadline from now. */
+    assert(rep4_core_timer_set(&core, 60000, handle, 30000, REP_TIMER_F_ONE_SHOT) == REP_OK);
+    rep4_core_tick(&core, 89999);
+    assert(!rep4_core_next(&core, &event));
+    rep4_core_tick(&core, 90000);
+    assert(rep4_core_next(&core, &event) && event.handle == handle && expirations_of(&event) == 1);
+    rep4_core_tick(&core, 500000);
+    assert(!rep4_core_next(&core, &event));
+    /* Switch to periodic. */
+    assert(rep4_core_timer_set(&core, 500000, handle, 100000, 0) == REP_OK);
+    rep4_core_tick(&core, 700000);
+    assert(rep4_core_next(&core, &event) && expirations_of(&event) == 2);
+    /* Re-arming drops an undelivered tick of the previous arming. */
+    rep4_core_tick(&core, 800000);
+    assert(rep4_core_timer_set(&core, 800000, handle, 100000, 0) == REP_OK);
+    assert(!rep4_core_next(&core, &event));
+    rep4_core_tick(&core, 900000);
+    assert(rep4_core_next(&core, &event) && expirations_of(&event) == 1 && event.flags == 0);
+    /* Period 0 disarms; the handle stays open and counts against the quota. */
+    assert(rep4_core_timer_set(&core, 900000, handle, 0, 0) == REP_OK);
+    rep4_core_tick(&core, 9000000);
+    assert(!rep4_core_next(&core, &event));
+    rep_handle_status_t status;
+    assert(rep4_core_handle_status(&core, handle, &status) == REP_OK && status.state == REP_HANDLE_OPEN);
+    /* Rejections leave the timer as it was. */
+    assert(rep4_core_timer_set(&core, 0, handle, TEST_MIN_PERIOD_US - 1U, 0) == REP_ERR_INVALID);
+    assert(rep4_core_timer_set(&core, 0, handle, 50000, 0x2) == REP_ERR_INVALID);
+    assert(rep4_core_timer_set(&core, 0, handle ^ 1U, 50000, 0) == REP_ERR_STALE);
+    assert(rep4_core_timer_set(&core, 0, 0, 50000, 0) == REP_ERR_STALE);
+    rep4_core_tick(&core, 10000000);
+    assert(!rep4_core_next(&core, &event));
+    /* A handle of another type is not a timer. */
+    assert(rep4_core_timer_set(&core, 0, handle & ~(0xFU << 28), 50000, 0) == REP_ERR_STALE);
+    /* A closed timer cannot be re-armed. */
+    assert(rep4_core_handle_close(&core, handle) == REP_OK);
+    assert(rep4_core_timer_set(&core, 0, handle, 50000, 0) == REP_ERR_STALE);
+    /* Stopping refuses re-arming before validating the handle. */
+    rep_handle_t live = 0;
+    assert(rep4_core_timer_start(&core, 0, 50000, 0, &live) == REP_OK);
+    (void)rep4_core_stop(&core);
+    assert(rep4_core_timer_set(&core, 0, live, 50000, 0) == REP_ERR_STOPPING);
+    rep4_core_end(&core);
+    assert(rep4_core_timer_set(&core, 0, live, 50000, 0) == REP_ERR_STOPPING);
+    for (uint32_t i = 0; i < REP4_EVENT_RECORDS; i++) {
+        assert(core.events.records[i].state == REP4_RECORD_FREE);
+    }
 }
 
 /* Ticks of several timers are delivered in production order. */
@@ -289,12 +368,12 @@ static void test_stop_and_restart(void)
     boot();
     roundie_elf_manifest_t manifest = default_manifest();
     rep4_core_begin(&core, 1, &manifest);
-    rep_handle_t handles[REP4_TIMER_QUOTA];
-    for (uint32_t i = 0; i < REP4_TIMER_QUOTA; i++) {
+    rep_handle_t handles[TEST_TIMER_QUOTA];
+    for (uint32_t i = 0; i < TEST_TIMER_QUOTA; i++) {
         assert(rep4_core_timer_start(&core, 0, 50000, 0, &handles[i]) == REP_OK);
     }
     rep4_core_tick(&core, 60000);
-    assert(rep4_core_stop(&core) == REP4_TIMER_QUOTA);
+    assert(rep4_core_stop(&core) == TEST_TIMER_QUOTA);
     assert(rep4_handles_count(&core.handles, 1) == 0);
     /* After LP1: no new resources, no events; releases still succeed. */
     rep_handle_t refused = 5;
@@ -302,7 +381,7 @@ static void test_stop_and_restart(void)
     rep_event_v4_t event;
     rep4_core_tick(&core, 1000000);
     assert(!rep4_core_next(&core, &event));
-    for (uint32_t i = 0; i < REP4_TIMER_QUOTA; i++) {
+    for (uint32_t i = 0; i < TEST_TIMER_QUOTA; i++) {
         rep_handle_status_t status;
         assert(rep4_core_handle_close(&core, handles[i]) == REP_OK);
         assert(rep4_core_handle_status(&core, handles[i], &status) == REP_OK);
@@ -317,7 +396,7 @@ static void test_stop_and_restart(void)
     rep4_core_begin(&core, 2, &manifest);
     rep_handle_t fresh = 0;
     assert(rep4_core_timer_start(&core, 0, 50000, 0, &fresh) == REP_OK);
-    for (uint32_t i = 0; i < REP4_TIMER_QUOTA; i++) {
+    for (uint32_t i = 0; i < TEST_TIMER_QUOTA; i++) {
         rep_handle_status_t status;
         assert(fresh != handles[i]);
         assert(rep4_core_handle_close(&core, handles[i]) == REP_ERR_STALE);
@@ -361,6 +440,7 @@ int main(void)
     test_service_get();
     test_service_info_and_limits();
     test_timers();
+    test_timer_set();
     test_timer_order();
     test_suspend_resume();
     test_stop_and_restart();

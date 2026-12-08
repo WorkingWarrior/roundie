@@ -20,6 +20,26 @@
 #include "rep4_struct.h"
 #include "roundie_elf_manifest.h"
 
+/* ABI 4 limits (docs/device-services.md section 9.5): applications read them
+ * from core limits(). The values are placeholders until F8 measures them per
+ * board; Kconfig sets them on the device, these defaults serve host builds. */
+#ifndef CONFIG_ROUNDIE_REP4_TIMER_QUOTA
+#define CONFIG_ROUNDIE_REP4_TIMER_QUOTA 4
+#endif
+#ifndef CONFIG_ROUNDIE_REP4_TIMER_MIN_PERIOD_US
+#define CONFIG_ROUNDIE_REP4_TIMER_MIN_PERIOD_US 50000
+#endif
+#ifndef CONFIG_ROUNDIE_REP4_HEAP_QUOTA_BYTES
+#define CONFIG_ROUNDIE_REP4_HEAP_QUOTA_BYTES 4096
+#endif
+#ifndef CONFIG_ROUNDIE_REP4_CALLBACK_BUDGET_US
+#define CONFIG_ROUNDIE_REP4_CALLBACK_BUDGET_US 100000
+#endif
+/* Guaranteed alignment of core alloc(): the system heap's minimum. */
+#define CORE4_ALLOC_ALIGNMENT 4U
+/* Bookkeeping before each ABI 4 block; a multiple of every heap alignment. */
+#define CORE4_BLOCK_HEADER 16U
+
 static roundie_lock_t lock = ROUNDIE_LOCK_INITIALIZER;
 static roundie_elf_status_t status;
 static roundie_elf_status_t snapshot;
@@ -105,6 +125,43 @@ static struct {
     uint32_t bytes;
     uint32_t generation;
 } allocations[4];
+/* ABI 4 SDK allocations: a list with no count limit; heap_quota_bytes covers
+ * blocks and their headers. Executor only. */
+typedef struct core4_block {
+    struct core4_block *next;
+    uint32_t bytes;
+    uint32_t instance;
+} core4_block_t;
+_Static_assert(sizeof(core4_block_t) <= CORE4_BLOCK_HEADER, "ABI 4 block header");
+static core4_block_t *core4_blocks;
+static uint32_t core4_heap_used;
+
+static bool core4_owned(const void *pointer, uint32_t bytes, uint32_t instance)
+{
+    uintptr_t address = (uintptr_t)pointer;
+    for (const core4_block_t *block = core4_blocks; block != NULL; block = block->next) {
+        uintptr_t begin = (uintptr_t)block + CORE4_BLOCK_HEADER;
+        if (block->instance == instance && address >= begin && address - begin <= block->bytes &&
+            bytes <= block->bytes - (address - begin)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Teardown step 9: every block of the instance, returns how many. */
+static uint32_t core4_free_blocks(void)
+{
+    uint32_t freed = 0;
+    while (core4_blocks != NULL) {
+        core4_block_t *block = core4_blocks;
+        core4_blocks = block->next;
+        roundie_elf_loader_free(block);
+        freed++;
+    }
+    core4_heap_used = 0;
+    return freed;
+}
 /* App storage blob. The worker fills it while unloaded (storage_set) and takes
  * it back after unload (storage_take); between them only the executor touches
  * it, inside the instance's callbacks. state() publishes the hand-overs. */
@@ -235,7 +292,7 @@ static bool owned_range(const void *pointer, uint32_t bytes)
             return true;
         }
     }
-    return false;
+    return core4_owned(pointer, bytes, status.instance);
 }
 
 static bool writable_range(const void *pointer, uint32_t bytes)
@@ -640,6 +697,20 @@ static bool core4_ready;
 static roundie_elf_manifest_t manifest4;
 static rep_descriptor_v4_t lifecycle4;
 static char firmware_version[32];
+/* The executor stack of the running ABI 4 callback reaches from a core
+ * function's own frame up to the frame that called the application (stacks
+ * grow down on every supported target). Memory there is live for the whole
+ * call, so a borrowed-for-the-call buffer may be an application local
+ * (section 4.4). 0 outside a callback. */
+static uintptr_t callback_stack_top;
+
+static bool callback_stack(const void *pointer, uint32_t bytes)
+{
+    uintptr_t low = (uintptr_t)__builtin_frame_address(0);
+    uintptr_t address = (uintptr_t)pointer;
+    return callback_stack_top != 0 && address > low && address < callback_stack_top &&
+        bytes <= callback_stack_top - address;
+}
 
 void roundie_elf_set_firmware_version(const char *version)
 {
@@ -653,7 +724,8 @@ static bool core4_caller(uint32_t instance)
 
 static bool core4_output(const void *pointer, uint32_t bytes)
 {
-    return pointer != NULL && ((uintptr_t)pointer & 3U) == 0 && writable_range(pointer, bytes);
+    return pointer != NULL && ((uintptr_t)pointer & 3U) == 0 &&
+        (writable_range(pointer, bytes) || callback_stack(pointer, bytes));
 }
 
 /* An output struct: its first word is the caller's buffer size. */
@@ -723,7 +795,8 @@ static int32_t core4_system_info(uint32_t instance, rep_system_info_t *out)
 static int32_t core4_log(uint32_t instance, uint32_t level, const char *text, uint32_t length)
 {
     if (!core4_caller(instance) || level > REP_LOG_DEBUG || length > REP_LOG_MAX_BYTES || text == NULL ||
-        (length != 0 && !loaded_range(text, length, false) && !owned_range(text, length))) {
+        (length != 0 && !loaded_range(text, length, false) && !owned_range(text, length) &&
+         !callback_stack(text, length))) {
         return REP_ERR_INVALID;
     }
     status.api_calls++;
@@ -763,30 +836,29 @@ static int32_t core4_alloc(uint32_t instance, uint32_t bytes, void **out)
     if (core4_stopping()) {
         return REP_ERR_STOPPING;
     }
-    if (bytes > REP4_HEAP_QUOTA_BYTES - status.alloc_bytes) {
+    uint32_t quota = core4.limits.heap_quota_bytes;
+    if (quota < CORE4_BLOCK_HEADER || bytes > quota - CORE4_BLOCK_HEADER ||
+        bytes + CORE4_BLOCK_HEADER > quota - core4_heap_used) {
         return REP_ERR_LIMIT;
     }
-    for (unsigned i = 0; i < 4; i++) {
-        if (allocations[i].pointer != NULL) {
-            continue;
-        }
-        pointer = roundie_elf_loader_alloc(bytes);
-        if (pointer == NULL) {
-            return REP_ERR_NO_MEMORY;
-        }
-        allocations[i].pointer = pointer;
-        allocations[i].bytes = bytes;
-        allocations[i].generation = instance;
-        status.alloc_bytes += bytes;
-        if (status.alloc_bytes > status.alloc_peak) {
-            status.alloc_peak = status.alloc_bytes;
-        }
-        status.api_calls++;
-        status.resources_acquired++;
-        memcpy(out, &pointer, sizeof(pointer));
-        return REP_OK;
+    core4_block_t *block = roundie_elf_loader_alloc(CORE4_BLOCK_HEADER + bytes);
+    if (block == NULL) {
+        return REP_ERR_NO_MEMORY;
     }
-    return REP_ERR_LIMIT;
+    block->next = core4_blocks;
+    block->bytes = bytes;
+    block->instance = instance;
+    core4_blocks = block;
+    core4_heap_used += CORE4_BLOCK_HEADER + bytes;
+    status.alloc_bytes += bytes;
+    if (status.alloc_bytes > status.alloc_peak) {
+        status.alloc_peak = status.alloc_bytes;
+    }
+    status.api_calls++;
+    status.resources_acquired++;
+    pointer = (uint8_t *)block + CORE4_BLOCK_HEADER;
+    memcpy(out, &pointer, sizeof(pointer));
+    return REP_OK;
 }
 
 /* Allowed while stopping (section 8.4): SDK allocations are freed at step 9. */
@@ -795,7 +867,19 @@ static int32_t core4_release(uint32_t instance, void *pointer)
     if (!core4_caller(instance) || pointer == NULL) {
         return REP_ERR_INVALID;
     }
-    return app_release(instance, pointer) == 0 ? REP_OK : REP_ERR_STALE;
+    for (core4_block_t **link = &core4_blocks; *link != NULL; link = &(*link)->next) {
+        core4_block_t *block = *link;
+        if (block->instance == instance && (uint8_t *)block + CORE4_BLOCK_HEADER == (uint8_t *)pointer) {
+            *link = block->next;
+            core4_heap_used -= CORE4_BLOCK_HEADER + block->bytes;
+            status.alloc_bytes -= block->bytes;
+            roundie_elf_loader_free(block);
+            status.api_calls++;
+            status.resources_released++;
+            return REP_OK;
+        }
+    }
+    return REP_ERR_STALE;
 }
 
 static int32_t core4_timer_start(uint32_t instance, uint32_t period_us, uint32_t flags, rep_handle_t *out)
@@ -813,6 +897,19 @@ static int32_t core4_timer_start(uint32_t instance, uint32_t period_us, uint32_t
     if (result == REP_OK) {
         status.resources_acquired++;
     }
+    return result;
+}
+
+static int32_t core4_timer_set(uint32_t instance, rep_handle_t timer, uint32_t period_us, uint32_t flags)
+{
+    if (!core4_caller(instance)) {
+        return REP_ERR_INVALID;
+    }
+    int32_t result = REP_ERR_STOPPING;
+    if (!core4_stopping()) {
+        result = rep4_core_timer_set(&core4, roundie_time_us(), timer, period_us, flags);
+    }
+    status.api_calls++;
     return result;
 }
 
@@ -848,7 +945,7 @@ static const rep_core_v1_t core_v1 = {
     {REP_SVC_CORE, 1, 0, sizeof(rep_core_v1_t), 0},
     core4_service_info, core4_service_get, core4_limits, core4_system_info, core4_log,
     core4_monotonic_us, core4_alloc, core4_release, core4_timer_start, core4_handle_close,
-    core4_handle_status,
+    core4_handle_status, core4_timer_set,
 };
 
 /* Contracts this firmware implements for ABI 4 (section 3.3). */
@@ -873,7 +970,14 @@ static void core4_boot(void)
         value = value ^ (value >> 31);
         seeds[i] = (uint32_t)value;
     }
-    rep4_core_init(&core4, services4, sizeof(services4) / sizeof(services4[0]), seeds);
+    rep_limits_t limits;
+    memset(&limits, 0, sizeof(limits));
+    limits.timer_quota = CONFIG_ROUNDIE_REP4_TIMER_QUOTA;
+    limits.timer_min_period_us = CONFIG_ROUNDIE_REP4_TIMER_MIN_PERIOD_US;
+    limits.heap_quota_bytes = CONFIG_ROUNDIE_REP4_HEAP_QUOTA_BYTES;
+    limits.callback_budget_us = CONFIG_ROUNDIE_REP4_CALLBACK_BUDGET_US;
+    limits.alloc_alignment = CORE4_ALLOC_ALIGNMENT;
+    rep4_core_init(&core4, services4, sizeof(services4) / sizeof(services4[0]), seeds, &limits);
     core4_ready = true;
 }
 
@@ -1020,9 +1124,11 @@ static int32_t invoke4(rep_callback_v4_t callback)
 {
     rep_context_v4_t context = {REP4_ABI, sizeof(context), status.instance, 0};
     int64_t started = roundie_time_us();
+    callback_stack_top = (uintptr_t)__builtin_frame_address(0);
     callback_state(true);
     int32_t result = callback(&context);
     callback_finished(started);
+    callback_stack_top = 0;
     if (status.app_result == 0) {
         status.app_result = result;
     }
@@ -1122,6 +1228,7 @@ static void unload(void)
         allocations[i].bytes = 0;
         allocations[i].generation = 0;
     }
+    status.resources_reclaimed += core4_free_blocks();
     status.alloc_bytes = 0;
     /* A dirty blob stays for the worker; no later instance reaches it. */
     storage.available = false;
@@ -1296,9 +1403,11 @@ static void step4(int64_t now_us)
     budget_latency(&budget, latency);
     budget_latency(&budget_boot, latency);
     roundie_unlock(&lock);
+    callback_stack_top = (uintptr_t)__builtin_frame_address(0);
     callback_state(true);
     int32_t result = lifecycle4.on_event(&context, &event);
     callback_finished(started);
+    callback_stack_top = 0;
     status.events_delivered++;
     if (event.service == REP_SVC_CORE && event.kind == REP_CORE_EVENT_TIMER) {
         status.timers_delivered++;
@@ -1560,9 +1669,11 @@ bool roundie_elf_execute(const uint8_t *bytes, size_t size)
         clock_sent = false;
         clock_check_us = 0;
         rep4_core_begin(&core4, status.instance, &manifest4);
+        callback_stack_top = (uintptr_t)__builtin_frame_address(0);
         callback_state(true);
         const rep_descriptor_v4_t *descriptor4 = entry_v4(&core_v1);
         callback_finished(started);
+        callback_stack_top = 0;
         if (((uintptr_t)descriptor4 & 3U) != 0 || !loaded_range(descriptor4, sizeof(*descriptor4), false) ||
             descriptor4->abi != REP4_ABI || descriptor4->struct_size != sizeof(*descriptor4)) {
             snprintf(status.error, sizeof(status.error), "application-descriptor");

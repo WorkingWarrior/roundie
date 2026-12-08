@@ -10,7 +10,12 @@
  *   REP_CORE_EVENT_TIMER carries the number of expirations not yet delivered;
  * - a fired one-shot timer stays OPEN and idle until the application closes it;
  * - at suspend timers pause; at resume a periodic timer restarts its phase and
- *   a one-shot that came due fires once with F_GAP. */
+ *   a one-shot that came due fires once with F_GAP;
+ * - timer_set re-arms, changes or disarms a timer in place, keeping its handle.
+ *
+ * The configurable limits (timer quota and minimum period, heap quota,
+ * allocation alignment, callback budget) come from the caller at init and are
+ * reported by limits(); nothing here fixes their values (section 9.5). */
 #include <stdbool.h>
 #include <stdint.h>
 #include "rep/rep4.h"
@@ -18,11 +23,8 @@
 #include "rep4_handles.h"
 #include "roundie_elf_manifest.h"
 
-#define REP4_TIMER_QUOTA 4U
-#define REP4_TIMER_MIN_PERIOD_US 50000U
-#define REP4_HEAP_QUOTA_BYTES 4096U
-#define REP4_ALLOC_ALIGNMENT 4U
-#define REP4_CALLBACK_BUDGET_US 100000U
+/* Storage for timers; the runtime quota (limits.timer_quota) is at most this. */
+#define REP4_TIMER_SLOTS 16U
 
 /* One contract the firmware implements. */
 typedef struct {
@@ -63,12 +65,16 @@ typedef struct {
     uint8_t phase;               /* rep4_phase_t */
     roundie_elf_manifest_t manifest;
     rep4_event_queue_t events;
-    rep4_timer_t timers[REP4_TIMER_QUOTA];
+    rep_limits_t limits;
+    rep4_timer_t timers[REP4_TIMER_SLOTS];
 } rep4_core_t;
 
-/* Once per boot. `services` must outlive the core. */
+/* Once per boot. `services` must outlive the core. From `limits` the core
+ * takes timer_quota (clamped to 1..REP4_TIMER_SLOTS), timer_min_period_us
+ * (at least 1), heap_quota_bytes, alloc_alignment and callback_budget_us; it
+ * sets the capacities it owns (events, records, handles) itself. */
 void rep4_core_init(rep4_core_t *core, const rep4_service_t *services, uint32_t service_count,
-                    const uint32_t seeds[REP4_HANDLE_SLOTS]);
+                    const uint32_t seeds[REP4_HANDLE_SLOTS], const rep_limits_t *limits);
 
 /* Launch check (section 3.5): every REQUIRED declaration names a contract the
  * firmware implements (major, at least min_minor, every required feature bit)
@@ -94,6 +100,13 @@ int32_t rep4_core_service_get(const rep4_core_t *core, uint32_t service, uint32_
  * handle table is exhausted (nothing is left reserved). */
 int32_t rep4_core_timer_start(rep4_core_t *core, int64_t now_us, uint32_t period_us, uint32_t flags,
                               rep_handle_t *out);
+
+/* Re-arms a live timer of the instance in place: new period and flags, due one
+ * period from now, undelivered expirations discarded. period_us 0 disarms it
+ * (it stays open). REP_ERR_STALE for anything but a live timer handle of the
+ * instance, otherwise the errors of timer_start. */
+int32_t rep4_core_timer_set(rep4_core_t *core, int64_t now_us, rep_handle_t handle, uint32_t period_us,
+                            uint32_t flags);
 
 /* Idempotent: REP_OK for a live handle and for its tombstone, REP_ERR_STALE
  * otherwise. Closing a timer discards its undelivered tick. */
