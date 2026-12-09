@@ -499,6 +499,28 @@ int32_t rep4_core_handle_status(const rep4_core_t *core, rep_handle_t handle, re
     return rep4_handles_status(&core->handles, core->instance, handle, out);
 }
 
+uint32_t rep4_core_until_due(const rep4_core_t *core, int64_t now_us)
+{
+    uint32_t until = UINT32_MAX;
+    if (core->phase != REP4_PHASE_ACTIVE) {
+        return until;
+    }
+    for (uint32_t i = 0; i < REP4_TIMER_SLOTS; i++) {
+        const rep4_timer_t *timer = &core->timers[i];
+        if (!timer->open || !timer->running) {
+            continue;
+        }
+        if (timer->due_us <= now_us) {
+            return 0;
+        }
+        int64_t remaining = timer->due_us - now_us;
+        if (remaining < (int64_t)until) {
+            until = (uint32_t)remaining;
+        }
+    }
+    return until;
+}
+
 void rep4_core_tick(rep4_core_t *core, int64_t now_us)
 {
     if (core->phase != REP4_PHASE_ACTIVE) {

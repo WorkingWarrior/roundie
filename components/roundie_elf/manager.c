@@ -32,6 +32,9 @@
 #ifndef CONFIG_ROUNDIE_REP4_HEAP_QUOTA_BYTES
 #define CONFIG_ROUNDIE_REP4_HEAP_QUOTA_BYTES 4096
 #endif
+#ifndef CONFIG_ROUNDIE_REP4_BATCH_US
+#define CONFIG_ROUNDIE_REP4_BATCH_US 4000
+#endif
 #ifndef CONFIG_ROUNDIE_REP4_ACK_TIMEOUT_US
 #define CONFIG_ROUNDIE_REP4_ACK_TIMEOUT_US 200000
 #endif
@@ -272,6 +275,7 @@ void roundie_elf_set_allowed(bool value)
         roundie_ui_status_t ui;
         roundie_ui_status(&ui);
         roundie_ui_close_admission(ui.generation);
+        roundie_elf_wake();
     }
 }
 
@@ -1056,6 +1060,9 @@ int32_t roundie_elf_op_finish(uint32_t token, int32_t result, uint32_t revision,
     roundie_lock(&lock);
     int32_t finished = rep4_core_op_finish(&core4, token, result, revision, payload, length, now);
     roundie_unlock(&lock);
+    if (finished == REP_OK) {
+        roundie_elf_wake();
+    }
     return finished;
 }
 
@@ -1094,10 +1101,15 @@ bool roundie_elf_hold_acquire(uint32_t instance)
 void roundie_elf_hold_release(uint32_t instance)
 {
     roundie_lock(&lock);
+    bool last = false;
     if (holds != 0 && instance == holds_instance) {
         holds--;
+        last = holds == 0;
     }
     roundie_unlock(&lock);
+    if (last) {
+        roundie_elf_wake(); /* a waiting or blocked unload continues */
+    }
 }
 
 static const rep_core_v1_t core_v1 = {
@@ -1480,6 +1492,7 @@ esp_err_t roundie_elf_control(uint32_t instance, roundie_elf_control_t operation
     roundie_unlock(&lock);
     if (valid) {
         roundie_ui_close_admission(instance);
+        roundie_elf_wake();
     }
     return valid ? ESP_OK : ESP_ERR_INVALID_STATE;
 }
@@ -1541,6 +1554,9 @@ static esp_err_t post_with_origin(uint32_t instance, uint32_t type, uint32_t val
         }
     }
     roundie_unlock(&lock);
+    if (result == ESP_OK) {
+        roundie_elf_wake();
+    }
     return result;
 }
 
@@ -1589,53 +1605,74 @@ esp_err_t roundie_elf_post(uint32_t instance, uint32_t value)
     return post_event(instance, REP2_EVENT_USER, value, roundie_time_us());
 }
 
-/* One ABI 4 event per step, as for ABI 2 and 3; admission is linearized
- * against control requests under the lock. */
-static void step4(int64_t now_us)
+/* Section 9.4: ABI 4 events are delivered in batches. A batch ends when
+ * nothing is ready, a control request or shutdown is pending, the instance
+ * left RUNNING, or CONFIG_ROUNDIE_REP4_BATCH_US elapsed; the executor then
+ * yields for at least one tick, so a steady event stream cannot starve tasks
+ * of lower priority. Returns the wait hint of roundie_elf_step(). Admission
+ * is linearized against control requests under the lock. */
+static uint32_t step4(int64_t now_us)
 {
-    rep_event_v4_t event;
-    bool dispatch = false;
-    roundie_lock(&lock);
-    rep4_core_tick(&core4, now_us);
-    if (mailbox.admitting && atomic_load(&allowed)) {
-        dispatch = rep4_core_next(&core4, &event);
-    }
-    roundie_unlock(&lock);
-    if (!dispatch) {
-        return;
-    }
-    rep_context_v4_t context = {REP4_ABI, sizeof(context), status.instance, 0};
-    int64_t started = roundie_time_us();
-    uint32_t latency = (uint32_t)((uint64_t)started - event.monotonic_us);
-    if (latency > status.latency_max_us) {
-        status.latency_max_us = latency;
-    }
-    roundie_lock(&lock);
-    budget_latency(&budget, latency);
-    budget_latency(&budget_boot, latency);
-    roundie_unlock(&lock);
-    callback_stack_top = (uintptr_t)__builtin_frame_address(0);
-    callback_state(true);
-    int32_t result = lifecycle4.on_event(&context, &event);
-    callback_finished(started);
-    callback_stack_top = 0;
-    status.events_delivered++;
-    if (event.service == REP_SVC_CORE && event.kind == REP_CORE_EVENT_TIMER) {
-        status.timers_delivered++;
-    }
-    if (result != 0) {
-        status.app_result = result;
-        snprintf(status.error, sizeof(status.error), "callback-event");
-        unload();
-    } else {
+    int64_t batch_started = now_us;
+    for (;;) {
+        rep_event_v4_t event;
+        bool dispatch = false;
+        roundie_lock(&lock);
+        rep4_core_tick(&core4, now_us);
+        bool interrupted = mailbox.control != 0 || mailbox.shutdown;
+        if (mailbox.admitting && atomic_load(&allowed) && !interrupted) {
+            dispatch = rep4_core_next(&core4, &event);
+        }
+        uint32_t until = rep4_core_until_due(&core4, now_us);
+        roundie_unlock(&lock);
+        if (interrupted) {
+            return ROUNDIE_ELF_WAIT_SHORT_US; /* the request woke the executor already */
+        }
+        if (!dispatch) {
+            return until < ROUNDIE_ELF_WAIT_IDLE_US ? (until == 0 ? ROUNDIE_ELF_WAIT_SHORT_US : until) :
+                ROUNDIE_ELF_WAIT_IDLE_US;
+        }
+        rep_context_v4_t context = {REP4_ABI, sizeof(context), status.instance, 0};
+        int64_t started = roundie_time_us();
+        uint32_t latency = (uint32_t)((uint64_t)started - event.monotonic_us);
+        if (latency > status.latency_max_us) {
+            status.latency_max_us = latency;
+        }
+        roundie_lock(&lock);
+        budget_latency(&budget, latency);
+        budget_latency(&budget_boot, latency);
+        roundie_unlock(&lock);
+        callback_stack_top = (uintptr_t)__builtin_frame_address(0);
+        callback_state(true);
+        int32_t result = lifecycle4.on_event(&context, &event);
+        callback_finished(started);
+        callback_stack_top = 0;
+        status.events_delivered++;
+        if (event.service == REP_SVC_CORE && event.kind == REP_CORE_EVENT_TIMER) {
+            status.timers_delivered++;
+        }
+        if (result != 0) {
+            status.app_result = result;
+            snprintf(status.error, sizeof(status.error), "callback-event");
+            unload();
+            return ROUNDIE_ELF_WAIT_IDLE_US;
+        }
         state(status.state);
+        if (status.state != ROUNDIE_ELF_RUNNING) {
+            return ROUNDIE_ELF_WAIT_IDLE_US;
+        }
+        now_us = roundie_time_us();
+        if (now_us - batch_started >= CONFIG_ROUNDIE_REP4_BATCH_US) {
+            status.batches_cut++;
+            return 0;
+        }
     }
 }
 
-void roundie_elf_step(int64_t now_us)
+uint32_t roundie_elf_step(int64_t now_us)
 {
     if (executor == ROUNDIE_THREAD_NONE || roundie_thread_self() != executor || callback_active) {
-        return;
+        return ROUNDIE_ELF_WAIT_IDLE_US;
     }
     roundie_lock(&lock);
     bool shutdown = mailbox.shutdown || !atomic_load(&allowed);
@@ -1711,14 +1748,13 @@ void roundie_elf_step(int64_t now_us)
         mailbox.admitting = atomic_load(&allowed) && status.state == ROUNDIE_ELF_RUNNING;
         roundie_unlock(&lock);
         state(status.state);
-        return;
+        return ROUNDIE_ELF_WAIT_IDLE_US;
     }
     if (status.state != ROUNDIE_ELF_RUNNING || status.abi_version < 2 || shutdown) {
-        return;
+        return ROUNDIE_ELF_WAIT_IDLE_US;
     }
     if (status.abi_version == REP4_ABI) {
-        step4(now_us);
-        return;
+        return step4(now_us);
     }
     if (status.timer_handle != 0 && now_us >= timer_due_us) {
         post_event(status.instance, REP2_EVENT_TIMER, status.timer_handle, now_us);
@@ -1748,7 +1784,7 @@ void roundie_elf_step(int64_t now_us)
             budget.rejected++;
             budget_boot.rejected++;
             roundie_unlock(&lock);
-            return;
+            return ROUNDIE_ELF_WAIT_IDLE_US;
         }
 #if CONFIG_ROUNDIE_DEV_PACKAGES
         uint32_t delay_ms = atomic_load(&debug_delivery_delay_ms);
@@ -1790,6 +1826,7 @@ void roundie_elf_step(int64_t now_us)
             state(status.state);
         }
     }
+    return ROUNDIE_ELF_WAIT_IDLE_US;
 }
 
 bool roundie_elf_execute(const uint8_t *bytes, size_t size)

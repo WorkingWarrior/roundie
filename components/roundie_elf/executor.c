@@ -6,6 +6,7 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include <stdatomic.h>
 
@@ -15,6 +16,9 @@ typedef struct {
 } request_t;
 
 static QueueHandle_t requests;
+/* Section 9.4: posts wake the executor. Created before the task; producers
+ * on other tasks read it at any time. */
+static _Atomic(SemaphoreHandle_t) wake;
 static TaskHandle_t task;
 static atomic_bool input_owned;
 
@@ -66,6 +70,21 @@ static bool guard_current(bool guarded)
     return armed;
 }
 
+void roundie_elf_wake(void)
+{
+    SemaphoreHandle_t signal = atomic_load(&wake);
+    if (signal != NULL) {
+        xSemaphoreGive(signal);
+    }
+}
+
+/* Ticks to wait for a hint from roundie_elf_step(), rounded up. */
+static TickType_t wait_ticks(uint32_t wait_us)
+{
+    const uint32_t tick_us = portTICK_PERIOD_MS * 1000U;
+    return (TickType_t)((wait_us + tick_us - 1U) / tick_us);
+}
+
 bool roundie_elf_input_busy(void)
 {
     return atomic_load(&input_owned);
@@ -83,9 +102,17 @@ static void execute(void *unused)
         ESP_LOGE("elf", "Executor stack guard unavailable; native applications are disabled");
     }
     uint8_t *retained = NULL;
+    uint32_t wait_us = ROUNDIE_ELF_WAIT_IDLE_US;
     for (;;) {
+        if (wait_us == 0) {
+            /* A batch used its budget: lower priorities run for a tick. */
+            vTaskDelay(1);
+        } else {
+            (void)xSemaphoreTake(atomic_load(&wake), wait_ticks(wait_us));
+        }
+        wait_us = ROUNDIE_ELF_WAIT_IDLE_US;
         request_t request;
-        if (xQueueReceive(requests, &request, pdMS_TO_TICKS(10)) == pdTRUE) {
+        if (xQueueReceive(requests, &request, 0) == pdTRUE) {
             /* Idle task is unsubscribed. A non-returning native callback trips
              * the configured system watchdog; never delete/unload it forcibly. */
             guarded = guard_current(guarded);
@@ -109,7 +136,7 @@ static void execute(void *unused)
         }
         if ((current.state != ROUNDIE_ELF_UNLOADED ||
              current.control_submitted != current.control_completed) && esp_task_wdt_add(NULL) == ESP_OK) {
-            roundie_elf_step(esp_timer_get_time());
+            wait_us = roundie_elf_step(esp_timer_get_time());
             esp_task_wdt_delete(NULL);
         }
         roundie_elf_status(&current);
@@ -143,7 +170,10 @@ static esp_err_t submit(uint8_t *bytes, size_t size, uint32_t abi_version)
     if (requests == NULL) {
         requests = xQueueCreate(1, sizeof(request_t));
     }
-    if (requests == NULL) {
+    if (atomic_load(&wake) == NULL) {
+        atomic_store(&wake, xSemaphoreCreateBinary());
+    }
+    if (requests == NULL || atomic_load(&wake) == NULL) {
         roundie_elf_cancel_prepare();
         atomic_store(&input_owned, false);
         return ESP_ERR_NO_MEM;
@@ -161,6 +191,7 @@ static esp_err_t submit(uint8_t *bytes, size_t size, uint32_t abi_version)
         atomic_store(&input_owned, false);
         return ESP_ERR_INVALID_STATE;
     }
+    roundie_elf_wake();
     return ESP_OK;
 }
 

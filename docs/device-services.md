@@ -744,11 +744,34 @@ of its newest update. Consequences:
 
 - Posting never blocks and never allocates. A producer that finds the FIFO
   full drops the oldest stream event. Posting wakes the executor, which
-  delivers up to a measured number of events per wake. (Today the executor
-  polls every 10 ms and delivers one event per poll, about 100 events/s at
-  most, and posting does not wake it: `executor.c:88, 110-113`,
-  `manager.c:1077-1086`. Sources faster than the measured rate are offered
-  only as `read_batch` rings.)
+  delivers up to a measured number of events per wake. Sources faster than
+  the measured rate are offered only as `read_batch` rings.
+- Implementation (IMPLEMENTED; verified on host only). Producers on any task
+  call `roundie_elf_wake()` after a post, a completion (`op_finish` returning
+  `REP_OK`), the last hold release, a control request or a shutdown; on the
+  board it gives a binary semaphore, on the desktop it kicks the executor.
+  For ABI 4, one step delivers events back to back until none is ready, a
+  control request or shutdown is pending (it is serviced next), the instance
+  left RUNNING, or `CONFIG_ROUNDIE_REP4_BATCH_US` (placeholder 4 ms) elapsed.
+  A batch cut by its budget makes the executor sleep one tick
+  (`vTaskDelay(1)`), so a steady stream cannot starve the tasks below it
+  (io_worker at priority 1, idle); otherwise it sleeps on the semaphore until
+  the next armed timer, at most one tick. ABI 2 and 3 still deliver one event
+  per step but are woken by posts too.
+- Throughput analysis (hypothesis until measured, F8). Before: one event per
+  10 ms poll, at most about 100 events/s, and a post waited up to 10 ms.
+  Now, with `CONFIG_FREERTOS_HZ=100` (verified in the built sdkconfig) and a
+  callback costing c µs, a saturated executor delivers about 4000/c events per
+  4 ms batch plus up to 10 ms of yield, using at most about 30 % of its core;
+  for c = 50 µs that is about 80 events per 14 ms. A post reaches an idle
+  executor without the poll delay. Expected load: IMU 100-400 Hz, touch about
+  60-120 Hz, audio frames about 50 Hz and storage completions; all fit, but
+  the 8-entry stream FIFO overflows if a single callback blocks the executor
+  for more than 8 producer periods (oldest dropped, `F_DROPPED` reported).
+  Pending experiment: on both boards, measure post-to-callback latency, events
+  per second at c = 10, 50 and 500 µs, the GUI frame gap and io_worker
+  progress under a saturating stream; accept when the GUI gap stays at or
+  below 33 ms and io_worker is never starved for more than one batch.
 - Admission of an operation, session or gesture reserves its terminal record;
   if it cannot, the call fails with `REP_ERR_LIMIT` and produces no event.
   Reserved records are outside the FIFO, so admitted operations can never
@@ -1197,7 +1220,7 @@ app + EXIT during a request (detached), storage write + USB storage mode
 | F2 | Loader dispatch table, zero-import validator for ABI 4, negative tests T5 | **MET on host and in target compilation** (T5); board part in F7 |
 | F3 | Handle scheme, tombstones and idempotent release (T6) implemented in the runtime | **MET on host**: the manager's core v1 uses the table for timers; stale handles across instances and idempotent close verified through the manager (`tests/test_elf.c`) |
 | F4 | Teardown aligned with §8.4, including UNLOAD_BLOCKED and detached operations (T7) | PARTIAL: the §8.4 order, the operation table with cancel/detach/retire and step 6 (holds, T_ack, UNLOAD_BLOCKED quarantine) are implemented and verified on host (T7). Pending: restart scheduling from UNLOAD_BLOCKED, T_ack measured on the board, the first real service on it, target runs |
-| F5 | Event classes and dispatcher (T8) implemented: reserved terminal records outside the FIFO, wake-on-post, revoked-not-stale handles; suspend no longer discards completions or terminal notices | PARTIAL: dispatcher implemented and T8 verified on host; revoked-not-stale in the handle table (T6); wired into the manager for core timers; wake-on-post waits for the first cross-task producer (no ABI 4 service posts from another task yet) |
+| F5 | Event classes and dispatcher (T8) implemented: reserved terminal records outside the FIFO, wake-on-post, revoked-not-stale handles; suspend no longer discards completions or terminal notices | PARTIAL: dispatcher implemented and T8 verified on host; revoked-not-stale in the handle table (T6); wired into the manager for core timers and operations; wake-on-post and budgeted batching implemented and verified on host (`tests/test_elf.c`: wakes on completion and control, one step delivering every ready event, batches cut by the budget and by a control request, the executor waiting on the wake signal; `tests/test_rep4_core.c`: timer wait hint; mutation-checked). Pending: throughput, latency and starvation measured on both boards (§9.4), batch budget chosen from them |
 | F6 | RPK2 `requires`/`uses`/`permissions` fields and checks at install and launch | PARTIAL: the launch check of the ELF manifest (REQUIRED services, majors, minors, features, install-time permissions) is implemented and verified on host; the RPK2 install-time fields and checks are not implemented |
 | F7 | One device run of the EABI gate on both boards with an ABI 4 stopwatch and sound app | PENDING |
 | F8 | Measured values for §9.5 limits on both boards | PENDING (values may change later; only the fields freeze) |

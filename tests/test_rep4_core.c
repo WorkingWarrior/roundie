@@ -548,6 +548,36 @@ static void test_operation_limits(void)
     assert(rep4_core_op_count(&core) == 0 && free_records() == REP4_EVENT_RECORDS);
 }
 
+
+/* Section 9.4: how long the executor may sleep before the next timer. */
+static void test_until_due(void)
+{
+    boot();
+    roundie_elf_manifest_t manifest = default_manifest();
+    assert(rep4_core_until_due(&core, 0) == UINT32_MAX); /* IDLE */
+    rep4_core_begin(&core, 1, &manifest);
+    assert(rep4_core_until_due(&core, 0) == UINT32_MAX); /* nothing armed */
+    rep_handle_t slow = 0;
+    rep_handle_t fast = 0;
+    assert(rep4_core_timer_start(&core, 1000, 90000, 0, &slow) == REP_OK);
+    assert(rep4_core_timer_start(&core, 1000, 30000, REP_TIMER_F_ONE_SHOT, &fast) == REP_OK);
+    assert(rep4_core_until_due(&core, 1000) == 30000);
+    assert(rep4_core_until_due(&core, 30999) == 1);
+    assert(rep4_core_until_due(&core, 31000) == 0);
+    assert(rep4_core_until_due(&core, 40000) == 0);
+    rep4_core_tick(&core, 31000); /* the one-shot fired and stops counting */
+    assert(rep4_core_until_due(&core, 31000) == 60000);
+    assert(rep4_core_timer_set(&core, 31000, slow, 0, 0) == REP_OK); /* disarmed */
+    assert(rep4_core_until_due(&core, 31000) == UINT32_MAX);
+    assert(rep4_core_timer_set(&core, 31000, slow, 50000, 0) == REP_OK);
+    rep4_core_suspend(&core);
+    assert(rep4_core_until_due(&core, 31000) == UINT32_MAX); /* not ACTIVE */
+    rep4_core_resume(&core, 31000);
+    assert(rep4_core_until_due(&core, 31000) <= 50000);
+    rep4_core_stop(&core);
+    assert(rep4_core_until_due(&core, 31000) == UINT32_MAX);
+}
+
 /* Ticks of several timers are delivered in production order. */
 static void test_timer_order(void)
 {
@@ -694,6 +724,7 @@ int main(void)
     test_operation_stop();
     test_operation_suspend();
     test_operation_limits();
+    test_until_due();
     puts("rep4 core: OK");
     return 0;
 }

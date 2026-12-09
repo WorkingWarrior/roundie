@@ -201,6 +201,11 @@ int32_t rep4_core_handle_status(const rep4_core_t *core, rep_handle_t handle, re
 /* Posts due timer ticks; nothing unless ACTIVE. */
 void rep4_core_tick(rep4_core_t *core, int64_t now_us);
 
+/* Microseconds from now_us until the earliest armed timer is due (0 when one
+ * is due already), or UINT32_MAX when none is armed or the instance is not
+ * ACTIVE. Lets the executor sleep until then (section 9.4). */
+uint32_t rep4_core_until_due(const rep4_core_t *core, int64_t now_us);
+
 /* The next event to deliver, or false (nothing pending, or not ACTIVE). */
 bool rep4_core_next(rep4_core_t *core, rep_event_v4_t *out);
 

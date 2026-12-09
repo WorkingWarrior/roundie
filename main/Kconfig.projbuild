@@ -41,6 +41,15 @@ config ROUNDIE_REP4_CALLBACK_BUDGET_US
         The run-to-completion budget reported by core limits(). Callbacks over
         it are counted in the executor budget statistics.
 
+config ROUNDIE_REP4_BATCH_US
+    int "Event batch budget in microseconds"
+    range 0 100000
+    default 4000
+    help
+        Section 9.4: the executor delivers ABI 4 events back to back for up
+        to this long, then yields for at least one tick so that tasks of lower
+        priority run. 0 delivers one event per step.
+
 config ROUNDIE_REP4_ACK_TIMEOUT_US
     int "Teardown acknowledgement timeout (T_ack) in microseconds"
     range 10000 10000000

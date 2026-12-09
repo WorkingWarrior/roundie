@@ -55,6 +55,7 @@ typedef struct {
     uint32_t shutdown_us;
     uint32_t events_delivered;
     uint32_t timers_delivered;
+    uint32_t batches_cut;    /* ABI 4 batches ended by CONFIG_ROUNDIE_REP4_BATCH_US */
     uint32_t users_delivered;
     uint32_t ui_delivered;
     uint32_t last_value;

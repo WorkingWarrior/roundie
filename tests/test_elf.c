@@ -381,6 +381,9 @@ static struct {
 static _Atomic unsigned abi4_released[ABI4_TOKENS];   /* by the release hook */
 static _Atomic unsigned abi4_worker_freed[ABI4_TOKENS]; /* by the worker */
 
+static int64_t abi4_event_cost_us;   /* mock time each on_event takes */
+static bool abi4_control_in_event;   /* on_event requests SUSPEND once */
+
 static void abi4_release_hook(uint32_t token)
 {
     assert(token < ABI4_TOKENS);
@@ -534,6 +537,11 @@ static int32_t abi4_event(const rep_context_v4_t *context, const rep_event_v4_t 
         bool finished = false;
         assert(roundie_elf_op_find(context->instance, REP_SVC_STORAGE, event->handle, &token, &finished) == REP_OK);
         assert(finished && token != 0);
+        mock_clock += abi4_event_cost_us;
+        if (abi4_control_in_event) {
+            abi4_control_in_event = false;
+            assert(roundie_elf_control(context->instance, ROUNDIE_ELF_SUSPEND) == ESP_OK);
+        }
         if ((token & 1U) == 0) {
             assert(abi4_core->handle_close(context->instance, event->handle) == REP_OK);
             assert(abi4_released[token] == 1);
@@ -732,6 +740,30 @@ int xQueueSend(QueueHandle_t queue, const void *value, unsigned wait)
     (void)queue; (void)value; (void)wait;
     return !fail_send;
 }
+/* Section 9.4: the executor's wake signal and its waits. */
+static unsigned wake_gives;
+static unsigned wake_takes;
+static TickType_t wake_last_ticks;
+SemaphoreHandle_t xSemaphoreCreateBinary(void) { return (void *)5; }
+int xSemaphoreGive(SemaphoreHandle_t semaphore)
+{
+    assert(semaphore == (void *)5);
+    wake_gives++;
+    return 1;
+}
+int xSemaphoreTake(SemaphoreHandle_t semaphore, TickType_t ticks)
+{
+    assert(semaphore == (void *)5);
+    wake_takes++;
+    wake_last_ticks = ticks;
+    return 1;
+}
+#ifndef ROUNDIE_UI_INTEGRATION /* the UI tests pump the GUI in their own */
+void vTaskDelay(TickType_t ticks)
+{
+    assert(ticks == 1); /* a yield after a full batch, never a sleep */
+}
+#endif
 /* executor_once() runs the real execute() loop: the first receive delivers
  * one request, the second leaves the endless loop by longjmp. */
 static bool executor_running;
@@ -796,12 +828,19 @@ static void executor_once(bool arm_fails)
     executor_request = (request_t){copy, fixture_size};
     executor_receives = 0;
     executor_running = true;
+    unsigned takes = wake_takes;
+    if (atomic_load(&wake) == NULL) {
+        atomic_store(&wake, xSemaphoreCreateBinary()); /* submit() creates it */
+    }
     if (setjmp(executor_exit) == 0) {
         execute(NULL);
     }
     executor_running = false;
     fail_arm = false;
     assert(executor_receives == 2U);
+    /* Section 9.4: each pass waits on the wake signal before polling the
+     * request queue; the idle hint is one 10 ms tick. */
+    assert(wake_takes == takes + 2U && wake_last_ticks == 1U);
     assert(atomic_load(&guard_state) == (arm_fails ? GUARD_FAILED : GUARD_ARMED));
     if (arm_fails) {
         assert(load_count == loads);
@@ -1560,12 +1599,12 @@ static void abi4_operation_tests(void)
      * (hook at once), the odd one is kept until stop. */
     abi4_work(tokens[0], 0);
     abi4_work(tokens[1], 0);
-    abi4_work(tokens[2], 0);                            /* READY, undelivered at stop: hook */
-    assert(roundie_elf_op_begin(tokens[3]) == REP_OK);  /* RUNNING at stop: detached */
-    /* tokens[4..7] stay PENDING: detached, the worker is refused later. */
     roundie_elf_step(esp_timer_get_time());
     roundie_elf_step(esp_timer_get_time());
     assert(abi4_calls[2] == 2 && abi4_released[tokens[0]] + abi4_released[tokens[1]] == 1);
+    abi4_work(tokens[2], 0);                            /* READY, undelivered at stop: hook */
+    assert(roundie_elf_op_begin(tokens[3]) == REP_OK);  /* RUNNING at stop: detached */
+    /* tokens[4..7] stay PENDING: detached, the worker is refused later. */
     control_step(ROUNDIE_ELF_STOP);
     assert(status.state == ROUNDIE_ELF_STOPPED && abi4_calls[5] == 1);
     assert(abi4_released[tokens[0]] == 1 && abi4_released[tokens[1]] == 1 && abi4_released[tokens[2]] == 1);
@@ -1643,6 +1682,55 @@ static void abi4_operation_tests(void)
         abi4_freed_once();
     }
     puts("ABI4 operations: cancel/detach/retire, T_ack, UNLOAD_BLOCKED quarantine, 300 worker races PASS; host only");
+
+    /* Section 9.4: batched delivery within CONFIG_ROUNDIE_REP4_BATCH_US, wake
+     * on completion, hold release and control, and the executor's wait hint. */
+    int64_t saved_step = mock_step;
+    mock_step = 0;
+    abi4_load(5, fixture, fixture_size);
+    generation = status.instance;
+    unsigned gives = wake_gives;
+    for (uint32_t i = 0; i < ABI4_OPS; i++) {
+        abi4_work(abi4_data.tokens[i], 0);
+    }
+    assert(wake_gives == gives + ABI4_OPS);
+    assert(roundie_elf_step(esp_timer_get_time()) == ROUNDIE_ELF_WAIT_IDLE_US);
+    assert(abi4_calls[2] == ABI4_OPS && status.batches_cut == 0); /* one step, one batch */
+    assert(roundie_elf_step(esp_timer_get_time()) == ROUNDIE_ELF_WAIT_IDLE_US);
+    gives = wake_gives;
+    control_step(ROUNDIE_ELF_UNLOAD);
+    assert(wake_gives == gives + 1U);
+    abi4_unloaded(generation);
+    abi4_freed_once();
+
+    /* Slow callbacks: the batch ends once its budget is used; hint 0. */
+    abi4_load(5, fixture, fixture_size);
+    generation = status.instance;
+    for (uint32_t i = 0; i < ABI4_OPS; i++) {
+        abi4_work(abi4_data.tokens[i], 0);
+    }
+    abi4_event_cost_us = CONFIG_ROUNDIE_REP4_BATCH_US / 2 + 1;
+    assert(roundie_elf_step(esp_timer_get_time()) == 0);
+    assert(abi4_calls[2] == 2 && status.batches_cut == 1);
+    assert(roundie_elf_step(esp_timer_get_time()) == 0);
+    assert(abi4_calls[2] == 4 && status.batches_cut == 2);
+    /* A control request ends the batch at once; the control comes next. */
+    abi4_control_in_event = true;
+    assert(roundie_elf_step(esp_timer_get_time()) == ROUNDIE_ELF_WAIT_SHORT_US);
+    assert(abi4_calls[2] == 5 && !abi4_control_in_event);
+    roundie_elf_step(esp_timer_get_time());
+    assert(status.state == ROUNDIE_ELF_SUSPENDED && abi4_calls[3] == 1);
+    abi4_event_cost_us = 0;
+    /* Completions survive the interruption and the suspension: none lost. */
+    control_step(ROUNDIE_ELF_RESUME);
+    assert(status.state == ROUNDIE_ELF_RUNNING);
+    roundie_elf_step(esp_timer_get_time());
+    assert(abi4_calls[2] == ABI4_OPS);
+    control_step(ROUNDIE_ELF_UNLOAD);
+    abi4_unloaded(generation);
+    abi4_freed_once();
+    mock_step = saved_step;
+    puts("ABI4 executor: batching within budget, cut by budget and control, wake hints PASS; host only");
 }
 
 static void abi4_runtime_tests(const char *path)
