@@ -47,8 +47,10 @@ export function inspectMetadata(bytes: Uint8Array): PackageMetadata {
   const requirements = view.getUint32(20, true);
   const requirementsValid = rpk1 ? requirements === 0 :
     rpk2 && requirements >= 48 && requirements <= 544 && requirements % 16 === 0;
+  // ELF of 52..65536 bytes, as the device decoder (components/roundie_packages/format.c).
+  const elfSize = bytes.length - 224 - requirements;
   if (!requirementsValid || view.getUint16(6, true) !== 64 || view.getUint32(8, true) !== bytes.length ||
-      view.getUint32(12, true) !== 160 || view.getUint32(16, true) !== bytes.length - 224 - requirements ||
+      view.getUint32(12, true) !== 160 || view.getUint32(16, true) !== elfSize || elfSize < 52 || elfSize > 65536 ||
       !zero(56, 64) || !zero(218, 224)) { fail(); }
   const id = text(64, 64);
   const name = text(128, 64);

@@ -163,6 +163,26 @@ test('RPK2 carries ABI 4 with its requirement record before the ELF', async () =
     assert.throws(() => inspectMetadata(bad), `record ${record}, ABI ${abi}`);
   }
 });
+// The ELF size bounds of the device decoder (52..65536), in both formats.
+function envelope(magic: 'RPK1' | 'RPK2', record: number, elf: number, header: Uint8Array): Uint8Array {
+  const bytes = new Uint8Array(224 + record + elf);
+  bytes.set(header.subarray(0, 224));
+  const view = new DataView(bytes.buffer);
+  bytes.set(new TextEncoder().encode(magic)); view.setUint16(4, magic === 'RPK2' ? 2 : 1, true);
+  view.setUint32(8, bytes.length, true); view.setUint32(16, elf, true); view.setUint32(20, record, true);
+  view.setUint16(198, magic === 'RPK2' ? 4 : 3, true);
+  return bytes;
+}
+test('ELF sizes outside 52..65536 are rejected as on the device', async () => {
+  const header = (await fixturePackage()).bytes;
+  for (const [magic, record, elf] of [['RPK2', 48, 4], ['RPK2', 544, 0], ['RPK1', 0, 51], ['RPK1', 0, 65537],
+                                      ['RPK2', 48, 65537]] as const) {
+    assert.throws(() => inspectMetadata(envelope(magic, record, elf, header)), `${magic} ELF ${elf}`);
+  }
+  for (const [magic, record, elf] of [['RPK1', 0, 52], ['RPK1', 0, 65536], ['RPK2', 544, 65536]] as const) {
+    assert.equal(inspectMetadata(envelope(magic, record, elf, header)).elfSize, elf, `${magic} ELF ${elf}`);
+  }
+});
 test('truncated / oversized packages rejected before reading file contents', async () => {
   assert.throws(() => inspectMetadata(new Uint8Array(223)));
   assert.throws(() => inspectMetadata(new Uint8Array(MAX_PACKAGE + 1)));
