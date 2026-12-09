@@ -159,6 +159,18 @@ python3 tools/hardware_validation/run_rep4_diag.py --port /tmp/roundie.tty --log
   resumes it; the application checks `F_GAP`, a fresh sample and no event
   while suspended, and writes `motion.txt`, which the runner reads with
   `RE1 APPDATA`, followed by the reclaim checks after STOP + UNLOAD.
+- `audio_out`: the audio output service (docs/device-services.md §12.6),
+  application `rep4_audio_out` (`examples/rep4_diag_elf/audio_out.c`), run
+  `--cycles` times; it plays quiet tones on the speaker. It checks describe
+  and the arguments, plays and drains a tone, starves the ring into
+  `UNDERRUN` and `PAUSED`, then feeds it again. After the log line "ready
+  for tone" the runner plays an RA1 tone (`roundie_audio.py tone`), which
+  must end the session `PREEMPTED` and keep `open` `BUSY` while it plays;
+  after "ready for suspend" the runner suspends and resumes the application,
+  which must end the next session `SUSPENDED`. The log lines only time the
+  runner's actions. The application writes `audio_out.txt`, read with
+  `RE1 APPDATA`; the reclaim checks after STOP + UNLOAD include RA1
+  `status` reporting no system stream.
 
 ## Results on the Waveshare ESP32-S3-Touch-LCD-1.85B (2026-12-09)
 

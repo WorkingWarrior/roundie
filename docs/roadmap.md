@@ -128,6 +128,8 @@ Instalacja weryfikuje pełny SHA-256 i ELF w stagingu, zapisuje nowy artefakt i 
 
 Kontrakt ABI 4 ([device-services.md](device-services.md) §12.6–12.7) zmienia semantykę starego uchwytu: przejęty strumień pozostaje w stanie `REVOKED`, wywołania zwracają `REP_ERR_UNAVAILABLE`, a `close` zwraca `REP_OK`. Arbitrem jest domena zegarów I²S, a nie pojedyncze wyjście.
 
+**Stan (2026-12-09).** Usługa `audio_out` 1.0 w ABI 4 jest zaimplementowana i sprawdzona na 1.85B (0.3.130, 3 z 3 przebiegów): aplikacja diagnostyczna `rep4_audio_out` używa wyłącznie publicznego SDK, a wynik pochodzi z jej pliku i odpowiedzi RA1, nie z logu. Sesja jest operacją, której zakończenie podaje powód (`DRAINED`, `SUSPENDED`, `STOPPED`, `PREEMPTED`, `FAILED`). Przejęcie działa na razie w jednym przypadku: diagnostyczny ton lub melodia kończą sesję ABI 4 z powodem `PREEMPTED` i grają od razu, bez okna dla innego klienta. Zastępują `SYSTEM_ALERT` do czasu alarmów (E4). Strumienie ABI 3 pozostają bez przejęcia ([device-services.md §12.6–12.7](device-services.md)). **PENDING:** alarm jako źródło przejęcia i bramka 250 ms (E4a/E4b), prąd wzmacniacza po zakończeniu, 1.75C **BLOCKED** (brak płytki).
+
 ## E4d — mikrofony (`audio_in`)
 
 **Zakres.** Decyzja użytkownika z 2026-12-08: etap następuje po E4c. Sterownik ES7210 na obu płytkach i usługa `audio_in` jako klient wspólnego arbitra domeny I²S ([device-services.md](device-services.md) §12.7–12.8). Wymagane są: uprawnienie `MIC`, systemowy wskaźnik nagrywania rysowany przez GUI, globalny wyłącznik w Quick Settings i odebranie sesji przy wyłączeniu. Gwarancje obowiązują na ścieżce SDK i systemu (§7.1).

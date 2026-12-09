@@ -1232,6 +1232,95 @@ cap) plus state events (`STARTED`, `UNDERRUN`), the end reason in the
 tombstone, and preemption by the audio arbiter (§12.7). Suspend revokes the
 stream (behaviour change from V10; device test in E4c).
 
+**Status: audio_out 1.0 IMPLEMENTED** (EXPERIMENTAL; `include/rep/rep4_audio_out.h`,
+`components/roundie_elf/audio4.c`, `audio4_state.c`; the system stream in
+`components/roundie_audio/audio.c` and `platform/linux/audio.c` gained client
+sessions). Registered only when the speaker output started
+(`roundie_audio_init` returned `ESP_OK`); otherwise `ABSENT`.
+
+- `describe(out)`: rates (8, 16, 24, 32, 48 kHz), `channels_max` 2,
+  `prebuffer_ms` 100, `buffer_bytes` 16384 (the ring). Feature `PCM16`.
+- `open(rate, channels, volume_percent, out)`: a session is an operation
+  (§8.2.1) begun at once; its completion, with `rep_audio_out_end_t`, says
+  why it ended: `DRAINED` (`REP_OK`), `SUSPENDED`, `STOPPED`, `PREEMPTED`
+  (`REP_ERR_UNAVAILABLE`) or `FAILED` (`REP_ERR_IO`). `BUSY` while another
+  session, a tone, the melody or an ABI 3 stream holds the speaker.
+- `write` copies whole frames into the ring and returns the bytes taken;
+  `UNAVAILABLE` once the session ended (before its completion arrives too),
+  `INVALID` after `finish`. `state` reads the phase, buffered and writable
+  bytes, underruns. `finish` plays out the rest, then `DRAINED`. Closing the
+  handle stops at once, without a completion; the audio task notices it on
+  its next pass (`alive()`), at most one poll later.
+- Phase changes (`WAITING`, `PLAYING`, `UNDERRUN`, `PAUSED`; `DRAINING`
+  after `finish`) are a state event on topic `STATE`, coalesced.
+- Playback takes 256 frames at a time (`REP_AUDIO_OUT_CHUNK_FRAMES`); a
+  smaller remainder waits for more data or `finish()`. This was already the
+  stream's behaviour; the first header text ("ring empty") was wrong and was
+  corrected after the board run showed 256 B left at `PAUSED`.
+- The audio task calls the service back (phase, alive, ended) with no audio
+  lock held; the service's spinlock is never held across a `roundie_audio`
+  call or a call that wakes the executor (`op_finish`, `sub_post`).
+- Suspend ends the session (`SUSPENDED`, after `on_suspend`); STOP ends it
+  (`STOPPED`) after the core closed the handles, and the existing
+  `roundie_audio_release_owner` wait still guarantees no stream refers to
+  the instance after unload.
+
+Decisions (made during this stage; review before freezing ABI 4):
+
+- **Session = operation.** No new core mechanism: the completion carries
+  the end reason, the handle stays readable until closed, `handle_close`
+  cancels. The same shape as power leases.
+- **Preemption now, by the diagnostic tone and melody only.** They stand in
+  for `SYSTEM_ALERT` (§12.7) until alarms exist (E4): a tone or the melody
+  ends an ABI 4 session with `PREEMPTED` and plays next (the speaker is
+  handed over without a window for another opener). ABI 3 streams keep
+  first come, first served, without preemption (no reason can reach them).
+- **No volume control in the session.** `volume_percent` is fixed at open,
+  as in v3; a `set_volume` can be an additive minor.
+
+Tests:
+
+- Host: `tests/test_rep4_audio.c` (rates, arguments, every end reason and
+  result, phase mapping, the state event); `tests/test_elf.c` mode 10
+  through the manager with a mocked audio task (arguments, `BUSY` from a
+  system sound and from a second session, `UNAVAILABLE` when the output
+  failed, frame-aligned writes, foreign pointers, state, coalesced state
+  events, `finish` and `DRAINED`, `PREEMPTED`, `FAILED`, close without a
+  completion and `BUSY` until the audio task released the stream,
+  `SUSPENDED` delivered after resume, STOP leaving no stream and no
+  subscription). T1–T3 cover `rep4_audio_out.h` (host compilers and Xtensa).
+- Mutation: 28 mutants of `audio4_state.c` and `audio4.c`; 27 killed, 1
+  equivalent: the `finished` test in `session_stream` (`client_ended` clears
+  the session before the operation finishes, so a finished operation never
+  matches the session). `open` refusing a stopping instance before touching
+  the speaker survived at first (the result code was the same); the test now
+  also checks that no stream was opened.
+- Board (1.85B, 0.3.130): application `rep4_audio_out`
+  (`examples/rep4_diag_elf/audio_out.c`, public SDK only) and
+  `run_rep4_diag.py --only audio_out`; the result comes from
+  `audio_out.txt`, read with `RE1 APPDATA`, and the runner's own RA1 and
+  accounting replies. Per run 122–124 checks: describe and arguments; 1 s
+  of tone, a second open `BUSY`, `finish`, `DRAINED` without underrun;
+  200 ms written then nothing: `UNDERRUN`, then `PAUSED` with the 256 B
+  remainder; fed again until `PLAYING`; the runner's RA1 tone (880 Hz,
+  1.5 s) ends the session `PREEMPTED`; `open` is `BUSY` until the tone is
+  over; suspend and resume by the runner end the next session `SUSPENDED`;
+  a session closed by handle frees the speaker; STOP + UNLOAD with acquired
+  = released + reclaimed and no system stream left (RA1 `stream` 0).
+  3 of 3 runs PASS.
+- Measured (1.85B, 0.3.130, 3 runs; the application's tick is the 50 ms
+  timer minimum): open to `PLAYING` 59.3–59.5 ms (prebuffer filled at once:
+  codec start); `finish` to `DRAINED` 495.8 ms for 472 ms in the ring
+  (+24 ms: DMA and the last chunk); underrun to `PAUSED` 501.5–501.6 ms
+  (500 ms configured); `write` of up to 2048 B 41.7–42.4 µs including two
+  `monotonic_us` calls; 31 refused opens at 50 ms during the 1.5 s tone;
+  handle close to a successful `open` 49.5 ms (one tick: an upper bound);
+  callback at most 1.7 ms (filling the ring); load 9.8 ms, unload 0.53 ms.
+  Internal heap free unchanged by a session (106719 B before, during and
+  after; 96 B less than 0.3.129's 106815 B: service table and state); total
+  free heap −26.9 kB during a session (the 16 kB ring and the ELF), restored
+  after unload.
+
 ### 12.7 Audio path arbiter (shared by `audio_out`, `audio_in`, `media`, system sounds)
 
 - The arbitrated resource is the I²S clock domain, owned by the audio task;
@@ -1249,6 +1338,10 @@ stream (behaviour change from V10; device test in E4c).
   needs the clocks at another rate.
 - **PENDING:** duplex on both boards (play a tone while recording; criterion:
   no clock glitch on either stream, echo level measured).
+- **Status:** output arbitration implemented for one case: the diagnostic
+  tone and melody preempt an ABI 4 `audio_out` session (§12.6). The `busy`
+  flag is still the lock for everything else; alarms (E4), `audio_in` and
+  duplex are not arbitrated yet.
 
 ### 12.8 `audio_in`
 
