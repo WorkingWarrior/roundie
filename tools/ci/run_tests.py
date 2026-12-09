@@ -67,6 +67,7 @@ NATIVE = {
     "test_native_cycles_release_everything": "real",
     "test_native_apps_are_opt_in": "real",
     "test_incompatible_and_interposing_packages_are_rejected": "real",
+    "test_rep4_diagnostics_pass_and_reclaim": "real",
     "test_application_fault_is_named_and_the_next_session_starts_on_the_list": "virtual",
     "test_gdb_breaks_in_application_source": "real",
 }

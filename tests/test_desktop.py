@@ -60,6 +60,7 @@ NATIVE_APPS = (
     ("event", "event_elf/event.c", "rep_app_entry_v2", "org.roundie.events", "Events", ()),
     ("ui", "ui_elf/ui.c", "rep_app_entry_v3", "org.roundie.ui", "UI", ()),
     ("round", "round_elf/round.c", "rep_app_entry_v3", "org.roundie.round", "Round", ()),
+    ("rep4-diag", "rep4_diag_elf/diag.c", "rep_app_entry_v4", "org.roundie.rep4diag", "ABI4 Diagnostics", ()),
     ("hang", FAULT_SOURCE, "rep_app_entry_v2", "org.roundie.hang", "Hang", ("-DFAULT_KIND=1",)),
     # Faults the desktop attributes (docs/native-apps.md, N7): load, store, call, stack.
     ("fault-load", FAULT_SOURCE, "rep_app_entry_v2", "org.roundie.fault.load", "Load", ("-DFAULT_KIND=2",)),
@@ -1115,6 +1116,34 @@ echo "exit $?" >> app.log
         self.assertIn("binding at", result.stderr)
         self.assertIn('callbacks=0 outstanding=0 busy=0 error="loader-relocation"', result.stdout)
         self.assertIn("resources image_mappings=0", result.stdout)
+
+    def test_rep4_diagnostics_pass_and_reclaim(self):
+        """The ABI 4 diagnostic application (examples/rep4_diag_elf, built from
+        the public SDK headers only) passes every check, including the flood
+        under a 25 % callback load; suspend/resume cycles, stop and unload then
+        reclaim what it left open and the runtime returns to its baseline."""
+        cycle = "app-control suspend\nwait 200\napp-control resume\nwait 200\n" * 5
+        script = (TO_LIST + "resources\ntap 180 135\nwait-app RUNNING 5000\nwait 12000\napp-stats\n" + cycle +
+                  "app-stats\napp-control stop\nwait-app STOPPED 5000\napp-control unload\n"
+                  "wait-app UNLOADED 5000\napp\napp-stats\nresources\nquit\n")
+        result, _ = self.run_desktop("1.85b", script, packages=[self.native["rep4-diag"]], native=True)
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, output)
+        self.assertNotIn("runtime error", result.stderr)
+        self.assertNotIn(" FAIL", output)
+        self.assertRegex(output, r"DIAG summary pass=\d+ fail=0")
+        self.assertIn("DIAG flood-every-period-counted PASS", output)
+        self.assertIn("DIAG ready", output)
+        resources = re.findall(r"^resources .*$", result.stdout, re.M)
+        self.assertEqual(len(resources), 2, output)
+        self.assertEqual(resources[0], resources[1])
+        final = dict(field.split("=", 1) for field in re.findall(r"^app-stats .*$", result.stdout, re.M)[-1].split()[1:])
+        self.assertEqual(final["state"], "UNLOADED")
+        self.assertEqual(final["alloc"], "0")
+        self.assertGreater(int(final["reclaimed"]), 0)
+        self.assertEqual(int(final["acquired"]), int(final["released"]) + int(final["reclaimed"]))
+        self.assertGreater(int(final["coalesced"]), 0)
+        self.assertIn('outstanding=0 busy=0 error=""', result.stdout)
 
 
     # ---- Virtual hardware lab (M6, docs/virtual-hardware.md) ---------------------
