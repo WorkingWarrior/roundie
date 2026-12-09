@@ -281,8 +281,11 @@ typedef struct {
 __attribute__((visibility("default")))
 const rep_descriptor_v4_t *rep_app_entry_v4(const rep_core_v1_t *core);
 
-/* Declares the manifest. The first declaration must be core:
- *   REP4_MANIFEST(manifest, 0,
+/* Declares the manifest. The name must be rep4_manifest: the SDK build
+ * (sdk/cmake/Rep4App.cmake) keeps that symbol, and with any other name the
+ * linker drops .rep.abi and the loader refuses the ELF. The first declaration
+ * must be core:
+ *   REP4_MANIFEST(rep4_manifest, 0,
  *                 REP4_REQUIRE(REP_SVC_CORE, 1, 0, 0, 0),
  *                 REP4_USE(REP_SVC_AUDIO_OUT, 1, 0));
  * Usable once per application, at file scope, from C (C11 and later) and C++
