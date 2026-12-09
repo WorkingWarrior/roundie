@@ -411,6 +411,7 @@ enum {
     STORAGE_RACE,
     STORAGE_UNDECLARED,
     STORAGE_RUNNING,
+    STORAGE_PUBLISH,
 };
 static unsigned storage_plan;
 static const rep_storage_service_v1_t *storage_app;
@@ -518,6 +519,14 @@ static int32_t storage_start(uint32_t id)
         assert(abi4_core->timer_start(id, 1000000, REP_TIMER_F_ONE_SHOT, &timer) == REP_OK);
         return REP_OK;
     }
+    if (storage_plan == STORAGE_PUBLISH) {
+        /* The worker is held right after it publishes the read (see the driver). */
+        assert(s->write(id, a_txt, text, 5, &handle) == REP_OK);
+        storage_track(handle);
+        assert(s->read(id, a_txt, 0, 16, &handle) == REP_OK);
+        storage_track(handle);
+        return REP_OK;
+    }
     if (storage_plan == STORAGE_FILES || storage_plan == STORAGE_BYTES) {
         assert(storage_write_numbered(id, 'f', 0, storage_plan == STORAGE_FILES ? 1U : REP_STORAGE_IO_MAX) ==
                REP_OK);
@@ -582,7 +591,8 @@ static int32_t storage_event(uint32_t id, const rep_event_v4_t *event)
         assert(s->read(id, a_txt, 0, 4, &handle) == REP_ERR_BUSY); /* four jobs at most */
         assert(handle == 0);
     }
-    if ((storage_plan == STORAGE_BASIC || storage_plan == STORAGE_CANCEL) && event->status == REP_OK &&
+    bool reads_back = storage_plan == STORAGE_BASIC || storage_plan == STORAGE_CANCEL || storage_plan == STORAGE_PUBLISH;
+    if (reads_back && event->status == REP_OK &&
         storage_done[index].bytes != 0 && s->result(id, event->handle, 0, back, 0, &length) == REP_OK) {
         /* A read: copy out in two parts, into the callback's stack. */
         assert(length == 0);
@@ -594,7 +604,7 @@ static int32_t storage_event(uint32_t id, const rep_event_v4_t *event)
         assert(s->result(id, event->handle, storage_back_length, back, 1, &length) == REP_OK && length == 0);
         assert(s->result(id, event->handle, storage_back_length + 1U, back, 1, &length) == REP_ERR_INVALID);
         assert(s->result(id, event->handle, 0, NULL, 4, &length) == REP_ERR_INVALID);
-    } else if (storage_plan == STORAGE_BASIC || storage_plan == STORAGE_CANCEL) {
+    } else if (reads_back) {
         /* No data: a write, a remove or a failed read. */
         assert(s->result(id, event->handle, 0, back, sizeof(back), &length) == REP_ERR_INVALID);
     }
@@ -611,7 +621,7 @@ static int32_t storage_event(uint32_t id, const rep_event_v4_t *event)
         assert(storage_write_numbered(id, 'f', 2, rest) == REP_OK);
     }
     /* Close every handle but the last; the system closes that one at stop. */
-    if (storage_completed != storage_count || storage_plan == STORAGE_RACE) {
+    if (storage_completed != storage_count || storage_plan == STORAGE_RACE || storage_plan == STORAGE_PUBLISH) {
         assert(abi4_core->handle_close(id, event->handle) == REP_OK);
         assert(s->result(id, event->handle, 0, back, sizeof(back), &length) == REP_ERR_STALE);
     }
@@ -2054,6 +2064,36 @@ DIR *__wrap_roundie_io_opendir(const char *path)
     return __real_roundie_io_opendir(path);
 }
 
+/* STORAGE_PUBLISH: holds the worker after it published its second
+ * completion (the read), before it returns to storage4.c. */
+static atomic_int storage_publish_hold;
+static unsigned storage_publish_calls;
+int32_t __real_roundie_elf_op_finish(uint32_t token, int32_t result, uint32_t revision, const void *payload,
+                                     uint32_t length);
+int32_t __wrap_roundie_elf_op_finish(uint32_t token, int32_t result, uint32_t revision, const void *payload,
+                                     uint32_t length)
+{
+    int32_t finished = __real_roundie_elf_op_finish(token, result, revision, payload, length);
+    if (atomic_load(&storage_publish_hold) == 1) {
+        storage_publish_calls++;
+        if (storage_publish_calls == 2U) {
+            atomic_store(&storage_publish_hold, 2);
+            while (atomic_load(&storage_publish_hold) != 3) {
+                sched_yield();
+            }
+        }
+    }
+    return finished;
+}
+
+static void *storage_poll_twice(void *argument)
+{
+    (void)argument;
+    assert(roundie_elf_storage4_poll());
+    assert(roundie_elf_storage4_poll());
+    return NULL;
+}
+
 static void *storage_poll_once(void *argument)
 {
     (void)argument;
@@ -2165,6 +2205,35 @@ static void abi4_storage_tests(void)
            (long)(CONFIG_ROUNDIE_REP4_STORAGE_QUOTA_BYTES - 2U * REP_STORAGE_IO_MAX));
     assert(storage_file(directory, "f1", contents, sizeof(contents)) == REP_STORAGE_IO_MAX);
     assert(storage_unload(generation) == 0);
+
+#ifdef TEST_ELF_WRAP_IO
+    /* A read's completion, once published, finds its result ready: the
+     * executor delivers it, copies the data out and closes the handle while
+     * the worker has not yet returned from op_finish. A job published before
+     * it was DONE answered INVALID here and leaked its slot (the STOP test
+     * below then finds the queue short). */
+    snprintf(directory, sizeof(directory), "%s/app-data/publish", root);
+    roundie_elf_storage4_bind(directory);
+    storage_reset(STORAGE_PUBLISH);
+    storage_publish_calls = 0;
+    atomic_store(&storage_publish_hold, 1);
+    abi4_load(6, declared, fixture_size);
+    generation = status.instance;
+    pthread_t publisher;
+    assert(pthread_create(&publisher, NULL, storage_poll_twice, NULL) == 0);
+    while (atomic_load(&storage_publish_hold) != 2) {
+        sched_yield();
+    }
+    for (unsigned i = 0; i < 8 && storage_completed < 2; i++) {
+        roundie_elf_step(esp_timer_get_time());
+    }
+    assert(storage_completed == 2 && storage_status[1] == REP_OK);
+    assert(storage_back_length == 5 && memcmp(storage_back, "hello", 5) == 0);
+    atomic_store(&storage_publish_hold, 3);
+    assert(pthread_join(publisher, NULL) == 0);
+    atomic_store(&storage_publish_hold, 0);
+    assert(storage_unload(generation) == 0);
+#endif
 
     /* STOP with the queue full: no job runs, every slot and copy is freed
      * (LeakSanitizer checks the copies at exit). */

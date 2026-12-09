@@ -431,12 +431,23 @@ bool roundie_elf_storage4_poll(void)
     } else if (result != REP_ERR_CANCELLED) {
         result = REP_ERR_STOPPING; /* detached or stale: nobody reads it */
     }
-    int32_t finished = roundie_elf_op_finish(job->token, result, 0, &completion, sizeof(completion));
+    /* A successful read is DONE before op_finish publishes the completion:
+     * from then on the executor may call result() or, after close or STOP,
+     * released(token), and both look for a DONE job. */
+    uint32_t token = job->token;
+    bool keep = result == REP_OK && job->kind == JOB_READ;
+    if (keep) {
+        roundie_lock(&lock);
+        job->state = JOB_DONE; /* its data waits for result() */
+        roundie_unlock(&lock);
+    }
+    int32_t finished = roundie_elf_op_finish(token, result, 0, &completion, sizeof(completion));
     uint8_t *data = NULL;
     roundie_lock(&lock);
-    if (finished == REP_OK && result == REP_OK && job->kind == JOB_READ) {
-        job->state = JOB_DONE; /* its data waits for result() */
-    } else {
+    /* Not published (detached or stale): nobody reads it or releases it. A
+     * kept job still holding this token has not been released. */
+    bool owned = !keep || (finished != REP_OK && job->state == JOB_DONE && job->token == token);
+    if (owned) {
         data = job->data;
         memset(job, 0, sizeof(*job));
     }

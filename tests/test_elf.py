@@ -52,7 +52,7 @@ class ElfTests(unittest.TestCase):
                             "-DCONFIG_ROUNDIE_REP4_STORAGE_QUOTA_BYTES=10000",
                             "-DCONFIG_ROUNDIE_REP4_STORAGE_FILES=4",
                             # Holds the storage worker at a chosen point.
-                            "-DTEST_ELF_WRAP_IO", "-Wl,--wrap=roundie_io_opendir",
+                            "-DTEST_ELF_WRAP_IO", "-Wl,--wrap=roundie_io_opendir", "-Wl,--wrap=roundie_elf_op_finish",
                             "-o", executable], check=True)
             subprocess.run([executable, str(Path(example) / "hello.app.elf"), str(Path(event) / "event.app.elf"),
                             str(Path(probe) / "probe.app.elf")], check=True, timeout=20)
