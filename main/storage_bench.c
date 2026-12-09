@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -560,10 +561,161 @@ static void x_command(const char *operation, const char *id, int parsed)
     x_reply(id, error, job);
 }
 
+/* FSBENCH SMALL <rounds>: the storage service's small-file write path
+ * (components/roundie_elf/storage4.c: open a temporary, write, fsync, close,
+ * rename over the file), then a read and an unlink, each step timed in this
+ * task. Finds which LittleFS call the occasional slow operation of the
+ * diagnostic application spends its time in, and whether that recurs at a
+ * fixed period. Measurement only (development images). */
+#define SMALL_STEPS 7U
+#define SMALL_SLOW_US 100000
+#define SMALL_SLOW_LIST 12U
+#define SMALL_BYTES 512U
+
+typedef struct {
+    uint32_t rounds;
+    int64_t max_us[SMALL_STEPS];
+    uint32_t max_round[SMALL_STEPS];
+    int64_t round_max_us;
+    uint32_t slow;
+    uint32_t slow_round[SMALL_SLOW_LIST];
+    uint8_t slow_step[SMALL_SLOW_LIST];
+} small_result_t;
+
+static void small_step(small_result_t *result, unsigned step, uint32_t round, int64_t started, int64_t *slowest,
+                       unsigned *slowest_step)
+{
+    int64_t took = esp_timer_get_time() - started;
+    if (took > result->max_us[step]) {
+        result->max_us[step] = took;
+        result->max_round[step] = round;
+    }
+    if (took > *slowest) {
+        *slowest = took;
+        *slowest_step = step;
+    }
+}
+
+static esp_err_t small_run(uint32_t rounds, small_result_t *result)
+{
+    static const char directory[] = BENCH_DIRECTORY "/small";
+    static const char temporary[] = BENCH_DIRECTORY "/small/f.bin.tmp";
+    static const char path[] = BENCH_DIRECTORY "/small/f.bin";
+    if (roundie_io_mkdir(BENCH_DIRECTORY, 0700) != 0 && errno != EEXIST) {
+        return ESP_FAIL;
+    }
+    if (roundie_io_mkdir(directory, 0700) != 0 && errno != EEXIST) {
+        return ESP_FAIL;
+    }
+    uint32_t state = BENCH_SEED;
+    for (uint32_t round = 0; round < rounds; round++) {
+        feed_watchdog(round);
+        fill_pattern(chunk, SMALL_BYTES, &state);
+        int64_t round_started = esp_timer_get_time();
+        int64_t slowest = 0;
+        unsigned slowest_step = 0;
+        int64_t started = esp_timer_get_time();
+        int file = roundie_io_open(temporary, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        small_step(result, 0, round, started, &slowest, &slowest_step);
+        if (file < 0) {
+            return ESP_FAIL;
+        }
+        started = esp_timer_get_time();
+        bool ok = roundie_io_write_exact(file, chunk, SMALL_BYTES);
+        small_step(result, 1, round, started, &slowest, &slowest_step);
+        started = esp_timer_get_time();
+        ok = roundie_io_fsync(file) == 0 && ok;
+        small_step(result, 2, round, started, &slowest, &slowest_step);
+        started = esp_timer_get_time();
+        ok = roundie_io_close(file) == 0 && ok;
+        small_step(result, 3, round, started, &slowest, &slowest_step);
+        started = esp_timer_get_time();
+        ok = ok && roundie_io_rename(temporary, path) == 0;
+        small_step(result, 4, round, started, &slowest, &slowest_step);
+        if (!ok) {
+            return ESP_FAIL;
+        }
+        started = esp_timer_get_time();
+        file = roundie_io_open(path, O_RDONLY, 0);
+        ok = file >= 0 && roundie_io_read_exact(file, chunk, SMALL_BYTES);
+        if (file >= 0) {
+            roundie_io_close(file);
+        }
+        small_step(result, 5, round, started, &slowest, &slowest_step);
+        started = esp_timer_get_time();
+        ok = ok && roundie_io_unlink(path) == 0;
+        small_step(result, 6, round, started, &slowest, &slowest_step);
+        if (!ok) {
+            return ESP_FAIL;
+        }
+        int64_t round_us = esp_timer_get_time() - round_started;
+        if (round_us > result->round_max_us) {
+            result->round_max_us = round_us;
+        }
+        if (round_us > SMALL_SLOW_US) {
+            if (result->slow < SMALL_SLOW_LIST) {
+                result->slow_round[result->slow] = round;
+                result->slow_step[result->slow] = (uint8_t)slowest_step;
+            }
+            result->slow++;
+        }
+        result->rounds = round + 1U;
+    }
+    roundie_io_rmdir(directory);
+    return ESP_OK;
+}
+
+static void small_command(const char *text, const char *id, int parsed)
+{
+    char *end = NULL;
+    unsigned long rounds = strtoul(text, &end, 10);
+    esp_err_t error = parsed;
+    if (error == ESP_OK && (end == text || *end != '\0' || rounds == 0 || rounds > 2000)) {
+        error = ESP_ERR_INVALID_ARG;
+    }
+    if (error == ESP_OK && (!roundie_app_runtime_allowed() || roundie_app_runtime_busy())) {
+        error = ESP_ERR_INVALID_STATE;
+    }
+    static small_result_t result;
+    memset(&result, 0, sizeof(result));
+    if (error == ESP_OK) {
+        error = small_run((uint32_t)rounds, &result);
+    }
+    static char response[600];
+    int length = snprintf(response, sizeof(response),
+        "\n!RP1 %s %d {\"format\":1,\"fsbench\":\"SMALL\",\"rounds\":%" PRIu32 ",\"round_max_us\":%" PRId64
+        ",\"slow\":%" PRIu32 ",\"steps\":[\"open\",\"write\",\"fsync\",\"close\",\"rename\",\"read\",\"unlink\"],\"max_us\":[",
+        id, (int)error, result.rounds, result.round_max_us, result.slow);
+    for (unsigned i = 0; i < SMALL_STEPS && length > 0 && (size_t)length < sizeof(response); i++) {
+        length += snprintf(response + length, sizeof(response) - (size_t)length, "%s%" PRId64, i == 0U ? "" : ",",
+                           result.max_us[i]);
+    }
+    for (unsigned i = 0; i < SMALL_STEPS && length > 0 && (size_t)length < sizeof(response); i++) {
+        length += snprintf(response + length, sizeof(response) - (size_t)length, "%s%" PRIu32,
+                           i == 0U ? "],\"max_round\":[" : ",", result.max_round[i]);
+    }
+    uint32_t listed = result.slow < SMALL_SLOW_LIST ? result.slow : SMALL_SLOW_LIST;
+    for (uint32_t i = 0; i < listed && length > 0 && (size_t)length < sizeof(response); i++) {
+        length += snprintf(response + length, sizeof(response) - (size_t)length, "%s[%" PRIu32 ",%u]",
+                           i == 0U ? "],\"slow_rounds\":[" : ",", result.slow_round[i], result.slow_step[i]);
+    }
+    if (length > 0 && (size_t)length < sizeof(response)) {
+        length += snprintf(response + length, sizeof(response) - (size_t)length, "%s]}\n",
+                           listed == 0U ? "],\"slow_rounds\":[" : "");
+    }
+    if (length > 0 && (size_t)length < sizeof(response)) {
+        usb_serial_jtag_write_bytes(response, (size_t)length, pdMS_TO_TICKS(100));
+    }
+}
+
 bool roundie_storage_bench_command(const char *operation, const char *id, int parsed)
 {
     if (strncmp(operation, "FSBENCH ", 8) != 0) {
         return false;
+    }
+    if (strncmp(operation + 8, "SMALL ", 6) == 0) {
+        small_command(operation + 14, id, parsed);
+        return true;
     }
     if (strcmp(operation + 8, "XRESULT") == 0) {
         x_result_command(id, parsed);

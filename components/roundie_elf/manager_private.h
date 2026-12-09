@@ -30,4 +30,16 @@ void roundie_elf_wake(void);
 #endif
 extern const rep_storage_service_v1_t roundie_elf_storage4_table;
 void roundie_elf_storage4_released(uint32_t token); /* the release hook */
+/* Timing of the slowest storage job (submission to completion) since the
+ * last call, which resets it. Measurement only; read after the session's
+ * jobs have finished (the worker writes it without a lock). */
+typedef struct {
+    int64_t total_us; /* submission to completion */
+    int64_t wait_us;  /* queued until the worker took it */
+    int64_t scan_us;  /* usage scan of a write */
+    int64_t run_us;   /* the worker's run, the scan included */
+    uint32_t files;   /* files the scan counted */
+    uint32_t kind;
+} roundie_elf_storage4_timing_t;
+void roundie_elf_storage4_slowest(roundie_elf_storage4_timing_t *out);
 bool roundie_elf_input_busy(void);

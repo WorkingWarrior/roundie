@@ -8,6 +8,7 @@
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include <inttypes.h>
 #include <stdatomic.h>
 
 typedef struct {
@@ -90,6 +91,23 @@ bool roundie_elf_input_busy(void)
     return atomic_load(&input_owned);
 }
 
+/* Loop timing of one application session, logged when its image is
+ * released: how long steps (callbacks included) and the yields after a
+ * batch that used its budget took. A yield longer than a tick and 1 ms is
+ * "late": higher-priority work held the core after the tick
+ * (docs/rep4-diag.md, executor throughput). Measurement only. */
+typedef struct {
+    uint32_t steps;
+    int64_t step_us;
+    uint32_t full_steps; /* steps that used the batch budget */
+    int64_t full_us;
+    uint32_t yields;
+    int64_t yield_us;
+    int64_t yield_max_us;
+    uint32_t yield_ticks; /* tick count advanced across the yields */
+    uint32_t late;
+} loop_stats_t;
+
 static void execute(void *unused)
 {
     (void)unused;
@@ -103,10 +121,24 @@ static void execute(void *unused)
     }
     uint8_t *retained = NULL;
     uint32_t wait_us = ROUNDIE_ELF_WAIT_IDLE_US;
+    loop_stats_t stats = {0};
+    const int64_t tick_us = (int64_t)portTICK_PERIOD_MS * 1000;
     for (;;) {
         if (wait_us == 0) {
             /* A batch used its budget: lower priorities run for a tick. */
+            int64_t yielded = esp_timer_get_time();
+            TickType_t ticked = xTaskGetTickCount();
             vTaskDelay(1);
+            stats.yield_ticks += (uint32_t)(xTaskGetTickCount() - ticked);
+            yielded = esp_timer_get_time() - yielded;
+            stats.yields++;
+            stats.yield_us += yielded;
+            if (yielded > stats.yield_max_us) {
+                stats.yield_max_us = yielded;
+            }
+            if (yielded > tick_us + 1000) {
+                stats.late++;
+            }
         } else {
             (void)xSemaphoreTake(atomic_load(&wake), wait_ticks(wait_us));
         }
@@ -136,11 +168,35 @@ static void execute(void *unused)
         }
         if ((current.state != ROUNDIE_ELF_UNLOADED ||
              current.control_submitted != current.control_completed) && esp_task_wdt_add(NULL) == ESP_OK) {
-            wait_us = roundie_elf_step(esp_timer_get_time());
+            int64_t stepped = esp_timer_get_time();
+            wait_us = roundie_elf_step(stepped);
+            stepped = esp_timer_get_time() - stepped;
+            stats.steps++;
+            stats.step_us += stepped;
+            if (wait_us == 0) {
+                stats.full_steps++;
+                stats.full_us += stepped;
+            }
             esp_task_wdt_delete(NULL);
         }
         roundie_elf_status(&current);
         if (current.state == ROUNDIE_ELF_UNLOADED && retained != NULL) {
+            if (stats.yields > 0U) {
+                ESP_LOGI("elf", "Executor session: steps=%" PRIu32 " step_us=%" PRId64 " full_steps=%" PRIu32
+                         " full_us=%" PRId64 " yields=%" PRIu32 " yield_us=%" PRId64 " yield_max_us=%" PRId64
+                         " yield_ticks=%" PRIu32 " late=%" PRIu32,
+                         stats.steps, stats.step_us, stats.full_steps, stats.full_us, stats.yields, stats.yield_us,
+                         stats.yield_max_us, stats.yield_ticks, stats.late);
+            }
+            stats = (loop_stats_t){0};
+            roundie_elf_storage4_timing_t storage;
+            roundie_elf_storage4_slowest(&storage);
+            if (storage.total_us > 0) {
+                ESP_LOGI("elf", "Slowest storage job: kind=%" PRIu32 " total_us=%" PRId64 " wait_us=%" PRId64
+                         " scan_us=%" PRId64 " run_us=%" PRId64 " files=%" PRIu32,
+                         storage.kind, storage.total_us, storage.wait_us, storage.scan_us, storage.run_us,
+                         storage.files);
+            }
             heap_caps_free(retained);
             retained = NULL;
             atomic_store(&input_owned, false);

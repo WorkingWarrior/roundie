@@ -232,6 +232,9 @@ static struct {
     uint64_t submitted_us;
     uint64_t latency_min_us;
     uint64_t latency_max_us;
+    uint32_t latency_max_step;  /* STORE_* of the slowest operation */
+    uint32_t latency_max_index; /* its position among all completions */
+    uint32_t completions;
     uint32_t files;
     uint32_t removed;
     uint32_t clean_failed;
@@ -516,6 +519,9 @@ static void storage_done(void)
     put(&line, "DIAG storage");
     put_value(&line, "latency_min_us", store.latency_min_us);
     put_value(&line, "latency_max_us", store.latency_max_us);
+    put_value(&line, "latency_max_step", store.latency_max_step);
+    put_value(&line, "latency_max_index", store.latency_max_index);
+    put_value(&line, "completions", store.completions);
     put_value(&line, "quota_files", store.files);
     put_value(&line, "leftovers", store.leftovers);
     emit(&line);
@@ -541,7 +547,10 @@ static void storage_completed(const rep_event_v4_t *event)
     }
     if (latency > store.latency_max_us) {
         store.latency_max_us = latency;
+        store.latency_max_step = store.step;
+        store.latency_max_index = store.completions;
     }
+    store.completions++;
     rep_storage_completion_t completion = {0, 0};
     if (event->payload_length >= sizeof(completion)) {
         const uint8_t *from = event->data;

@@ -1023,6 +1023,10 @@ void vTaskDelay(TickType_t ticks)
     assert(ticks == 1); /* a yield after a full batch, never a sleep */
 }
 #endif
+TickType_t xTaskGetTickCount(void)
+{
+    return 0; /* executor loop timing only */
+}
 /* executor_once() runs the real execute() loop: the first receive delivers
  * one request, the second leaves the endless loop by longjmp. */
 static bool executor_running;

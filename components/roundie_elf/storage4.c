@@ -52,11 +52,17 @@ typedef struct {
     uint8_t *data;         /* write input or read result */
     char directory[STORAGE4_DIRECTORY_MAX];
     char name[REP_STORAGE_NAME_MAX];
+    int64_t queued_us;     /* submission time (timing measurement only) */
 } job_t;
 
 static roundie_lock_t lock = ROUNDIE_LOCK_INITIALIZER;
 static job_t jobs[ROUNDIE_ELF_STORAGE4_JOBS];
 static uint32_t serial;
+/* The slowest job since the last roundie_elf_storage4_slowest() call; worker
+ * only. Measurement of the operation latency the application sees. */
+static roundie_elf_storage4_timing_t slowest;
+static int64_t scan_us; /* usage() time of the job being run */
+static uint32_t scan_files;
 static char bound[STORAGE4_DIRECTORY_MAX]; /* "" while no application has storage */
 
 void roundie_elf_storage4_bind(const char *directory)
@@ -147,6 +153,7 @@ static int32_t submit(uint32_t instance, job_kind_t kind, const char *name, uint
         job->kind = (uint8_t)kind;
         job->token = token;
         job->serial = ++serial;
+        job->queued_us = roundie_time_us();
         job->offset = offset;
         job->length = length;
         job->result_length = 0;
@@ -360,7 +367,11 @@ static int32_t run_write(job_t *job, rep_storage_completion_t *completion)
     }
     uint64_t used = 0;
     uint32_t files = 0;
-    if (!usage(job->directory, job->name, &used, &files)) {
+    int64_t scanned = roundie_time_us();
+    bool counted = usage(job->directory, job->name, &used, &files);
+    scan_us = roundie_time_us() - scanned;
+    scan_files = files;
+    if (!counted) {
         return REP_ERR_IO;
     }
     if (used + job->length > CONFIG_ROUNDIE_REP4_STORAGE_QUOTA_BYTES ||
@@ -419,6 +430,9 @@ bool roundie_elf_storage4_poll(void)
         return false;
     }
     rep_storage_completion_t completion = {0, 0};
+    int64_t started_us = roundie_time_us();
+    scan_us = 0;
+    scan_files = 0;
     int32_t result = roundie_elf_op_begin(job->token);
     if (result == REP_OK) {
         if (job->kind == JOB_READ) {
@@ -441,6 +455,15 @@ bool roundie_elf_storage4_poll(void)
         job->state = JOB_DONE; /* its data waits for result() */
         roundie_unlock(&lock);
     }
+    int64_t ended_us = roundie_time_us();
+    if (ended_us - job->queued_us > slowest.total_us) {
+        slowest.total_us = ended_us - job->queued_us;
+        slowest.wait_us = started_us - job->queued_us;
+        slowest.scan_us = scan_us;
+        slowest.run_us = ended_us - started_us;
+        slowest.files = scan_files;
+        slowest.kind = job->kind;
+    }
     int32_t finished = roundie_elf_op_finish(token, result, 0, &completion, sizeof(completion));
     uint8_t *data = NULL;
     roundie_lock(&lock);
@@ -454,4 +477,10 @@ bool roundie_elf_storage4_poll(void)
     roundie_unlock(&lock);
     free(data);
     return true;
+}
+
+void roundie_elf_storage4_slowest(roundie_elf_storage4_timing_t *out)
+{
+    *out = slowest;
+    memset(&slowest, 0, sizeof(slowest));
 }
