@@ -410,6 +410,7 @@ enum {
     STORAGE_UNBOUND,
     STORAGE_RACE,
     STORAGE_UNDECLARED,
+    STORAGE_RUNNING,
 };
 static unsigned storage_plan;
 static const rep_storage_service_v1_t *storage_app;
@@ -420,6 +421,7 @@ static uint32_t storage_completed;
 static char storage_back[16];               /* what a read returned */
 static uint32_t storage_back_length;
 static const char storage_foreign_name[] = "foreign"; /* not application memory */
+static bool storage_cancelled_running;      /* STORAGE_RUNNING: the timer cancelled */
 
 static void storage_track(rep_handle_t handle)
 {
@@ -507,6 +509,15 @@ static int32_t storage_start(uint32_t id)
         assert(s->result(id, handle, 0, back, sizeof(back), &length) == REP_ERR_BUSY && length == 0);
         return REP_OK;
     }
+    if (storage_plan == STORAGE_RUNNING) {
+        /* The timer fires while the worker runs the write (see the driver). */
+        char c0[4] = "c0";
+        assert(s->write(id, c0, text, 5, &handle) == REP_OK);
+        storage_track(handle);
+        rep_handle_t timer = 0;
+        assert(abi4_core->timer_start(id, 1000000, REP_TIMER_F_ONE_SHOT, &timer) == REP_OK);
+        return REP_OK;
+    }
     if (storage_plan == STORAGE_FILES || storage_plan == STORAGE_BYTES) {
         assert(storage_write_numbered(id, 'f', 0, storage_plan == STORAGE_FILES ? 1U : REP_STORAGE_IO_MAX) ==
                REP_OK);
@@ -534,6 +545,12 @@ static int32_t storage_start(uint32_t id)
 
 static int32_t storage_event(uint32_t id, const rep_event_v4_t *event)
 {
+    if (event->service == REP_SVC_CORE && event->kind == REP_CORE_EVENT_TIMER) {
+        assert(storage_plan == STORAGE_RUNNING && !storage_cancelled_running);
+        assert(storage_app->cancel(id, abi4_data.storage_ops[0]) == REP_OK);
+        storage_cancelled_running = true;
+        return REP_OK;
+    }
     assert(event->kind == REP_EVENT_COMPLETED && event->service == REP_SVC_STORAGE);
     assert(event->payload_length == sizeof(rep_storage_completion_t));
     uint32_t index = 0;
@@ -2020,6 +2037,31 @@ static unsigned storage_unload(uint32_t generation)
     return drained;
 }
 
+#ifdef TEST_ELF_WRAP_IO
+/* Linked with --wrap=roundie_io_opendir: an armed hold (1) stops the worker
+ * inside its quota scan (2) until the test releases it (3), so a cancel can
+ * arrive while the job is RUNNING and before anything was written. */
+static atomic_int storage_hold;
+DIR *__real_roundie_io_opendir(const char *path);
+DIR *__wrap_roundie_io_opendir(const char *path)
+{
+    int armed = 1;
+    if (atomic_compare_exchange_strong(&storage_hold, &armed, 2)) {
+        while (atomic_load(&storage_hold) != 3) {
+            sched_yield();
+        }
+    }
+    return __real_roundie_io_opendir(path);
+}
+
+static void *storage_poll_once(void *argument)
+{
+    (void)argument;
+    assert(roundie_elf_storage4_poll());
+    return NULL;
+}
+#endif
+
 typedef struct {
     atomic_bool stop;
     unsigned ran;
@@ -2135,6 +2177,34 @@ static void abi4_storage_tests(void)
     assert(storage_unload(generation) == ROUNDIE_ELF_STORAGE4_JOBS);
     assert(storage_entries(directory) == 0 && storage_completed == 0);
 
+#ifdef TEST_ELF_WRAP_IO
+    /* A cancel that reaches a RUNNING write before it changed anything wins. */
+    snprintf(directory, sizeof(directory), "%s/app-data/running", root);
+    roundie_elf_storage4_bind(directory);
+    storage_reset(STORAGE_RUNNING);
+    storage_cancelled_running = false;
+    abi4_load(6, declared, fixture_size);
+    generation = status.instance;
+    atomic_store(&storage_hold, 1);
+    pthread_t holder;
+    assert(pthread_create(&holder, NULL, storage_poll_once, NULL) == 0);
+    while (atomic_load(&storage_hold) != 2) {
+        sched_yield();
+    }
+    mock_clock += 2000000;
+    for (unsigned i = 0; i < 4 && !storage_cancelled_running; i++) {
+        roundie_elf_step(esp_timer_get_time());
+    }
+    assert(storage_cancelled_running && storage_completed == 0);
+    atomic_store(&storage_hold, 3);
+    assert(pthread_join(holder, NULL) == 0);
+    storage_drive();
+    assert(storage_completed == 1 && storage_status[0] == REP_ERR_CANCELLED);
+    assert(storage_entries(directory) == 0); /* neither c0 nor its temporary */
+    assert(storage_unload(generation) == 0);
+    atomic_store(&storage_hold, 0);
+#endif
+
     /* No private storage bound: refused at the call. */
     roundie_elf_storage4_bind(NULL);
     storage_reset(STORAGE_UNBOUND);
@@ -2178,7 +2248,7 @@ static void abi4_storage_tests(void)
     free(declared);
     snprintf(command, sizeof(command), "rm -rf '%s'", root);
     assert(system(command) == 0);
-    printf("ABI4 storage: argument checks, copy-in, cancel, quotas, stop with queued jobs, 200 stop races "
+    printf("ABI4 storage: argument checks, copy-in, cancel queued and running, quotas, stop with queued jobs, 200 stop races "
            "(%u jobs on a worker thread) PASS; host only\n", worker.ran);
 }
 
