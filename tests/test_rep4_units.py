@@ -16,6 +16,7 @@ UNITS = {
     "events": ("tests/test_rep4_events.c", "components/roundie_elf/rep4_events.c"),
     "core": ("tests/test_rep4_core.c", "components/roundie_elf/rep4_core.c", "components/roundie_elf/rep4_events.c",
              "components/roundie_elf/rep4_handles.c"),
+    "log_ring": ("tests/test_log_ring.c", "components/roundie_elf/log_ring.c"),
 }
 
 
@@ -24,7 +25,7 @@ class Rep4UnitTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             for standard in ("c11", "c2x"):
                 output = Path(temporary) / f"{name}-{standard}"
-                subprocess.run(["cc", f"-std={standard}", "-O1", "-g", "-Wall", "-Wextra", "-Werror", "-pedantic",
+                subprocess.run(["cc", f"-std={standard}", "-O1", "-g", "-Wall", "-Wextra", "-Werror", "-pedantic", "-pthread",
                                 "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
                                 "-I" + str(ROOT / "include"), "-I" + str(ROOT / "components/roundie_elf/include"),
                                 *(str(ROOT / source) for source in UNITS[name]), "-o", str(output)], check=True)
@@ -41,6 +42,9 @@ class Rep4UnitTests(unittest.TestCase):
 
     def test_core(self):
         self.run_unit("core")
+
+    def test_log_ring(self):
+        self.run_unit("log_ring")
 
 
 if __name__ == "__main__":

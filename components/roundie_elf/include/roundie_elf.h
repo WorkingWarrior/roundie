@@ -136,6 +136,12 @@ bool roundie_elf_manifest_supported(const void *bytes, size_t size, char error[R
 #define ROUNDIE_APP_DATA_DIRECTORY "/storage/app-data" /* one directory per application id */
 #endif
 bool roundie_elf_storage4_poll(void);
+/* Writes up to ROUNDIE_ELF_LOG_POLL_LINES queued application log lines to
+ * the console; true if more remain. Called by one worker (io_worker on the
+ * board): an application's log call only queues the line, because console
+ * output waits for the UART (docs/device-services.md section 11). */
+#define ROUNDIE_ELF_LOG_POLL_LINES 8U
+bool roundie_elf_log_poll(void);
 
 /* Section 8.4 step 6: an owner that may read application-visible memory
  * (a lent buffer, a session) holds the instance from any task. Unload waits

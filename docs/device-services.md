@@ -955,6 +955,14 @@ locale, 24-hour and unit preferences; no board identity), `log`,
 flags)` (re-arm, change or disarm a timer without a new handle). Header:
 [`include/rep/rep4.h`](../include/rep/rep4.h).
 
+`log` copies the line into a ring of 32 lines and returns; `io_worker`
+writes it to the console later, so the line's console time stamp is the time
+of output, and a line the application wrote just before a crash may be lost.
+A full ring drops the line, and the next line written reports how many were
+dropped. Before this, `log` wrote to the console in the call; on the 1.85B
+each line waited about 10 ms for UART0 at 115200 baud, and a callback that
+logged 25 lines took 240 ms (measured 2026-12-09, `docs/rep4-diag.md`).
+
 Review note: the v3 timer floor (50 ms, one timer) is too slow for a game
 loop; frame pacing comes from `draw` (`FRAME_DONE`), and timer limits are
 runtime values.

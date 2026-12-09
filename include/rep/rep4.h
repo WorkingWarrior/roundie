@@ -248,6 +248,8 @@ typedef struct rep_core_v1 {
                            uint32_t min_minor, const void **out_table);
     int32_t (*limits)(uint32_t instance, rep_limits_t *out);
     int32_t (*system_info)(uint32_t instance, rep_system_info_t *out);
+    /* Queues the line (at most REP_LOG_MAX_BYTES) and returns; the system
+     * writes it later. A full queue drops it; the drop is reported. */
     int32_t (*log)(uint32_t instance, uint32_t level, const char *text, uint32_t length);
     int32_t (*monotonic_us)(uint32_t instance, uint64_t *out);
     int32_t (*alloc)(uint32_t instance, uint32_t bytes, void **out);

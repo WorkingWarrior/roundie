@@ -1,4 +1,4 @@
-idf_component_register(SRCS "validate.c" "manager.c" "rep4_handles.c" "rep4_struct.c" "rep4_events.c" "rep4_core.c" "storage4.c" "executor.c" "idf/loader.c" "crash.c" "idf/crash_target.c" "idf/executor_stack.c"
+idf_component_register(SRCS "validate.c" "manager.c" "rep4_handles.c" "rep4_struct.c" "rep4_events.c" "rep4_core.c" "log_ring.c" "storage4.c" "executor.c" "idf/loader.c" "crash.c" "idf/crash_target.c" "idf/executor_stack.c"
     INCLUDE_DIRS "include" "../../include"
     PRIV_REQUIRES elf_loader esp_timer heap esp_system esp_mm esp_hw_support hal soc mbedtls xtensa roundie_app_ui roundie_storage roundie_audio roundie_platform)
 # Panic hook of the retained crash record (idf/crash_target.c, M9).

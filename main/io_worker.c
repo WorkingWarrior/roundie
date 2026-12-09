@@ -176,7 +176,8 @@ static void io_worker(void *argument)
 #if CONFIG_ROUNDIE_DEV_ELF
         stall_point();
 #endif
-        /* Queued ABI 4 storage operations run back to back (section 12.12). */
+        /* Queued ABI 4 storage operations (section 12.12) and application log
+         * lines run back to back. */
         TickType_t wait = storage_more ? 0 : pdMS_TO_TICKS(10);
         bool received = xQueueReceive(queue, &item, wait) == pdTRUE;
         park_point();
@@ -188,6 +189,7 @@ static void io_worker(void *argument)
         roundie_storage_import_poll(esp_timer_get_time());
         roundie_launcher_poll(roundie_app_runtime_allowed(), roundie_app_runtime_upload_busy());
         storage_more = roundie_elf_storage4_poll();
+        storage_more = roundie_elf_log_poll() || storage_more;
         roundie_storage_claim_io_leave();
     }
 }

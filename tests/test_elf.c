@@ -17,6 +17,7 @@
 #include "../components/roundie_elf/rep4_events.c"
 #include "../components/roundie_elf/rep4_handles.c"
 #include "../components/roundie_elf/rep4_struct.c"
+#include "../components/roundie_elf/log_ring.c"
 #include "../components/roundie_elf/executor.c"
 #include "../components/roundie_elf/idf/loader.c"
 #include "../components/roundie_elf/crash.c"
@@ -161,10 +162,19 @@ bool roundie_elf_crash_digest(const uint8_t *bytes, size_t size, uint8_t digest[
     return true;
 }
 
+/* Application log lines written to the console ("rep_app"), the last one
+ * formatted: the log functions must only queue them (log_ring.h). */
+static unsigned app_lines;
+static char app_line[256];
 void mock_log(const char *tag, const char *format, ...)
 {
-    (void)tag;
-    (void)format;
+    if (strcmp(tag, "rep_app") == 0) {
+        va_list arguments;
+        va_start(arguments, format);
+        vsnprintf(app_line, sizeof(app_line), format, arguments);
+        va_end(arguments);
+        app_lines++;
+    }
 }
 TaskHandle_t xTaskGetCurrentTaskHandle(void) { return current_task; }
 int64_t esp_timer_get_time(void) { return mock_clock += mock_step; }
@@ -676,8 +686,10 @@ static int32_t abi4_init(const rep_context_v4_t *context)
     assert(abi4_data.system.abi == REP4_ABI && strcmp(abi4_data.system.firmware_version, "test-4.0") == 0);
     assert(strcmp(abi4_data.system.locale, "en") == 0);
     memcpy(abi4_data.text, "hello", 5);
+    unsigned lines_before = app_lines;
     assert(core->log(id, REP_LOG_INFO, abi4_data.text + 1, 4) == REP_OK); /* unaligned text is fine */
     assert(core->log(id, REP_LOG_INFO, local_text, sizeof(local_text)) == REP_OK);
+    assert(app_lines == lines_before); /* queued, not written: section 11 "Blocking" */
     assert(core->log(id, REP_LOG_DEBUG + 1, abi4_data.text, 5) == REP_ERR_INVALID);
     assert(core->log(id, REP_LOG_INFO, abi4_data.text, REP_LOG_MAX_BYTES + 1) == REP_ERR_INVALID);
     assert(core->monotonic_us(id, &abi4_data.now) == REP_OK && abi4_data.now != 0);
@@ -2343,9 +2355,19 @@ static void abi4_runtime_tests(const char *path)
     /* Lifecycle with core calls, timers, suspend/resume and ordered stop. */
     const void *driver_local = NULL;
     abi4_foreign = &driver_local;
+    while (roundie_elf_log_poll()) {
+        /* earlier lines */
+    }
+    unsigned lines_before = app_lines;
     abi4_load(0, fixture, fixture_size);
     assert(driver_local == NULL);
     uint32_t generation = status.instance;
+    /* The worker writes the queued lines, the copies outliving the callback. */
+    assert(app_lines == lines_before);
+    assert(!roundie_elf_log_poll());
+    char expected_line[64];
+    snprintf(expected_line, sizeof(expected_line), "instance=%u abcd", (unsigned)generation);
+    assert(app_lines == lines_before + 2U && strcmp(app_line, expected_line) == 0);
     assert(status.abi_version == REP4_ABI && status.state == ROUNDIE_ELF_RUNNING && status.error[0] == '\0');
     assert(abi4_calls[0] == 1 && abi4_calls[1] == 1 && abi4_calls[2] == 0);
     assert(roundie_elf_post(generation, 1) == ESP_ERR_INVALID_STATE); /* no ABI 2 mailbox */

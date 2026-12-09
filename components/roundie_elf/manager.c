@@ -18,6 +18,7 @@
 #include "rep/rep4.h"
 #include "rep4_core.h"
 #include "rep4_struct.h"
+#include "log_ring.h"
 #include "roundie_elf_manifest.h"
 
 /* ABI 4 limits (docs/device-services.md section 9.5): applications read them
@@ -53,6 +54,8 @@ static uint32_t holds;
 static uint32_t holds_instance;
 static int64_t ack_deadline_us; /* executor only; 0 while not waiting */
 static uint32_t unload_blocked_total;
+/* Application log lines on their way to the console (log_ring.h). */
+static log_ring_t log_ring;
 static int64_t ack_started_us;     /* executor only; 0 while not waiting */
 static uint32_t ack_wait_max_us;   /* since boot */
 static roundie_elf_status_t status;
@@ -422,7 +425,7 @@ static int32_t app_log(uint32_t instance, const char *text, uint32_t length)
         return -1;
     }
     status.api_calls++;
-    ESP_LOGI("rep_app", "instance=%" PRIu32 " %.*s", instance, (int)length, text);
+    (void)log_ring_put(&log_ring, instance, (uint8_t)REP_LOG_INFO, text, length);
     return 0;
 }
 
@@ -873,16 +876,36 @@ static int32_t core4_log(uint32_t instance, uint32_t level, const char *text, ui
         return REP_ERR_INVALID;
     }
     status.api_calls++;
-    if (level == REP_LOG_ERROR) {
-        ESP_LOGE("rep_app", "instance=%" PRIu32 " %.*s", instance, (int)length, text);
-    } else if (level == REP_LOG_WARNING) {
-        ESP_LOGW("rep_app", "instance=%" PRIu32 " %.*s", instance, (int)length, text);
-    } else if (level == REP_LOG_INFO) {
-        ESP_LOGI("rep_app", "instance=%" PRIu32 " %.*s", instance, (int)length, text);
-    } else {
-        ESP_LOGD("rep_app", "instance=%" PRIu32 " %.*s", instance, (int)length, text);
-    }
+    /* A full ring drops the line (counted, reported with the next one): the
+     * call never waits for the console (section 11, "Blocking"). */
+    (void)log_ring_put(&log_ring, instance, (uint8_t)level, text, length);
     return REP_OK;
+}
+
+bool roundie_elf_log_poll(void)
+{
+    for (unsigned count = 0; count < ROUNDIE_ELF_LOG_POLL_LINES; count++) {
+        log_ring_line_t line;
+        uint32_t dropped = 0;
+        bool taken = log_ring_take(&log_ring, &line, &dropped);
+        if (dropped != 0) {
+            ESP_LOGW("rep_app", "%" PRIu32 " log lines dropped: the log ring was full", dropped);
+        }
+        if (!taken) {
+            return false;
+        }
+        int length = (int)line.length;
+        if (line.level == REP_LOG_ERROR) {
+            ESP_LOGE("rep_app", "instance=%" PRIu32 " %.*s", line.instance, length, line.text);
+        } else if (line.level == REP_LOG_WARNING) {
+            ESP_LOGW("rep_app", "instance=%" PRIu32 " %.*s", line.instance, length, line.text);
+        } else if (line.level == REP_LOG_INFO) {
+            ESP_LOGI("rep_app", "instance=%" PRIu32 " %.*s", line.instance, length, line.text);
+        } else {
+            ESP_LOGD("rep_app", "instance=%" PRIu32 " %.*s", line.instance, length, line.text);
+        }
+    }
+    return true;
 }
 
 static int32_t core4_monotonic_us(uint32_t instance, uint64_t *out)
