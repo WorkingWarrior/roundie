@@ -45,6 +45,54 @@ void roundie_elf_budget(roundie_elf_budget_t *instance, roundie_elf_budget_t *bo
 }
 
 int64_t esp_timer_get_time(void) { return clock_us; }
+/* One fake esp_timer, enough for the RE1 HOLD command. */
+struct esp_timer {
+    esp_timer_create_args_t arguments;
+    bool active;
+    uint64_t timeout_us;
+};
+static struct esp_timer fake_timer;
+static unsigned timers_created;
+esp_err_t esp_timer_create(const esp_timer_create_args_t *arguments, esp_timer_handle_t *out)
+{
+    timers_created++;
+    fake_timer.arguments = *arguments;
+    *out = &fake_timer;
+    return ESP_OK;
+}
+esp_err_t esp_timer_start_once(esp_timer_handle_t timer, uint64_t timeout_us)
+{
+    assert(timer == &fake_timer && !timer->active);
+    timer->active = true;
+    timer->timeout_us = timeout_us;
+    return ESP_OK;
+}
+bool esp_timer_is_active(esp_timer_handle_t timer)
+{
+    return timer->active;
+}
+static void fire_timer(void)
+{
+    assert(fake_timer.active);
+    fake_timer.active = false;
+    fake_timer.arguments.callback(fake_timer.arguments.arg);
+}
+static unsigned holds;
+static uint32_t held_instance;
+bool roundie_elf_hold_acquire(uint32_t instance)
+{
+    if (instance != 42) {
+        return false;
+    }
+    holds++;
+    held_instance = instance;
+    return true;
+}
+void roundie_elf_hold_release(uint32_t instance)
+{
+    assert(holds > 0 && instance == held_instance);
+    holds--;
+}
 void roundie_ota_status(roundie_ota_status_t *out) { *out = ota; }
 void roundie_boot_status(roundie_boot_status_t *out) { *out = boot; }
 bool roundie_storage_available(void) { return mounted; }
@@ -191,6 +239,19 @@ int main(int argc, char **argv)
     assert(command("RESUME 42 ") == ESP_ERR_INVALID_ARG);
     assert(command("UNLOAD 0") == ESP_ERR_INVALID_ARG);
     assert(command("STOP 41") == ESP_ERR_INVALID_STATE);
+    /* HOLD: one test hold at a time, released by its timer. */
+    assert(command("HOLD 42 0") == ESP_ERR_INVALID_ARG);
+    assert(command("HOLD 42 60001") == ESP_ERR_INVALID_ARG);
+    assert(command("HOLD 0 10") == ESP_ERR_INVALID_ARG);
+    assert(command("HOLD 42 10 x") == ESP_ERR_INVALID_ARG);
+    assert(command("HOLD 41 10") == ESP_ERR_INVALID_STATE && holds == 0 && !fake_timer.active);
+    assert(command("HOLD 42 250") == ESP_OK && holds == 1 && fake_timer.timeout_us == 250000);
+    assert(command("HOLD 42 10") == ESP_ERR_INVALID_STATE && holds == 1);
+    fire_timer();
+    assert(holds == 0);
+    assert(command("HOLD 42 60000") == ESP_OK && holds == 1 && fake_timer.timeout_us == 60000000ULL);
+    fire_timer();
+    assert(holds == 0 && timers_created == 1);
     boot.safe = true;
     assert(command("RUN %s", digest_hex) == ESP_ERR_INVALID_STATE && !allow);
     boot.safe = false;

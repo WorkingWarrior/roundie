@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -225,10 +226,60 @@ static bool decimal(const char **text, uint32_t *value)
     return true;
 }
 
+/* HOLD <generation> <ms>: a system hold (docs/device-services.md section 8.4
+ * step 6) released by a timer after <ms>, so that T_ack and UNLOAD_BLOCKED
+ * can be measured on a board, where no service takes holds yet. Development
+ * builds only; one test hold at a time. */
+static esp_timer_handle_t hold_timer;
+static _Atomic uint32_t hold_generation; /* esp_timer task and the command task */
+
+static void hold_expired(void *argument)
+{
+    (void)argument;
+    roundie_elf_hold_release(hold_generation);
+    hold_generation = 0;
+}
+
+static esp_err_t hold_command(const char *argument)
+{
+    uint32_t generation;
+    uint32_t milliseconds;
+    if (!decimal(&argument, &generation) || generation == 0 || *argument != ' ') {
+        return ESP_ERR_INVALID_ARG;
+    }
+    argument++;
+    if (!decimal(&argument, &milliseconds) || *argument != '\0' || milliseconds == 0 || milliseconds > 60000U) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (hold_timer == NULL) {
+        const esp_timer_create_args_t arguments = {.callback = hold_expired, .name = "re1_hold"};
+        esp_err_t error = esp_timer_create(&arguments, &hold_timer);
+        if (error != ESP_OK) {
+            return error;
+        }
+    }
+    if (hold_generation != 0 || esp_timer_is_active(hold_timer)) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (!roundie_elf_hold_acquire(generation)) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    hold_generation = generation;
+    esp_err_t error = esp_timer_start_once(hold_timer, (uint64_t)milliseconds * 1000U);
+    if (error != ESP_OK) {
+        roundie_elf_hold_release(generation);
+        hold_generation = 0;
+    }
+    return error;
+}
+
 static esp_err_t runtime_command(const char *operation)
 {
     if (strcmp(operation, "RESOURCES") == 0) {
         return ESP_OK;
+    }
+    if (strncmp(operation, "HOLD ", 5) == 0) {
+        return hold_command(operation + 5);
     }
     static const char *const names[] = {"SUSPEND ", "RESUME ", "STOP ", "UNLOAD ", "EVENT "};
     for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
