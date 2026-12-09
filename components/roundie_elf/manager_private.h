@@ -59,6 +59,12 @@ extern const rep_display_service_v1_t roundie_elf_display4_table;
 #include "rep/rep4_motion.h"
 extern const rep_motion_service_v1_t roundie_elf_motion4_table;
 void roundie_elf_motion4_pause(bool paused);
+/* ABI 4 audio_out service v1 (audio4.c). end: the session of the instance
+ * ends with REP_AUDIO_OUT_END_SUSPENDED (after on_suspend) or _STOPPED (after
+ * the core closed its handles). Outside the runtime lock; does not wait. */
+#include "rep/rep4_audio_out.h"
+extern const rep_audio_out_service_v1_t roundie_elf_audio4_table;
+void roundie_elf_audio4_end(uint16_t reason);
 /* Once at boot, before any application: a configured service (power,
  * display) joins the contracts this firmware offers. False when the table is
  * full, the service is already there, or an application has run. */

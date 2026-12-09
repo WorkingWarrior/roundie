@@ -25,6 +25,7 @@
 #include "roundie_audio.h"
 #include "roundie_elf.h"
 #include "roundie_elf_power.h"
+#include "roundie_elf_audio.h"
 #include "rep/rep4_power.h"
 #include "roundie_launcher.h"
 #include "roundie_packages.h"
@@ -1767,6 +1768,8 @@ static int run_core(SDL_Window *window, vk_present_t *present)
     /* The speaker; applications get no stream without it, as on a board whose codec failed. */
     if (roundie_audio_init(NULL) != ESP_OK) {
         fprintf(stderr, "roundie-desktop: no audio output\n");
+    } else {
+        roundie_elf_audio4_configure();
     }
 
     lv_init();

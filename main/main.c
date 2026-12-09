@@ -36,6 +36,7 @@
 #include "app_runtime.h"
 #include "roundie_elf_power.h"
 #include "roundie_elf_motion.h"
+#include "roundie_elf_audio.h"
 #include "roundie_platform.h"
 #include "rep/rep4_motion.h"
 #include "rep/rep4_power.h"
@@ -1439,7 +1440,9 @@ void app_main(void)
     /* Speaker output: normal mode only; a failure leaves audio off and changes nothing else. */
     if ((ROUNDIE_BOARD_CAPABILITIES & ROUNDIE_BOARD_CAP_SPEAKER) != 0 &&
         !roundie_recovery_active() && !storage_mode) {
-        roundie_audio_init(board);
+        if (roundie_audio_init(board) == ESP_OK) {
+            roundie_elf_audio4_configure(); /* section 12.6 */
+        }
     }
 #endif
     /* Startup samples remain private until the complete board is published. */

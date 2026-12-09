@@ -1584,6 +1584,7 @@ static bool stop_lifecycle(void)
             roundie_unlock(&lock);
             status.resources_reclaimed += closed;
             roundie_elf_power4_end(REP_POWER_LEASE_STOPPED);
+            roundie_elf_audio4_end(REP_AUDIO_OUT_END_STOPPED);
             core4_released();
         }
         if (ui_owned) {
@@ -1964,6 +1965,7 @@ uint32_t roundie_elf_step(int64_t now_us)
         if (status.abi_version == REP4_ABI) {
             /* Leases end (section 11.2): their completions wait like any. */
             roundie_elf_power4_end(REP_POWER_LEASE_SUSPENDED);
+            roundie_elf_audio4_end(REP_AUDIO_OUT_END_SUSPENDED);
             roundie_elf_motion4_pause(true);
             /* Stream events are dropped; completions and state are held. */
             roundie_lock(&lock);
