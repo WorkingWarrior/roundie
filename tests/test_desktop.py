@@ -14,7 +14,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 # Checks examples/rep4_diag_elf/diag.c runs before its reclaim phase.
-REP4_DIAG_CHECKS = 32
+REP4_DIAG_CHECKS = 33
 from xtensa_toolchain import TOOLCHAIN
 LVGL = ROOT / "managed_components/lvgl__lvgl/lvgl.h"
 
@@ -1148,6 +1148,26 @@ echo "exit $?" >> app.log
         self.assertEqual(int(final["acquired"]), int(final["released"]) + int(final["reclaimed"]))
         self.assertGreater(int(final["coalesced"]), 0)
         self.assertIn('outstanding=0 busy=0 error=""', result.stdout)
+
+    def test_rep4_diagnostics_clear_files_left_by_a_stopped_run(self):
+        """Application files persist. A run stopped in the quota step leaves
+        its 16 quota files, which fill the file quota; the next run removes
+        them first instead of failing its own write (found on the 1.85B)."""
+        directory = Path(tempfile.mkdtemp(dir=self.work))
+        files = directory / "data/storage/app-data/org.roundie.rep4diag"
+        files.mkdir(parents=True)
+        for index in range(16):
+            (files / f"quota{'0123456789ABCDEF'[index]}").write_bytes(bytes(4096))
+        script = TO_LIST + "tap 180 135\nwait-app RUNNING 5000\nwait 16000\nquit\n"
+        result, _ = self.run_desktop("1.85b", script, packages=[self.native["rep4-diag"]], native=True,
+                                     directory=directory)
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, output)
+        self.assertNotIn(" FAIL", output)
+        self.assertRegex(output, r"DIAG summary pass=%d fail=0" % REP4_DIAG_CHECKS)
+        self.assertIn("leftovers=16", output)
+        # reclaim.bin is the reclaim phase's write, deliberately left open.
+        self.assertEqual(sorted(path.name for path in files.iterdir() if path.name != "reclaim.bin"), [])
 
 
     # ---- Virtual hardware lab (M6, docs/virtual-hardware.md) ---------------------

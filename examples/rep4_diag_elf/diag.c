@@ -216,6 +216,7 @@ static struct {
 
 /* Storage phase: one operation at a time, driven by completions. */
 enum {
+    STORE_PREPARE, /* remove the files of an earlier run stopped midway */
     STORE_WRITE,
     STORE_READ,
     STORE_REMOVE,
@@ -234,6 +235,9 @@ static struct {
     uint32_t files;
     uint32_t removed;
     uint32_t clean_failed;
+    uint32_t prepared;   /* names tried in STORE_PREPARE */
+    uint32_t leftovers;  /* files found and removed there */
+    uint32_t prepare_failed;
     rep_handle_t previous; /* the last completed operation */
     int32_t quota_status;
 } store;
@@ -470,6 +474,12 @@ static int32_t submit_storage(void)
     case STORE_REMOVE:
         status = storage->remove(instance, "diag.bin", &store.operation);
         break;
+    case STORE_PREPARE:
+        /* Application files persist: every quota name, then diag.bin. */
+        name[5] = quota_names[store.prepared];
+        status = storage->remove(instance, store.prepared < DIAG_QUOTA_FILES ? name : "diag.bin",
+                                 &store.operation);
+        break;
     case STORE_CLEAN:
         /* The quota files, then diag.bin, left behind when the write won
          * the cancel race. */
@@ -491,10 +501,10 @@ static void storage_phase_begin(void)
         next_phase();
         return;
     }
-    store.step = STORE_WRITE;
+    store.step = STORE_PREPARE;
     store.latency_min_us = UINT64_MAX;
     int32_t status = submit_storage();
-    check("storage-write-submitted", status == REP_OK, status);
+    check("storage-prepare-submitted", status == REP_OK, status);
     if (status != REP_OK) {
         next_phase();
     }
@@ -507,6 +517,7 @@ static void storage_done(void)
     put_value(&line, "latency_min_us", store.latency_min_us);
     put_value(&line, "latency_max_us", store.latency_max_us);
     put_value(&line, "quota_files", store.files);
+    put_value(&line, "leftovers", store.leftovers);
     emit(&line);
     check("storage-clean", store.clean_failed == 0, (int32_t)store.clean_failed);
     store.step = STORE_DONE;
@@ -541,6 +552,18 @@ static void storage_completed(const rep_event_v4_t *event)
     }
     int32_t status = event->status;
     switch (store.step) {
+    case STORE_PREPARE:
+        if (status == REP_OK) {
+            store.leftovers++;
+        } else if (status != REP_ERR_UNAVAILABLE) {
+            store.prepare_failed++;
+        }
+        store.prepared++;
+        if (store.prepared > DIAG_QUOTA_FILES) {
+            check("storage-prepare", store.prepare_failed == 0, (int32_t)store.prepare_failed);
+            store.step = STORE_WRITE;
+        }
+        break;
     case STORE_WRITE:
         check("storage-write", status == REP_OK && completion.bytes == DIAG_DATA_BYTES, status);
         store.step = STORE_READ;
