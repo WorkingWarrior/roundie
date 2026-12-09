@@ -17,6 +17,7 @@ A target whose compiler is missing is reported as SKIPPED, never as passed.
 Exit status is non-zero on any mismatch or compile failure.
 """
 import glob
+import json
 import os
 import shutil
 import struct
@@ -256,6 +257,85 @@ def manifest_matrix(workdir):
     return failures
 
 
+SDK_APP_CPP = """#include "rep/rep4.h"
+REP4_MANIFEST(rep4_manifest, 0, REP4_REQUIRE(REP_SVC_CORE, 1, 0, 0, 0));
+
+namespace {
+struct Counter {
+    uint64_t total = 0;
+    void add(uint64_t value) { total += value; }
+    uint32_t average(uint64_t count) const { return (uint32_t)(total / count); } // libgcc __udivdi3
+};
+Counter counter;
+struct Snapshot { uint32_t words[16]; };
+Snapshot latest;
+const rep_core_v1_t *core;
+
+int32_t pass(const rep_context_v4_t *) { return 0; }
+int32_t event(const rep_context_v4_t *, const rep_event_v4_t *event)
+{
+    Snapshot copy = {};                     // memset
+    copy.words[0] = event->kind;
+    latest = copy;                          // memcpy
+    counter.add(event->monotonic_us);
+    return counter.average(event->kind + 1U) == 0xFFFFFFFFU ? -1 : 0;
+}
+const rep_descriptor_v4_t descriptor = {REP4_ABI, sizeof(rep_descriptor_v4_t), pass, pass, event,
+                                        pass, pass, pass, pass};
+} // namespace
+
+const rep_descriptor_v4_t *rep_app_entry_v4(const rep_core_v1_t *table)
+{
+    core = table;
+    return core != nullptr ? &descriptor : nullptr;
+}
+"""
+
+SDK_APP_CMAKE = """cmake_minimum_required(VERSION 3.16)
+project(sdk_check NONE)
+include(%s)
+rep4_add_app(NAME sdkcpp SOURCES app.cpp)
+"""
+
+
+def sdk_cpp_app(workdir):
+    """sdk/cmake/Rep4App.cmake builds a C++ application (classes, default
+    member initialisers, 64-bit division, structure copies) into an ABI 4
+    ELF that the validator accepts with no import."""
+    xtensa = find_tool("xtensa-esp-elf/*/xtensa-esp-elf/bin/xtensa-esp-elf-gcc")
+    cmake = shutil.which("cmake")
+    if xtensa is None or cmake is None:
+        print("sdk     C++ application               SKIPPED (toolchain or cmake not found)")
+        return []
+    source = os.path.join(workdir, "sdkcpp")
+    build = os.path.join(source, "build")
+    os.makedirs(source)
+    with open(os.path.join(source, "app.cpp"), "w") as handle:
+        handle.write(SDK_APP_CPP)
+    module = os.path.join(os.path.dirname(INCLUDE), "sdk", "cmake", "Rep4App.cmake")
+    with open(os.path.join(source, "CMakeLists.txt"), "w") as handle:
+        handle.write(SDK_APP_CMAKE % module)
+    environment = dict(os.environ, PATH=os.path.dirname(xtensa) + os.pathsep + os.environ.get("PATH", ""))
+    for command in ([cmake, "-S", source, "-B", build], [cmake, "--build", build]):
+        run = subprocess.run(command, capture_output=True, text=True, env=environment)
+        if run.returncode != 0:
+            print("sdk     C++ application               FAIL")
+            return ["sdk C++ application: " + (run.stdout + run.stderr).strip()[-600:]]
+    tool = os.path.join(os.path.dirname(INCLUDE), "tools", "roundie_elf.py")
+    run = subprocess.run([sys.executable, tool, "inspect", os.path.join(build, "sdkcpp.app.elf")],
+                         capture_output=True, text=True, env=environment)
+    problems = []
+    if run.returncode != 0:
+        problems.append("inspect: " + (run.stdout + run.stderr).strip()[-300:])
+    else:
+        info = json.loads(run.stdout)
+        if info.get("abi") != 4 or info.get("imports") != 0 or info.get("manifest_size") != 48:
+            problems.append("abi %r imports %r manifest %r" % (info.get("abi"), info.get("imports"),
+                                                                info.get("manifest_size")))
+    print("sdk     %-30s %s" % ("C++ application", "ok" if not problems else "FAIL"))
+    return ["sdk C++ application: " + problem for problem in problems]
+
+
 def main():
     failures = []
     reference = None
@@ -291,6 +371,7 @@ def main():
             failures.extend("%s: %s" % (name, problem) for problem in problems)
         failures.extend(header_matrix(workdir))
         failures.extend(manifest_matrix(workdir))
+        failures.extend(sdk_cpp_app(workdir))
     for failure in failures:
         print("FAIL " + failure)
     return 1 if failures else 0

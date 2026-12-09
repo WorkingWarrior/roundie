@@ -275,7 +275,10 @@ typedef struct {
 } rep_descriptor_v4_t;
 
 /* The one symbol an ABI 4 ELF defines for the loader. The ELF must have no
- * unresolved symbol; libraries it needs are linked into it (§3.2). */
+ * unresolved symbol; libraries it needs are linked into it (§3.2). Declared
+ * with default visibility, so the definition is exported from C and C++
+ * built with -fvisibility=hidden (sdk/cmake/Rep4App.cmake). */
+__attribute__((visibility("default")))
 const rep_descriptor_v4_t *rep_app_entry_v4(const rep_core_v1_t *core);
 
 /* Declares the manifest. The first declaration must be core:
