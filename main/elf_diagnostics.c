@@ -458,6 +458,7 @@ void roundie_elf_command(char *line, bool discard)
         "\"coalesced\":%" PRIu32 ",\"rejected\":%" PRIu32 ","
         "\"resources\":[%" PRIu32 ",%" PRIu32 ",%" PRIu32 ",%" PRIu32 "],"
         "\"timer\":%" PRIu32 ",\"subscriptions\":%" PRIu32 ","
+        "\"ack\":[%" PRIu32 ",%" PRIu32 ",%" PRIu32 ",%" PRIu32 "],"
         "\"control\":[%" PRIu32 ",%" PRIu32 ",%" PRId32 "]}\n",
         command.id, (int)error, permitted, roundie_app_runtime_busy(), session, received, total,
         (unsigned)current.state, current.instance, current.completed, current.abi_version, current.code_bytes, current.data_bytes,
@@ -469,7 +470,9 @@ void roundie_elf_command(char *line, bool discard)
         current.ui_delivered, current.last_value, current.latency_max_us, current.queue_depth, current.events_dropped,
         current.events_coalesced, current.events_rejected, current.resources_acquired,
         current.resources_released, current.resources_reclaimed, current.resources_outstanding,
-        current.timer_handle, current.subscriptions, current.control_submitted,
+        current.timer_handle, current.subscriptions,
+        current.holds, current.unload_blocked, current.ack_wait_us, current.ack_wait_max_us,
+        current.control_submitted,
         current.control_completed, current.control_result);
     if (length > 0 && (size_t)length < sizeof(response)) {
         usb_serial_jtag_write_bytes(response, (size_t)length, pdMS_TO_TICKS(100));

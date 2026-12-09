@@ -100,6 +100,11 @@ def parse_reply(line, request_id):
                         "coalesced", "rejected", "timer", "subscriptions"):
                 if type(status[key]) is not int or not 0 <= status[key] <= 0xffffffff:
                     raise ValueError(key)
+            # [holds, unload_blocked, ack_wait_us, ack_wait_max_us]; absent before 0.3.100.
+            ack = status.get("ack", [0, 0, 0, 0])
+            if (not isinstance(ack, list) or len(ack) != 4 or
+                    any(type(v) is not int or not 0 <= v <= 0xffffffff for v in ack) or ack[2] > ack[3]):
+                raise ValueError("ack accounting")
             ui_events = status.get("ui_events", 0)
             if type(ui_events) is not int or not 0 <= ui_events <= 0xffffffff:
                 raise ValueError("ui event accounting")

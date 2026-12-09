@@ -1886,8 +1886,15 @@ static void abi4_operation_tests(void)
     /* The late release finishes the unload. */
     roundie_elf_hold_release(generation);
     roundie_elf_hold_release(generation); /* extra: ignored */
+    mock_clock += 50000;
     roundie_elf_step(esp_timer_get_time());
     assert(abi4_calls[6] == 1 && status.unload_blocked == blocked && status.holds == 0);
+    /* T_ack measured from the first wait to the release, quarantine included. */
+    uint32_t blocked_wait = (uint32_t)CONFIG_ROUNDIE_REP4_ACK_TIMEOUT_US + 5U * 100000U + 50000U;
+    /* esp_timer_get_time() advances 1 ms per call: allow 20 calls. */
+    assert(status.ack_wait_us >= blocked_wait && status.ack_wait_us < blocked_wait + 20000U);
+    assert(status.ack_wait_max_us == status.ack_wait_us);
+    blocked_wait = status.ack_wait_us;
     abi4_unloaded(generation);
 
     /* A hold released within T_ack: an ordinary unload. */
@@ -1898,9 +1905,12 @@ static void abi4_operation_tests(void)
     assert(roundie_elf_control(generation, ROUNDIE_ELF_UNLOAD) == ESP_OK);
     roundie_elf_step(esp_timer_get_time());
     assert(status.state == ROUNDIE_ELF_UNLOADING && abi4_calls[6] == 0);
+    mock_clock += 30000;
     roundie_elf_hold_release(generation);
     roundie_elf_step(esp_timer_get_time());
     assert(abi4_calls[6] == 1 && status.error[0] == '\0');
+    assert(status.ack_wait_us >= 30000U && status.ack_wait_us < 50000U);
+    assert(status.ack_wait_max_us == blocked_wait); /* the maximum stays */
     abi4_unloaded(generation);
     for (uint32_t i = 0; i < ABI4_OPS; i++) {
         abi4_work(abi4_data.tokens[i], 0); /* detached: all refused */

@@ -75,6 +75,8 @@ typedef struct {
     int32_t control_result;
     uint32_t holds;          /* ABI 4 owners that may still read application memory */
     uint32_t unload_blocked; /* UNLOAD_BLOCKED entries since boot */
+    uint32_t ack_wait_us;    /* section 8.4 step 6: this unload's wait for the last hold */
+    uint32_t ack_wait_max_us; /* the longest such wait since boot */
     char error[ROUNDIE_ELF_ERROR_SIZE];
     roundie_elf_memory_t before;
     roundie_elf_memory_t relocated;

@@ -53,6 +53,8 @@ static uint32_t holds;
 static uint32_t holds_instance;
 static int64_t ack_deadline_us; /* executor only; 0 while not waiting */
 static uint32_t unload_blocked_total;
+static int64_t ack_started_us;     /* executor only; 0 while not waiting */
+static uint32_t ack_wait_max_us;   /* since boot */
 static roundie_elf_status_t status;
 static roundie_elf_status_t snapshot;
 static atomic_bool allowed;
@@ -252,6 +254,7 @@ bool roundie_elf_prepare(void)
     status.instance = instance;
     status.completed = completed;
     status.unload_blocked = unload_blocked_total;
+    status.ack_wait_max_us = ack_wait_max_us;
     status.state = ROUNDIE_ELF_LOADING;
     snapshot = status;
     roundie_unlock(&lock);
@@ -1447,6 +1450,19 @@ static bool acknowledged(void)
     roundie_unlock(&lock);
     status.holds = outstanding;
     if (outstanding == 0) {
+        /* Measured from the first wait to the last release, quarantine
+         * included (T_ack, docs/device-services.md F8). */
+        uint32_t waited = 0;
+        if (ack_started_us != 0) {
+            int64_t elapsed = roundie_time_us() - ack_started_us;
+            waited = elapsed > (int64_t)UINT32_MAX ? UINT32_MAX : (uint32_t)elapsed;
+        }
+        status.ack_wait_us = waited;
+        if (waited > ack_wait_max_us) {
+            ack_wait_max_us = waited;
+        }
+        status.ack_wait_max_us = ack_wait_max_us;
+        ack_started_us = 0;
         ack_deadline_us = 0;
         if (strcmp(status.error, "ack-pending") == 0) {
             status.error[0] = '\0';
@@ -1458,6 +1474,7 @@ static bool acknowledged(void)
     }
     int64_t now = roundie_time_us();
     if (ack_deadline_us == 0) {
+        ack_started_us = now;
         ack_deadline_us = now + CONFIG_ROUNDIE_REP4_ACK_TIMEOUT_US;
     }
     if (now < ack_deadline_us) {
