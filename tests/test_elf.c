@@ -390,6 +390,10 @@ static struct {
     rep_handle_t storage_ops[24];
     rep_power_battery_t battery;
     rep_handle_t power_subs[REP4_SUB_SLOTS + 1];
+    rep_handle_t leases[3]; /* by kind - 1; [2] for refused acquisitions */
+    rep_display_info_t display_info;
+    rep_display_state_t display_state;
+    rep_handle_t display_subs[2];
 } abi4_data;
 
 /* Mode 4 holds the instance from on_start (section 8.4 step 6); modes 4 and
@@ -699,13 +703,15 @@ enum {
     POWER_UNDECLARED = 1,
     POWER_BASIC,
     POWER_LIMIT,
+    POWER_LEASE, /* minor 1 leases, driven by a periodic timer */
 };
 enum {
     POWER_ACT_NONE = 0,
     POWER_ACT_CLOSE_SECOND, /* close power_subs[1] */
     POWER_ACT_SUBSCRIBE,    /* subscribe power_subs[2] */
 };
-#define POWER_TEST_FEATURES (REP_POWER_F_BATTERY | REP_POWER_F_PERCENT | REP_POWER_F_VOLTAGE | REP_POWER_F_CURRENT)
+#define POWER_TEST_FEATURES (REP_POWER_F_BATTERY | REP_POWER_F_PERCENT | REP_POWER_F_VOLTAGE | REP_POWER_F_CURRENT | \
+                             REP_POWER_F_LEASE_KEEP_SCREEN_ON | REP_POWER_F_LEASE_BRIGHTNESS)
 static unsigned power_plan;
 static unsigned power_action;
 static const rep_power_service_v1_t *power_app;
@@ -714,6 +720,95 @@ static uint32_t power_event_count;
 static int32_t power_read_status;           /* battery() from the last on_event */
 static uint32_t power_subscribed;
 static uint32_t power_outstanding;         /* POWER_LIMIT: before subscribing */
+
+/* Plan POWER_LEASE (section 11): the test thread sets lease_action, then
+ * lets the timer fire; on_event runs it and records the leases' ends. */
+enum {
+    LEASE_ACT_NONE = 0,
+    LEASE_ACT_ACQUIRE,    /* keep-on and brightness 70 */
+    LEASE_ACT_RENEW,      /* both */
+    LEASE_ACT_CLOSE_KEEP, /* close keep-on, acquire again, renew the closed handle */
+    LEASE_ACT_CLOSE_BRIGHT, /* close brightness only */
+};
+static unsigned lease_action;
+static int32_t lease_results[2];
+static rep_event_v4_t lease_ends[8];
+static uint32_t lease_end_count;
+
+static int32_t lease_start(uint32_t id)
+{
+    const rep_power_service_v1_t *p = power_app;
+    rep_handle_t *leases = abi4_data.leases;
+    assert((abi4_data.info.features[0] & (REP_POWER_F_LEASE_KEEP_SCREEN_ON | REP_POWER_F_LEASE_BRIGHTNESS)) ==
+           (REP_POWER_F_LEASE_KEEP_SCREEN_ON | REP_POWER_F_LEASE_BRIGHTNESS));
+    /* Arguments: kind, value, instance, handle pointer. Nothing is granted. */
+    leases[2] = 9;
+    assert(p->acquire_lease(id, 0, 0, &leases[2]) == REP_ERR_INVALID && leases[2] == 0);
+    assert(p->acquire_lease(id, 3, 0, &leases[2]) == REP_ERR_INVALID);
+    assert(p->acquire_lease(id, REP_POWER_LEASE_KEEP_SCREEN_ON, 1, &leases[2]) == REP_ERR_INVALID);
+    assert(p->acquire_lease(id, REP_POWER_LEASE_BRIGHTNESS, 0, &leases[2]) == REP_ERR_INVALID);
+    assert(p->acquire_lease(id, REP_POWER_LEASE_BRIGHTNESS, 101, &leases[2]) == REP_ERR_INVALID);
+    assert(p->acquire_lease(id + 1, REP_POWER_LEASE_KEEP_SCREEN_ON, 0, &leases[2]) == REP_ERR_INVALID);
+    assert(p->acquire_lease(id, REP_POWER_LEASE_KEEP_SCREEN_ON, 0, NULL) == REP_ERR_INVALID);
+    assert(p->acquire_lease(id, REP_POWER_LEASE_KEEP_SCREEN_ON, 0,
+                            (rep_handle_t *)(void *)((char *)abi4_data.words + 2)) == REP_ERR_INVALID);
+    assert(leases[2] == 0);
+    /* One per kind: a second keep-on is BUSY. */
+    assert(p->acquire_lease(id, REP_POWER_LEASE_KEEP_SCREEN_ON, 0, &leases[0]) == REP_OK && leases[0] != 0);
+    leases[2] = 9;
+    assert(p->acquire_lease(id, REP_POWER_LEASE_KEEP_SCREEN_ON, 0, &leases[2]) == REP_ERR_BUSY && leases[2] == 0);
+    assert(p->acquire_lease(id, REP_POWER_LEASE_BRIGHTNESS, 70, &leases[1]) == REP_OK && leases[1] != 0);
+    assert(leases[0] != leases[1]);
+    assert(p->renew_lease(id, leases[0]) == REP_OK);
+    assert(p->renew_lease(id + 1, leases[0]) == REP_ERR_INVALID);
+    assert(p->renew_lease(id, 0) == REP_ERR_STALE);
+    abi4_data.handle.struct_size = sizeof(abi4_data.handle);
+    assert(abi4_core->handle_status(id, leases[0], &abi4_data.handle) == REP_OK);
+    assert(abi4_data.handle.service == REP_SVC_POWER && abi4_data.handle.state == REP_HANDLE_OPEN);
+    assert(abi4_core->timer_start(id, 100000, 0, &abi4_data.timers[0]) == REP_OK);
+    return REP_OK;
+}
+
+static void lease_run_action(uint32_t id)
+{
+    const rep_power_service_v1_t *p = power_app;
+    rep_handle_t *leases = abi4_data.leases;
+    if (lease_action == LEASE_ACT_ACQUIRE) {
+        lease_results[0] = p->acquire_lease(id, REP_POWER_LEASE_KEEP_SCREEN_ON, 0, &leases[2]);
+        if (lease_results[0] == REP_OK) {
+            leases[0] = leases[2];
+        }
+        lease_results[1] = p->acquire_lease(id, REP_POWER_LEASE_BRIGHTNESS, 70, &leases[2]);
+        if (lease_results[1] == REP_OK) {
+            leases[1] = leases[2];
+        }
+        leases[2] = 0;
+    } else if (lease_action == LEASE_ACT_RENEW) {
+        lease_results[0] = p->renew_lease(id, leases[0]);
+        lease_results[1] = p->renew_lease(id, leases[1]);
+    } else if (lease_action == LEASE_ACT_CLOSE_KEEP) {
+        /* Released without an event; the slot is free again at once. */
+        rep_handle_t closed = leases[0];
+        assert(abi4_core->handle_close(id, closed) == REP_OK);
+        lease_results[1] = p->acquire_lease(id, REP_POWER_LEASE_KEEP_SCREEN_ON, 0, &leases[0]);
+        lease_results[0] = p->renew_lease(id, closed);
+    } else if (lease_action == LEASE_ACT_CLOSE_BRIGHT) {
+        assert(abi4_core->handle_close(id, leases[1]) == REP_OK);
+    }
+    lease_action = LEASE_ACT_NONE;
+}
+
+static void lease_event(uint32_t id, const rep_event_v4_t *event)
+{
+    assert(event->kind == REP_EVENT_COMPLETED && (event->flags & REP_EVENT_F_TERMINAL) != 0);
+    assert(event->payload_length == sizeof(rep_power_lease_end_t));
+    assert(event->handle == abi4_data.leases[0] || event->handle == abi4_data.leases[1]);
+    assert(lease_end_count < 8U);
+    lease_ends[lease_end_count] = *event;
+    lease_end_count++;
+    /* Ended: the handle stays until closed, like any operation's. */
+    assert(abi4_core->handle_close(id, event->handle) == REP_OK);
+}
 
 static int32_t power_start(uint32_t id)
 {
@@ -727,12 +822,16 @@ static int32_t power_start(uint32_t id)
     assert(abi4_data.info.state == REP_SVC_PRESENT && abi4_data.info.major_max == 1);
     assert(abi4_data.info.features[0] == POWER_TEST_FEATURES && abi4_data.info.features[1] == 0);
     assert(abi4_core->service_get(id, REP_SVC_POWER, 1, 0, &table) == REP_OK && table != NULL);
-    assert(abi4_core->service_get(id, REP_SVC_POWER, 1, 1, &table) == REP_ERR_UNSUPPORTED);
-    assert(abi4_core->service_get(id, REP_SVC_POWER, 1, 0, &table) == REP_OK);
+    assert(abi4_core->service_get(id, REP_SVC_POWER, 1, 2, &table) == REP_ERR_UNSUPPORTED);
+    assert(abi4_core->service_get(id, REP_SVC_POWER, 1, 1, &table) == REP_OK);
     power_app = table;
     const rep_power_service_v1_t *p = power_app;
     assert(p->header.service == REP_SVC_POWER && p->header.major == 1 && p->header.struct_size == sizeof(*p));
+    assert(p->header.minor == 1);
     rep_handle_t *subs = abi4_data.power_subs;
+    if (power_plan == POWER_LEASE) {
+        return lease_start(id);
+    }
     if (power_plan == POWER_LIMIT) {
         roundie_elf_status_t before;
         roundie_elf_status(&before);
@@ -781,6 +880,14 @@ static int32_t power_start(uint32_t id)
 
 static int32_t power_event(uint32_t id, const rep_event_v4_t *event)
 {
+    if (power_plan == POWER_LEASE) {
+        if (event->service == REP_SVC_POWER) {
+            lease_event(id, event);
+        } else {
+            lease_run_action(id);
+        }
+        return REP_OK;
+    }
     if (event->service != REP_SVC_POWER) {
         return REP_OK; /* the suspend hook's timer */
     }
@@ -798,6 +905,80 @@ static int32_t power_event(uint32_t id, const rep_event_v4_t *event)
         power_subscribed++;
     }
     power_action = POWER_ACT_NONE;
+    return REP_OK;
+}
+
+/* Mode 8: an application of the display service (section 12.3) that uses
+ * only its table: arguments and geometry at start, events and state reads
+ * in on_event, closed subscription at stop. */
+static const rep_display_service_v1_t *display_app;
+static bool display_late; /* the state is known before on_start */
+static rep_event_v4_t display_events[8];
+static uint32_t display_event_count;
+static int32_t display_read_status;
+
+static int32_t display_start(uint32_t id)
+{
+    const void *table = NULL;
+    abi4_data.info.struct_size = sizeof(abi4_data.info);
+    assert(abi4_core->service_info(id, REP_SVC_DISPLAY, &abi4_data.info) == REP_OK);
+    assert(abi4_data.info.state == REP_SVC_PRESENT && abi4_data.info.major_max == 1);
+    assert(abi4_data.info.features[0] == (REP_DISPLAY_F_STATE | REP_DISPLAY_F_BRIGHTNESS));
+    assert(abi4_core->service_get(id, REP_SVC_DISPLAY, 1, 1, &table) == REP_ERR_UNSUPPORTED);
+    assert(abi4_core->service_get(id, REP_SVC_DISPLAY, 1, 0, &table) == REP_OK && table != NULL);
+    display_app = table;
+    const rep_display_service_v1_t *d = display_app;
+    assert(d->header.service == REP_SVC_DISPLAY && d->header.major == 1 && d->header.minor == 0);
+    assert(d->header.struct_size == sizeof(*d));
+    /* Geometry: the logical 360 x 360 round screen. */
+    rep_display_info_t *info = &abi4_data.display_info;
+    memset(info, 0xA5, sizeof(*info));
+    info->struct_size = sizeof(*info);
+    assert(d->describe(id, info) == REP_OK);
+    assert(info->width == 360 && info->height == 360 && info->shape == REP_DISPLAY_SHAPE_ROUND);
+    assert(info->visible_radius == 180 && info->safe_inset == 53 && info->reserved == 0);
+    assert(info->formats == REP_DISPLAY_FORMAT_RGB565 && info->flags == 0);
+    assert(d->describe(id + 1, info) == REP_ERR_INVALID);
+    assert(d->describe(id, NULL) == REP_ERR_INVALID);
+    info->struct_size = 8;
+    assert(d->describe(id, info) == REP_ERR_INVALID);
+    rep_display_state_t *state = &abi4_data.display_state;
+    memset(state, 0xA5, sizeof(*state));
+    state->struct_size = sizeof(*state);
+    if (!display_late) {
+        /* Before the GUI reports a state: unavailable, zeroed. */
+        assert(d->state(id, state) == REP_ERR_UNAVAILABLE);
+        assert(state->struct_size == sizeof(*state) && state->revision == 0 && state->state == REP_DISPLAY_OFF);
+        assert(state->brightness == 0 && state->flags == 0 && state->changed_us == 0);
+    } else {
+        assert(d->state(id, state) == REP_OK && state->revision != 0);
+    }
+    assert(d->state(id + 1, state) == REP_ERR_INVALID);
+    rep_handle_t *subs = abi4_data.display_subs;
+    subs[0] = 9;
+    assert(d->subscribe(id, 2, 0, &subs[0]) == REP_ERR_INVALID && subs[0] == 0);
+    assert(d->subscribe(id, REP_DISPLAY_TOPIC_STATE, 1, &subs[0]) == REP_ERR_INVALID && subs[0] == 0);
+    assert(d->subscribe(id, REP_DISPLAY_TOPIC_STATE, 0, NULL) == REP_ERR_INVALID);
+    assert(d->subscribe(id + 1, REP_DISPLAY_TOPIC_STATE, 0, &subs[0]) == REP_ERR_INVALID);
+    assert(d->subscribe(id, REP_DISPLAY_TOPIC_STATE, 0, (rep_handle_t *)(void *)((char *)abi4_data.words + 2)) ==
+           REP_ERR_INVALID);
+    assert(roundie_elf_sub_count(REP_SVC_DISPLAY, REP_DISPLAY_TOPIC_STATE) == 0);
+    assert(d->subscribe(id, REP_DISPLAY_TOPIC_STATE, 0, &subs[0]) == REP_OK && subs[0] != 0);
+    return REP_OK;
+}
+
+static int32_t display_event(uint32_t id, const rep_event_v4_t *event)
+{
+    if (event->service != REP_SVC_DISPLAY) {
+        return REP_OK;
+    }
+    assert(event->kind == REP_DISPLAY_EVENT_STATE && event->handle == abi4_data.display_subs[0]);
+    assert(event->payload_length == sizeof(rep_display_state_event_t));
+    assert(display_event_count < 8U);
+    display_events[display_event_count] = *event;
+    display_event_count++;
+    abi4_data.display_state.struct_size = sizeof(abi4_data.display_state);
+    display_read_status = display_app->state(id, &abi4_data.display_state);
     return REP_OK;
 }
 
@@ -899,6 +1080,9 @@ static int32_t abi4_start(const rep_context_v4_t *context)
     if (abi4_mode == 7) {
         return power_start(id);
     }
+    if (abi4_mode == 8) {
+        return display_start(id);
+    }
     if (abi4_mode == 4 || abi4_mode == 5) {
         for (uint32_t i = 0; i < ABI4_OPS; i++) {
             assert(roundie_elf_op_submit(id, ABI4_TEST_SERVICE, &abi4_data.ops[i], &abi4_data.tokens[i]) == REP_OK);
@@ -958,6 +1142,9 @@ static int32_t abi4_event(const rep_context_v4_t *context, const rep_event_v4_t 
     }
     if (abi4_mode == 7) {
         return power_event(context->instance, event);
+    }
+    if (abi4_mode == 8) {
+        return display_event(context->instance, event);
     }
     if (abi4_mode == 4 || abi4_mode == 5) {
         assert(event->kind == REP_EVENT_COMPLETED && event->service == ABI4_TEST_SERVICE);
@@ -1020,11 +1207,36 @@ static int32_t abi4_stop(const rep_context_v4_t *context)
         storage_teardown(id, false);
         return REP_OK;
     }
+    if (abi4_mode == 8) {
+        abi4_data.handle.struct_size = sizeof(abi4_data.handle);
+        assert(core->handle_status(id, abi4_data.display_subs[0], &abi4_data.handle) == REP_OK);
+        assert(abi4_data.handle.state == REP_HANDLE_CLOSED && abi4_data.handle.final_status == REP_ERR_STOPPING);
+        assert(display_app->subscribe(id, REP_DISPLAY_TOPIC_STATE, 0, &abi4_data.display_subs[1]) ==
+               REP_ERR_STOPPING);
+        assert(abi4_data.display_subs[1] == 0);
+        assert(roundie_elf_sub_count(REP_SVC_DISPLAY, REP_DISPLAY_TOPIC_STATE) == 0);
+        abi4_data.display_state.struct_size = sizeof(abi4_data.display_state);
+        display_read_status = display_app->state(id, &abi4_data.display_state);
+        return REP_OK;
+    }
     if (abi4_mode == 7) {
         /* Section 8.4: subscriptions closed with STOPPING, no new one; the
          * latest reading stays readable. */
         rep_handle_t *refused = &abi4_data.power_subs[REP4_SUB_SLOTS];
         if (power_plan == POWER_UNDECLARED) {
+            return REP_OK;
+        }
+        if (power_plan == POWER_LEASE) {
+            /* Section 8.4: the leases are closed, a new one is refused. */
+            abi4_data.handle.struct_size = sizeof(abi4_data.handle);
+            for (uint32_t i = 0; i < 2; i++) {
+                assert(core->handle_status(id, abi4_data.leases[i], &abi4_data.handle) == REP_OK);
+                assert(abi4_data.handle.state == REP_HANDLE_CLOSED);
+            }
+            assert(power_app->acquire_lease(id, REP_POWER_LEASE_KEEP_SCREEN_ON, 0, &abi4_data.leases[2]) ==
+                   REP_ERR_STOPPING);
+            assert(abi4_data.leases[2] == 0);
+            assert(power_app->renew_lease(id, abi4_data.leases[1]) == REP_ERR_STOPPING);
             return REP_OK;
         }
         abi4_data.handle.struct_size = sizeof(abi4_data.handle);
@@ -2444,6 +2656,9 @@ static void power_drive(void)
     }
 }
 
+static void abi4_lease_tests(const unsigned char *declared);
+static void abi4_display_tests(void);
+
 /* Section 12.10 through the manager: declaration, arguments, first event,
  * coalescing, dead band, close, late subscription, suspend, stop, limits. */
 static void abi4_power_tests(void)
@@ -2583,7 +2798,252 @@ static void abi4_power_tests(void)
     assert(result.resources_outstanding == power_outstanding + REP4_SUB_SLOTS); /* one closed, one reopened */
     control_step(ROUNDIE_ELF_UNLOAD);
     abi4_unloaded(generation);
+    abi4_lease_tests(declared);
     free(declared);
+    abi4_display_tests();
+}
+
+/* The timer fires and on_event runs the action. */
+static void lease_run(unsigned action)
+{
+    lease_action = action;
+    mock_clock += 200000;
+    power_drive();
+    assert(lease_action == LEASE_ACT_NONE);
+}
+
+static roundie_elf_power_effects_t lease_poll(uint8_t user_brightness)
+{
+    roundie_elf_power_effects_t effects;
+    memset(&effects, 0xA5, sizeof(effects));
+    roundie_elf_power4_poll(esp_timer_get_time(), user_brightness, &effects);
+    return effects;
+}
+
+/* The end delivered at `index`: on which lease, with what. */
+static void lease_check_end(uint32_t index, uint32_t kind, int32_t status, uint16_t reason)
+{
+    assert(index < lease_end_count);
+    const rep_event_v4_t *event = &lease_ends[index];
+    rep_power_lease_end_t payload;
+    memcpy(&payload, event->data, sizeof(payload));
+    assert(event->service == REP_SVC_POWER && event->handle == abi4_data.leases[kind - 1]);
+    assert(event->status == status && payload.kind == kind && payload.reason == reason && payload.reserved == 0);
+}
+
+/* Section 11 through the manager: arguments, release, user revocation and
+ * denial, a new instance, expiry, battery policy, suspend, stop. */
+static void abi4_lease_tests(const unsigned char *declared)
+{
+    power_reset(POWER_LEASE);
+    lease_end_count = 0;
+    abi4_load(7, declared, fixture_size);
+    uint32_t generation = status.instance;
+    assert(status.state == ROUNDIE_ELF_RUNNING);
+    roundie_elf_status_t result;
+    roundie_elf_status(&result);
+    uint32_t outstanding = result.resources_outstanding;
+    roundie_elf_power_effects_t effects = lease_poll(50);
+    assert(effects.keep_on && effects.brightness_set && effects.brightness == 70);
+
+    /* Closed by the application: no event, the next one granted at once. */
+    lease_run(LEASE_ACT_CLOSE_KEEP);
+    assert(lease_results[0] == REP_ERR_STALE && lease_results[1] == REP_OK);
+    roundie_elf_status(&result);
+    assert(result.resources_outstanding == outstanding);
+    effects = lease_poll(50);
+    assert(effects.keep_on && lease_end_count == 0);
+    /* Closed and nothing else: the GUI's next poll drops its effect. */
+    lease_run(LEASE_ACT_CLOSE_BRIGHT);
+    effects = lease_poll(50);
+    assert(effects.keep_on && !effects.brightness_set && lease_end_count == 0);
+    lease_run(LEASE_ACT_ACQUIRE);
+    assert(lease_results[0] == REP_ERR_BUSY && lease_results[1] == REP_OK);
+
+    /* The user turns the screen off: keep-on ends and is denied after. */
+    roundie_elf_power4_user(esp_timer_get_time(), ROUNDIE_ELF_USER_SCREEN_OFF);
+    power_drive();
+    assert(lease_end_count == 1);
+    lease_check_end(0, REP_POWER_LEASE_KEEP_SCREEN_ON, REP_ERR_UNAVAILABLE, REP_POWER_LEASE_USER);
+    effects = lease_poll(50);
+    assert(!effects.keep_on && effects.brightness_set && effects.brightness == 70);
+    lease_run(LEASE_ACT_ACQUIRE);
+    assert(lease_results[0] == REP_ERR_DENIED && lease_results[1] == REP_ERR_BUSY);
+    roundie_elf_status(&result);
+    assert(result.resources_outstanding == outstanding - 1);
+
+    /* The user changes the brightness: the brightness lease ends likewise. */
+    effects = lease_poll(60);
+    power_drive();
+    assert(lease_end_count == 2 && !effects.brightness_set);
+    lease_check_end(1, REP_POWER_LEASE_BRIGHTNESS, REP_ERR_UNAVAILABLE, REP_POWER_LEASE_USER);
+    lease_run(LEASE_ACT_ACQUIRE);
+    assert(lease_results[0] == REP_ERR_DENIED && lease_results[1] == REP_ERR_DENIED);
+    control_step(ROUNDIE_ELF_UNLOAD);
+    abi4_unloaded(generation);
+
+    /* A new instance is not denied (on_start acquires both). Renewed before
+     * the grant period ends; expired after it. */
+    power_reset(POWER_LEASE);
+    lease_end_count = 0;
+    abi4_load(7, declared, fixture_size);
+    generation = status.instance;
+    assert(status.state == ROUNDIE_ELF_RUNNING);
+    mock_clock += 100000000;
+    lease_run(LEASE_ACT_RENEW);
+    assert(lease_results[0] == REP_OK && lease_results[1] == REP_OK);
+    effects = lease_poll(60);
+    assert(effects.keep_on && effects.brightness == 70 && lease_end_count == 0);
+    mock_clock += (int64_t)REP_POWER_LEASE_GRANT_US;
+    effects = lease_poll(60);
+    power_drive();
+    assert(!effects.keep_on && !effects.brightness_set && lease_end_count == 2);
+    lease_check_end(0, REP_POWER_LEASE_KEEP_SCREEN_ON, REP_ERR_TIMEOUT, REP_POWER_LEASE_EXPIRED);
+    lease_check_end(1, REP_POWER_LEASE_BRIGHTNESS, REP_ERR_TIMEOUT, REP_POWER_LEASE_EXPIRED);
+
+    /* Low battery, not charging: keep-on ends, brightness held at the
+     * user's level; critical: everything ends and is refused. */
+    lease_run(LEASE_ACT_ACQUIRE);
+    assert(lease_results[0] == REP_OK && lease_results[1] == REP_OK);
+    roundie_elf_power_sample_t sample = power_sample(10, 3600, 1000);
+    roundie_elf_power4_update(&sample);
+    effects = lease_poll(60);
+    power_drive();
+    assert(!effects.keep_on && effects.brightness_set && effects.brightness == 60 && lease_end_count == 3);
+    lease_check_end(2, REP_POWER_LEASE_KEEP_SCREEN_ON, REP_ERR_UNAVAILABLE, REP_POWER_LEASE_BATTERY);
+    lease_run(LEASE_ACT_ACQUIRE);
+    assert(lease_results[0] == REP_ERR_UNAVAILABLE && lease_results[1] == REP_ERR_BUSY);
+    sample = power_sample(3, 3400, 2000);
+    roundie_elf_power4_update(&sample);
+    effects = lease_poll(60);
+    power_drive();
+    assert(!effects.brightness_set && lease_end_count == 4);
+    lease_check_end(3, REP_POWER_LEASE_BRIGHTNESS, REP_ERR_UNAVAILABLE, REP_POWER_LEASE_BATTERY);
+    lease_run(LEASE_ACT_ACQUIRE);
+    assert(lease_results[0] == REP_ERR_UNAVAILABLE && lease_results[1] == REP_ERR_UNAVAILABLE);
+    sample = power_sample(60, 3900, 3000);
+    roundie_elf_power4_update(&sample);
+
+    /* Suspend ends both; the ends arrive after resume. */
+    lease_run(LEASE_ACT_ACQUIRE);
+    assert(lease_results[0] == REP_OK && lease_results[1] == REP_OK);
+    control_step(ROUNDIE_ELF_SUSPEND);
+    effects = lease_poll(60);
+    assert(!effects.keep_on && !effects.brightness_set);
+    control_step(ROUNDIE_ELF_RESUME);
+    power_drive();
+    assert(lease_end_count == 6);
+    for (uint32_t i = 4; i < 6; i++) {
+        uint32_t kind = lease_ends[i].handle == abi4_data.leases[0] ? REP_POWER_LEASE_KEEP_SCREEN_ON
+                                                                   : REP_POWER_LEASE_BRIGHTNESS;
+        lease_check_end(i, kind, REP_ERR_UNAVAILABLE, REP_POWER_LEASE_SUSPENDED);
+    }
+
+    /* Stop: on_stop sees them closed, no end is delivered, nothing is left. */
+    lease_run(LEASE_ACT_ACQUIRE);
+    assert(lease_results[0] == REP_OK && lease_results[1] == REP_OK);
+    control_step(ROUNDIE_ELF_UNLOAD);
+    /* Ended at stop, not left for the GUI's next poll. */
+    assert(rep4_core_op_count(&core4) == 0);
+    abi4_unloaded(generation);
+    assert(lease_end_count == 6);
+    effects = lease_poll(60);
+    assert(!effects.keep_on && !effects.brightness_set);    puts("ABI4 power leases: arguments, release, user denial, expiry, battery, suspend, stop PASS; host only");
+}
+
+static rep_display_state_event_t display_payload(uint32_t index)
+{
+    rep_display_state_event_t payload;
+    assert(index < display_event_count);
+    memcpy(&payload, display_events[index].data, sizeof(payload));
+    return payload;
+}
+
+/* Section 12.3 through the manager: declaration, geometry, state before and
+ * after the first report, changes, coalescing, suspend, stop, late start. */
+static void abi4_display_tests(void)
+{
+    unsigned char *declared = malloc(fixture_size);
+    assert(declared != NULL);
+    memcpy(declared, fixture, fixture_size);
+    roundie_elf_info_t info;
+    char error[ROUNDIE_ELF_ERROR_SIZE];
+    assert(roundie_elf_validate(declared, fixture_size, &info, error));
+    size_t offset = info.manifest_offset + sizeof(rep4_manifest_header_t) + sizeof(rep4_service_decl_t);
+    rep4_service_decl_t declaration;
+    memcpy(&declaration, declared + offset, sizeof(declaration));
+    assert(declaration.service == REP_SVC_TIME);
+    declaration.service = REP_SVC_DISPLAY;
+    memcpy(declared + offset, &declaration, sizeof(declaration));
+
+    display_late = false;
+    display_event_count = 0;
+    abi4_load(8, declared, fixture_size);
+    uint32_t generation = status.instance;
+    assert(status.state == ROUNDIE_ELF_RUNNING);
+    power_drive();
+    assert(display_event_count == 0);
+
+    /* The first report reaches the subscription; state() agrees. */
+    uint64_t posted = (uint64_t)esp_timer_get_time();
+    roundie_elf_display4_set(true, 60, false, false);
+    power_drive();
+    assert(display_event_count == 1 && display_read_status == REP_OK);
+    rep_display_state_event_t payload = display_payload(0);
+    assert(payload.state == REP_DISPLAY_ON && payload.brightness == 60 && payload.flags == 0 && payload.reserved == 0);
+    assert(display_events[0].monotonic_us >= posted && (display_events[0].flags & REP_EVENT_F_COALESCED) == 0);
+    uint32_t revision = display_events[0].revision;
+    assert(abi4_data.display_state.revision == revision && abi4_data.display_state.state == REP_DISPLAY_ON);
+    assert(abi4_data.display_state.brightness == 60 && abi4_data.display_state.changed_us >= posted);
+
+    /* The same state again: no event. Leases' flags: an event. */
+    roundie_elf_display4_set(true, 60, false, false);
+    power_drive();
+    assert(display_event_count == 1);
+    roundie_elf_display4_set(true, 60, true, true);
+    power_drive();
+    assert(display_event_count == 2 && display_payload(1).flags == (REP_DISPLAY_KEPT_ON | REP_DISPLAY_LEASED_BRIGHTNESS));
+    assert(display_events[1].revision == revision + 1);
+
+    /* Two changes before a step: one coalesced event, the latest. Off
+     * reports no brightness. */
+    roundie_elf_display4_set(false, 60, false, false);
+    roundie_elf_display4_set(true, 80, false, false);
+    power_drive();
+    assert(display_event_count == 3 && (display_events[2].flags & REP_EVENT_F_COALESCED) != 0);
+    assert(display_payload(2).state == REP_DISPLAY_ON && display_payload(2).brightness == 80);
+    assert(display_events[2].revision == revision + 3);
+
+    /* Suspended: the latest waits and comes with F_GAP. */
+    control_step(ROUNDIE_ELF_SUSPEND);
+    roundie_elf_display4_set(false, 80, false, false);
+    power_drive();
+    assert(display_event_count == 3);
+    control_step(ROUNDIE_ELF_RESUME);
+    power_drive();
+    assert(display_event_count == 4 && (display_events[3].flags & REP_EVENT_F_GAP) != 0);
+    assert(display_payload(3).state == REP_DISPLAY_OFF && display_payload(3).brightness == 0);
+
+    /* Stop: on_stop sees it closed; state stays readable; nothing left. */
+    control_step(ROUNDIE_ELF_UNLOAD);
+    assert(display_read_status == REP_OK && abi4_data.display_state.state == REP_DISPLAY_OFF);
+    abi4_unloaded(generation);
+    roundie_elf_display4_set(true, 80, false, false);
+    power_drive();
+    assert(display_event_count == 4);
+
+    /* A later instance gets the current state at once. */
+    display_late = true;
+    display_event_count = 0;
+    abi4_load(8, declared, fixture_size);
+    generation = status.instance;
+    power_drive();
+    assert(display_event_count == 1 && display_payload(0).state == REP_DISPLAY_ON);
+    assert(display_payload(0).brightness == 80);
+    control_step(ROUNDIE_ELF_UNLOAD);
+    abi4_unloaded(generation);
+    free(declared);
+    puts("ABI4 display: geometry, state, events, coalescing, suspend, stop PASS; host only");
 }
 
 static void abi4_storage_tests(void)
@@ -2990,6 +3450,8 @@ int main(int argc, char **argv)
     validation_tests();
     roundie_elf_power4_configure(POWER_TEST_FEATURES);
     roundie_elf_power4_configure(REP_POWER_F_BATTERY); /* once only */
+    const roundie_elf_display_config_t display = {360, 360, true, false, true};
+    roundie_elf_display4_configure(&display);
     assert(!roundie_elf_prepare()); /* Default denied: Safe Mode/pending boot. */
     roundie_elf_set_allowed(true);
     roundie_elf_bind_executor((void *)1);

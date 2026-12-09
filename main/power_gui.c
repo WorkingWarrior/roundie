@@ -14,6 +14,7 @@
 #include "power_shared.h"
 #include "recovery_diagnostics.h"
 #include "roundie_app_ui.h"
+#include "roundie_elf_power.h"
 #include "roundie_platform.h"
 #include "roundie_power.h"
 #include "roundie_watchface.h"
@@ -48,6 +49,16 @@ static uint32_t shown_message;
 static int64_t last_touch_us;
 static lv_obj_t *alert_box;
 static uint32_t shown_alert;
+/* What the panel shows now: lit, at which percent (the user's level or an
+ * application's brightness lease, docs/device-services.md section 11). */
+static bool screen_lit;
+static uint8_t screen_brightness;
+static roundie_elf_power_effects_t lease_effects;
+
+static uint8_t wanted_brightness(void)
+{
+    return lease_effects.brightness_set ? lease_effects.brightness : *gui_brightness;
+}
 
 /* GUI task only. After the screen was off, the board restores the panel once no
  * transfer is in flight (some controllers stay blank on display-on alone), then
@@ -60,7 +71,8 @@ static void apply_screen(bool on)
     if (on) {
         error = roundie_board_display_power(gui_board, true);
         if (error == ESP_OK) {
-            error = roundie_board_backlight_set(gui_board, *gui_brightness);
+            screen_brightness = wanted_brightness();
+            error = roundie_board_backlight_set(gui_board, screen_brightness);
         }
     } else {
         restore_pending = false; /* a later screen-off wins over a pending wake */
@@ -75,7 +87,18 @@ static void apply_screen(bool on)
     roundie_lock(&roundie_power_shared.lock);
     roundie_pm_screen(&roundie_power_shared.pm, on, roundie_time_us());
     roundie_unlock(&roundie_power_shared.lock);
+    screen_lit = on;
+    roundie_elf_display4_set(screen_lit, screen_brightness, lease_effects.keep_on, lease_effects.brightness_set);
     roundie_watchface_gui_visible(on);
+}
+
+/* The user turned the screen off: an application's keep-on lease ends. */
+static void user_screen_off(void)
+{
+    roundie_elf_power4_user(roundie_time_us(), ROUNDIE_ELF_USER_SCREEN_OFF);
+    /* Ended now: the OFF state reported below must not still say KEPT_ON. */
+    lease_effects.keep_on = false;
+    roundie_power_screen_off(&policy);
 }
 
 static void close_menu(void)
@@ -153,7 +176,7 @@ void roundie_power_gui_screen_off(void)
 {
     if (gui_board != NULL) {
         close_menu();
-        roundie_power_screen_off(&policy);
+        user_screen_off();
     }
 }
 
@@ -174,7 +197,7 @@ static void menu_clicked(lv_event_t *event)
     }
     if (item == ITEM_SCREEN_OFF) {
         close_menu();
-        roundie_power_screen_off(&policy);
+        user_screen_off();
         return;
     }
     bool accepted = false;
@@ -237,6 +260,8 @@ void roundie_power_gui_bind(roundie_board_t *board, const uint8_t *brightness_pe
 {
     gui_board = board;
     gui_brightness = brightness_percent;
+    screen_lit = true; /* the board leaves the panel lit at the user's level */
+    screen_brightness = *brightness_percent;
     roundie_power_init(&policy, CONFIG_ROUNDIE_POWER_SCREEN_TIMEOUT_SECONDS * 1000U, now_us);
     roundie_lock(&roundie_power_shared.lock);
     roundie_pm_init(&roundie_power_shared.pm, now_us);
@@ -255,6 +280,7 @@ bool roundie_power_gui_touch(int64_t now_us, bool pressed)
     }
     if (pressed) {
         last_touch_us = now_us;
+        roundie_elf_power4_user(now_us, 0);
     }
     return roundie_power_touch(&policy, now_us, pressed);
 }
@@ -296,6 +322,8 @@ bool roundie_power_gui_poll(int64_t now_us, bool dma_idle, bool keep_display)
         ESP_LOGW(TAG, "%u sleep inhibitor(s) expired (leak)", (unsigned)expired);
     }
     keep_display = keep_display || (inhibited & ROUNDIE_POWER_INHIBIT_DISPLAY_AWAKE) != 0U;
+    roundie_elf_power4_poll(now_us, *gui_brightness, &lease_effects);
+    keep_display = keep_display || lease_effects.keep_on;
 
     if (phase == SLEEP_PARKED) {
         return false;
@@ -359,7 +387,7 @@ bool roundie_power_gui_poll(int64_t now_us, bool dma_idle, bool keep_display)
     }
 
     if (screen_request == SCREEN_REQUEST_OFF) {
-        roundie_power_screen_off(&policy);
+        user_screen_off(); /* RW1 SCREEN off: acts as the menu's Screen off */
     } else if (screen_request == SCREEN_REQUEST_ON) {
         roundie_power_screen_on(&policy, now_us);
     }
@@ -374,6 +402,7 @@ bool roundie_power_gui_poll(int64_t now_us, bool dma_idle, bool keep_display)
     } else if (action == ROUNDIE_POWER_TURN_SCREEN_ON) {
         restore_pending = true;
     } else if (action == ROUNDIE_POWER_TOGGLE_MENU) {
+        roundie_elf_power4_user(now_us, 0);
         if (menu != NULL) {
             close_menu();
         } else {
@@ -388,6 +417,15 @@ bool roundie_power_gui_poll(int64_t now_us, bool dma_idle, bool keep_display)
         shown_message = message_serial;
         lv_label_set_text(menu_title, message);
     }
+    /* A lease or a user change of brightness while lit. */
+    if (screen_lit && !restore_pending && wanted_brightness() != screen_brightness) {
+        screen_brightness = wanted_brightness();
+        esp_err_t error = roundie_board_backlight_set(gui_board, screen_brightness);
+        if (error != ESP_OK) {
+            ESP_LOGE(TAG, "Brightness %u%%: %s", (unsigned)screen_brightness, esp_err_to_name(error));
+        }
+    }
+    roundie_elf_display4_set(screen_lit, screen_brightness, lease_effects.keep_on, lease_effects.brightness_set);
     roundie_lock(&roundie_power_shared.lock);
     roundie_power_shared.state = policy.state;
     roundie_unlock(&roundie_power_shared.lock);

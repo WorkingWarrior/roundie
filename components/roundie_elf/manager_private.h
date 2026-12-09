@@ -46,6 +46,25 @@ void roundie_elf_storage4_slowest(roundie_elf_storage4_timing_t *out);
 #include "roundie_elf_power.h"
 #include "rep/rep4_power.h"
 extern const rep_power_service_v1_t roundie_elf_power4_table;
+/* Manager to power4: an ABI 4 instance begins; its leases end (suspend:
+ * REP_POWER_LEASE_SUSPENDED, after on_suspend; stop: _STOPPED, after the
+ * core closed its handles). Called outside the runtime lock. */
+void roundie_elf_power4_begin(uint32_t instance);
+void roundie_elf_power4_end(uint16_t reason);
+/* ABI 4 display service v1 (display4.c). */
+#include "rep/rep4_display.h"
+extern const rep_display_service_v1_t roundie_elf_display4_table;
+/* Once at boot, before any application: a configured service (power,
+ * display) joins the contracts this firmware offers. False when the table is
+ * full, the service is already there, or an application has run. */
+bool roundie_elf_service_add(uint16_t service, uint16_t minor, uint32_t features, const void *table);
+/* An operation still RUNNING: begun and neither finished, cancelled nor
+ * detached (its handle closed or the instance stopped). Any task. */
+bool roundie_elf_op_running(uint32_t token);
+/* REP_ERR_INVALID unless `instance` is the running caller, REP_ERR_STOPPING
+ * once it stops, else REP_OK: checked before a service's own policy, so a
+ * stopping instance is always told so. */
+int32_t roundie_elf_caller_check(uint32_t instance);
 /* Subscriptions (section 8.2) for services outside the manager. open: only
  * from the instance's callback; REP_ERR_STOPPING, REP_ERR_LIMIT as
  * rep4_core_sub_open. post: any task; posts to every open subscription of

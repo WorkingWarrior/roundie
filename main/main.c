@@ -177,6 +177,10 @@ static uint32_t power4_features(void)
     if ((senses & ROUNDIE_BOARD_BATTERY_CHARGE_DONE) != 0) {
         features |= REP_POWER_F_FULL;
     }
+#if CONFIG_ROUNDIE_POWER
+    /* Leases act through the power manager's GUI half (power_gui.c). */
+    features |= REP_POWER_F_LEASE_KEEP_SCREEN_ON | REP_POWER_F_LEASE_BRIGHTNESS;
+#endif
     return features;
 }
 
@@ -1351,6 +1355,14 @@ void app_main(void)
     roundie_board_battery_read(board, &initial_battery);
     roundie_elf_power4_configure(power4_features());
     power4_publish(&initial_battery);
+#if CONFIG_ROUNDIE_POWER
+    /* ABI 4 display service (section 12.3); power_gui.c reports its state. */
+    const roundie_elf_display_config_t display4 = {
+        CANVAS_WIDTH, CANVAS_HEIGHT, (ROUNDIE_BOARD_CAPABILITIES & ROUNDIE_BOARD_CAP_ROUND_DISPLAY) != 0,
+        (ROUNDIE_BOARD_CAPABILITIES & ROUNDIE_BOARD_CAP_EMISSIVE_DISPLAY) != 0, true,
+    };
+    roundie_elf_display4_configure(&display4);
+#endif
     ESP_LOGI(TAG, "RTC startup: %s, OS=%u, error=%s",
              sensor_state_name(initial_rtc.state), initial_rtc.oscillator_stopped,
              esp_err_to_name(initial_rtc.error));

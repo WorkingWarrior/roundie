@@ -1094,6 +1094,17 @@ bool roundie_elf_struct_output(uint32_t instance, void *pointer)
     return core4_caller(instance) && core4_struct_output(pointer);
 }
 
+int32_t roundie_elf_caller_check(uint32_t instance)
+{
+    if (!core4_caller(instance)) {
+        return REP_ERR_INVALID;
+    }
+    if (core4_stopping()) {
+        return REP_ERR_STOPPING;
+    }
+    return REP_OK;
+}
+
 int32_t roundie_elf_sub_open(uint32_t instance, uint16_t service, uint16_t topic, rep_handle_t *out)
 {
     *out = 0;
@@ -1240,6 +1251,14 @@ int32_t roundie_elf_op_finish(uint32_t token, int32_t result, uint32_t revision,
     return finished;
 }
 
+bool roundie_elf_op_running(uint32_t token)
+{
+    roundie_lock(&lock);
+    bool running = rep4_core_op_state(&core4, token) == REP4_OP_RUNNING;
+    roundie_unlock(&lock);
+    return running;
+}
+
 bool roundie_elf_op_register(uint16_t service, void (*released)(uint32_t token))
 {
     if (released == NULL) {
@@ -1295,24 +1314,30 @@ static const rep_core_v1_t core_v1 = {
 
 /* Contracts this firmware implements for ABI 4 (section 3.3). Entries after
  * SERVICES4_FIXED are configured once at boot, before any application, by
- * the board-specific code (roundie_elf_power4_configure); until then, and
- * with no features, they are left out. */
+ * the board-specific code (roundie_elf_power4_configure,
+ * roundie_elf_display4_configure); until then they are left out. */
 #define SERVICES4_FIXED 2U
-static rep4_service_t services4[] = {
+#define SERVICES4_MAX 4U
+static rep4_service_t services4[SERVICES4_MAX] = {
     {REP_SVC_CORE, 1, 0, REP_SVC_PRESENT, 0, 0, 0, {0, 0}, &core_v1},
     {REP_SVC_STORAGE, 1, 0, REP_SVC_PRESENT, 0, 0, 0, {0, 0}, &roundie_elf_storage4_table},
-    {0, 0, 0, 0, 0, 0, 0, {0, 0}, NULL}, /* power */
 };
 static uint32_t services4_count = SERVICES4_FIXED;
 
-void roundie_elf_power4_configure(uint32_t features)
+bool roundie_elf_service_add(uint16_t service, uint16_t minor, uint32_t features, const void *table)
 {
-    if (features == 0 || services4_count != SERVICES4_FIXED || core4_ready) {
-        return;
+    if (table == NULL || core4_ready || services4_count >= SERVICES4_MAX) {
+        return false;
     }
-    services4[services4_count] = (rep4_service_t){REP_SVC_POWER, 1, 0, REP_SVC_PRESENT, 0, 0, 0,
-                                                  {features, 0}, &roundie_elf_power4_table};
+    for (uint32_t i = 0; i < services4_count; i++) {
+        if (services4[i].service == service) {
+            return false;
+        }
+    }
+    services4[services4_count] = (rep4_service_t){service, 1, minor, REP_SVC_PRESENT, 0, 0, 0,
+                                                  {features, 0}, table};
     services4_count++;
+    return true;
 }
 
 /* Section 3.5: parses a .rep.abi record and checks its REQUIRED declarations
@@ -1557,6 +1582,7 @@ static bool stop_lifecycle(void)
             uint32_t closed = rep4_core_stop(&core4);
             roundie_unlock(&lock);
             status.resources_reclaimed += closed;
+            roundie_elf_power4_end(REP_POWER_LEASE_STOPPED);
             core4_released();
         }
         if (ui_owned) {
@@ -1935,6 +1961,8 @@ uint32_t roundie_elf_step(int64_t now_us)
         /* Already queued ordinary work is canceled, never replayed on resume. */
         clear_events();
         if (status.abi_version == REP4_ABI) {
+            /* Leases end (section 11.2): their completions wait like any. */
+            roundie_elf_power4_end(REP_POWER_LEASE_SUSPENDED);
             /* Stream events are dropped; completions and state are held. */
             roundie_lock(&lock);
             rep4_core_suspend(&core4);
@@ -2146,6 +2174,7 @@ bool roundie_elf_execute(const uint8_t *bytes, size_t size)
         roundie_lock(&lock);
         rep4_core_begin(&core4, status.instance, &manifest4);
         roundie_unlock(&lock);
+        roundie_elf_power4_begin(status.instance);
         callback_stack_top = (uintptr_t)__builtin_frame_address(0);
         callback_state(true);
         const rep_descriptor_v4_t *descriptor4 = entry_v4(&core_v1);

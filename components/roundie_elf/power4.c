@@ -7,12 +7,104 @@
  * hardware, and nothing here knows the board. */
 #include <string.h>
 #include "manager_private.h"
+#include "power4_lease.h"
 #include "power4_state.h"
 #include "rep4_struct.h"
 #include "rep/rep4_power.h"
 
 static roundie_lock_t power_lock = ROUNDIE_LOCK_INITIALIZER;
 static rep4_power_state_t power_state;
+static uint32_t power_features;
+static rep4_leases_t leases; /* minor 1, under power_lock */
+
+void roundie_elf_power4_configure(uint32_t features)
+{
+    if (features != 0 && roundie_elf_service_add(REP_SVC_POWER, 1, features, &roundie_elf_power4_table)) {
+        power_features = features;
+    }
+}
+
+static uint32_t battery_flags_locked(void)
+{
+    return power_state.available ? power_state.reported.flags : 0;
+}
+
+/* Under power_lock (lock order: power_lock, then the runtime lock): delivers
+ * the end of each lease in `ends` and frees its slot. A lease the instance
+ * already released (closed: DETACHED) or lost at stop is freed by the same
+ * finish, without an event. */
+static void end_leases_locked(const rep4_lease_end_t *ends, uint32_t count)
+{
+    for (uint32_t i = 0; i < count; i++) {
+        rep_power_lease_end_t payload;
+        rep4_lease_end_payload(ends[i].index, ends[i].reason, &payload);
+        uint32_t token = leases.leases[ends[i].index].token;
+        (void)roundie_elf_op_finish(token, ends[i].status, 0, &payload, sizeof(payload));
+        rep4_lease_clear(&leases, ends[i].index);
+    }
+}
+
+/* Under power_lock: frees the leases whose handle the application closed
+ * (the operation is no longer RUNNING), so a renewal of a closed handle is
+ * stale and a new acquisition is not refused as BUSY. */
+static void reap_released_locked(void)
+{
+    for (uint32_t i = 0; i < REP4_LEASE_KINDS; i++) {
+        uint32_t token = leases.leases[i].token;
+        if (token != 0 && !roundie_elf_op_running(token)) {
+            rep4_lease_end_t released = {i, REP_ERR_CANCELLED, REP_POWER_LEASE_STOPPED};
+            end_leases_locked(&released, 1);
+        }
+    }
+}
+
+void roundie_elf_power4_begin(uint32_t instance)
+{
+    roundie_lock(&power_lock);
+    rep4_lease_begin(&leases, instance);
+    roundie_unlock(&power_lock);
+}
+
+void roundie_elf_power4_end(uint16_t reason)
+{
+    rep4_lease_end_t ends[REP4_LEASE_KINDS];
+    int32_t status = reason == REP_POWER_LEASE_STOPPED ? REP_ERR_STOPPING : REP_ERR_UNAVAILABLE;
+    roundie_lock(&power_lock);
+    uint32_t count = rep4_lease_all(&leases, status, reason, ends);
+    end_leases_locked(ends, count);
+    roundie_unlock(&power_lock);
+}
+
+void roundie_elf_power4_poll(int64_t now_us, uint8_t user_brightness, roundie_elf_power_effects_t *out)
+{
+    rep4_lease_end_t ends[REP4_LEASE_KINDS];
+    roundie_lock(&power_lock);
+    uint32_t count = rep4_lease_user_brightness(&leases, user_brightness, ends);
+    end_leases_locked(ends, count);
+    reap_released_locked();
+    uint32_t flags = battery_flags_locked();
+    count = rep4_lease_due(&leases, now_us, flags, ends);
+    end_leases_locked(ends, count);
+    rep4_lease_effects_t effects;
+    rep4_lease_effects(&leases, flags, user_brightness, &effects);
+    roundie_unlock(&power_lock);
+    out->keep_on = effects.keep_on;
+    out->brightness_set = effects.brightness_set;
+    out->brightness = effects.brightness;
+}
+
+void roundie_elf_power4_user(int64_t now_us, uint32_t actions)
+{
+    rep4_lease_end_t ends[REP4_LEASE_KINDS];
+    roundie_lock(&power_lock);
+    rep4_lease_input(&leases, now_us);
+    uint32_t count = 0;
+    if ((actions & ROUNDIE_ELF_USER_SCREEN_OFF) != 0) {
+        count = rep4_lease_user(&leases, 1U << REP_POWER_LEASE_KEEP_SCREEN_ON, ends);
+    }
+    end_leases_locked(ends, count);
+    roundie_unlock(&power_lock);
+}
 
 void roundie_elf_power4_update(const roundie_elf_power_sample_t *sample)
 {
@@ -73,8 +165,57 @@ static int32_t power_subscribe(uint32_t instance, uint32_t topic, uint32_t flags
     return result;
 }
 
+static int32_t power_acquire_lease(uint32_t instance, uint32_t kind, uint32_t value, rep_handle_t *out)
+{
+    if (!roundie_elf_app_range(instance, out, sizeof(*out), true) || ((uintptr_t)out & 3U) != 0) {
+        return REP_ERR_INVALID;
+    }
+    *out = 0;
+    int32_t result = roundie_elf_caller_check(instance);
+    if (result != REP_OK) {
+        return result;
+    }
+    roundie_lock(&power_lock);
+    reap_released_locked();
+    result = rep4_lease_admit(&leases, instance, kind, value, power_features, battery_flags_locked());
+    rep_handle_t handle = 0;
+    uint32_t token = 0;
+    if (result == REP_OK) {
+        result = roundie_elf_op_submit(instance, REP_SVC_POWER, &handle, &token);
+    }
+    if (result == REP_OK) {
+        /* A lease runs until it ends: begun at once, finished by power4. */
+        bool detached = false;
+        result = roundie_elf_op_begin(token, &detached);
+        if (result == REP_OK) {
+            rep4_lease_grant(&leases, instance, kind, value, token, handle, roundie_time_us());
+        } else {
+            (void)roundie_elf_op_finish(token, REP_ERR_CANCELLED, 0, NULL, 0);
+            handle = 0;
+        }
+    }
+    roundie_unlock(&power_lock);
+    *out = handle;
+    return result;
+}
+
+static int32_t power_renew_lease(uint32_t instance, rep_handle_t lease)
+{
+    int32_t result = roundie_elf_caller_check(instance);
+    if (result != REP_OK) {
+        return result;
+    }
+    roundie_lock(&power_lock);
+    reap_released_locked();
+    result = rep4_lease_renew(&leases, instance, lease, roundie_time_us());
+    roundie_unlock(&power_lock);
+    return result;
+}
+
 const rep_power_service_v1_t roundie_elf_power4_table = {
-    {REP_SVC_POWER, 1, 0, sizeof(rep_power_service_v1_t), 0},
+    {REP_SVC_POWER, 1, 1, sizeof(rep_power_service_v1_t), 0},
     power_battery,
     power_subscribe,
+    power_acquire_lease,
+    power_renew_lease,
 };
