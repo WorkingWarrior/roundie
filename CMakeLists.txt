@@ -53,6 +53,12 @@ if(NOT DEFINED PROJECT_VER)
     set(PROJECT_VER "0.3.8")
 endif()
 project(${ROUNDIE_PROJECT_NAME})
+# ESP-IDF v6.1 leaves the project's own Kconfig files out of CMake's configure
+# dependencies (none is in build.ninja), so an incremental build kept an old
+# sdkconfig.h after an option was added and manager.c used its fallback.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${CMAKE_SOURCE_DIR}/main/Kconfig.projbuild"
+    "${CMAKE_SOURCE_DIR}/components/roundie_board/Kconfig")
 
 # LittleFS 1.22.2 otherwise converts a negative lfs_fs_size() result to a
 # successful full-disk report. Keep managed sources pristine and fail closed
