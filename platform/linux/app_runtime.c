@@ -270,6 +270,21 @@ bool roundie_packages_runtime_busy(void)
     return roundie_elf_busy();
 }
 
+/* The desktop has no BootGuard: an application fault ends the process and
+ * the next session only names the package (docs/safe-mode.md, "Application
+ * faults"). Nothing is blocked. */
+bool roundie_packages_blocked(const char *id)
+{
+    (void)id;
+    return false;
+}
+
+bool roundie_packages_unblock(const char *id)
+{
+    (void)id;
+    return true;
+}
+
 /* nftw passes no context: the walk of the calling thread. */
 static _Thread_local uint64_t storage_used;
 

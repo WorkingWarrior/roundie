@@ -86,6 +86,42 @@ HEALTH is read-only. It returns the STATUS fields and appends:
 It needs no FreeRTOS trace facility. Added in 0.3.55 for the M8.1 endurance
 runs.
 
+### Application faults
+
+**Architectural decision, 2026-12-09 (project owner):** a crash attributed to
+an application blocks that application instead of entering Safe Mode.
+Previously every abnormal reset after STABLE entered Safe Mode (`core`); on
+the 1.85B that happened after each of rep4-diag faults 2–4.
+
+- **Attribution.** `app_main` reads the RTC crash record before
+  `roundie_boot_begin`. A reset is an application fault when its class is
+  panic or watchdog, the record holds a fault with an application loaded,
+  and `roundie_elf_crash_classify` gives `app_code`, `app_callback` or
+  `app_stack_overflow`. `core`, `core_while_app_active`, `executor_core` and
+  `executor_stack_overflow` are not application faults.
+- **Which package.** The package BootGuard retained as loaded (`fault_app`,
+  set at launch, cleared at unload). With no package loaded the reset is a
+  core fault. Loading an application resets the crash record, so the record
+  cannot name an earlier application; a planned restart is never a fault.
+- **Effect.** No Safe Mode, no startup-failure count. Nothing launches a
+  package at boot, so this cannot loop. `persistence_init` writes the block
+  to NVS (`boot_guard` namespace, key `blk` + CRC-32 of the id in hex, a
+  versioned CRC-checked record holding the id). If that write fails the
+  device enters Safe Mode `core` as before.
+- **Enforcement.** `roundie_packages_launch` refuses a blocked package with
+  `launch-blocked-package`. An entry that cannot be read counts as a block and
+  is kept as found; without NVS every package counts as blocked (the device
+  is in Safe Mode then anyway).
+- **Unblock.** Installing a new version of the package or removing it erases
+  the entry. If the erase fails, install reports `install-unblock` (the new
+  version is committed but stays blocked) and removal reports
+  `remove-unblock`; removing again retries.
+- **Not covered.** A watchdog that resets without the panic handler (RTC or
+  interrupt watchdog) records no fault; the record of the current load then
+  holds none, so such a reset is treated as core.
+  Two ids with the same CRC-32 share a key; the entry belongs to the id it
+  names, so the second is not blocked.
+
 ### Boot history
 
 HISTORY is read-only. It returns a diagnostic ring of the last eight boots,

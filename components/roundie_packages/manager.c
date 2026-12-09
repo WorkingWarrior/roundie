@@ -495,6 +495,10 @@ done:
      * retry/explicit removal owns cleanup, not a boot repair operation. */
     cancel();
     esp_err_t scanned = roundie_packages_scan();
+    if (result == ESP_OK && !roundie_packages_unblock(metadata.id)) {
+        /* Committed, but still blocked: removal retries the unblock. */
+        return failed(ESP_FAIL, "install-unblock");
+    }
     return result != ESP_OK ? result : scanned;
 }
 
@@ -515,6 +519,9 @@ esp_err_t roundie_packages_launch(const char *id)
     }
     if (record.health != ROUNDIE_PACKAGE_OK) {
         return failed(ESP_ERR_INVALID_STATE, "launch-unhealthy-package");
+    }
+    if (roundie_packages_blocked(id)) {
+        return failed(ESP_ERR_INVALID_STATE, "launch-blocked-package");
     }
     char path[PATH_SIZE];
     path_for(path, id, record.slot == 0 ? "0.rpk" : "1.rpk");
@@ -555,6 +562,11 @@ esp_err_t roundie_packages_remove(const char *id)
     }
     status.removal_us = (uint32_t)(roundie_packages_clock() - started);
     status.error[0] = '\0';
+    if (!roundie_packages_unblock(id)) {
+        /* Removed; retrying the removal retries the unblock. */
+        roundie_packages_scan();
+        return failed(ESP_FAIL, "remove-unblock");
+    }
     return roundie_packages_scan();
 }
 

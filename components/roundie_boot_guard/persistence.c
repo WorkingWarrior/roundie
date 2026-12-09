@@ -1,6 +1,7 @@
 #include "roundie_boot_guard.h"
 
 #include <stddef.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "esp_system.h"
@@ -68,6 +69,82 @@ static void write_cause(uint32_t latch)
     }
 }
 
+/* Block of a package after an application fault (docs/safe-mode.md,
+ * "Application faults"): key "blk" + CRC-32 of the id, the id itself inside.
+ * Another id with the same key leaves the entry to the package it names. */
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    char id[ROUNDIE_BOOT_APP_ID];
+    uint32_t crc;
+} block_record_t;
+
+typedef enum {
+    BLOCK_ABSENT, /* no entry, or one naming another package */
+    BLOCK_PRESENT,
+    BLOCK_UNREADABLE,
+} block_state_t;
+
+static void block_key(const char *id, char key[16])
+{
+    snprintf(key, 16, "blk%08lx", (unsigned long)crc_bytes(id, strlen(id)));
+}
+
+static block_state_t block_read(const char *id, const char *key)
+{
+    block_record_t record = {0};
+    size_t size = sizeof(record);
+    esp_err_t error = nvs_get_blob(handle, key, &record, &size);
+    if (error == ESP_ERR_NVS_NOT_FOUND) {
+        return BLOCK_ABSENT;
+    }
+    if (error != ESP_OK || size != sizeof(record) || record.magic != UINT32_C(0x52424b31) ||
+        record.version != 1 || record.crc != crc_bytes(&record, offsetof(block_record_t, crc)) ||
+        memchr(record.id, '\0', sizeof(record.id)) == NULL) {
+        return BLOCK_UNREADABLE; /* kept as found */
+    }
+    return strcmp(record.id, id) == 0 ? BLOCK_PRESENT : BLOCK_ABSENT;
+}
+
+static bool block_write(const char *id)
+{
+    block_record_t record;
+    memset(&record, 0, sizeof(record));
+    record.magic = UINT32_C(0x52424b31);
+    record.version = 1;
+    memcpy(record.id, id, strlen(id) + 1);
+    record.crc = crc_bytes(&record, offsetof(block_record_t, crc));
+    char key[16];
+    block_key(id, key);
+    return nvs_set_blob(handle, key, &record, sizeof(record)) == ESP_OK && nvs_commit(handle) == ESP_OK;
+}
+
+bool roundie_boot_app_blocked(const char *id)
+{
+    if (!opened) {
+        return true;
+    }
+    char key[16];
+    block_key(id, key);
+    return block_read(id, key) != BLOCK_ABSENT;
+}
+
+bool roundie_boot_app_unblock(const char *id)
+{
+    if (!opened) {
+        return false;
+    }
+    char key[16];
+    block_key(id, key);
+    block_state_t state = block_read(id, key);
+    if (state == BLOCK_ABSENT) {
+        return true;
+    }
+    /* An unreadable entry under this package's key is replaced only by an
+     * erase the package's own install or removal asks for. */
+    return nvs_erase_key(handle, key) == ESP_OK && nvs_commit(handle) == ESP_OK;
+}
+
 static uint32_t crc(const latch_record_t *record)
 {
     const uint8_t *bytes = (const uint8_t *)record;
@@ -106,6 +183,13 @@ void roundie_boot_persistence_init(bool nvs_available)
         saved = ROUNDIE_SAFE_PERSISTENCE;
         roundie_boot_persistence_loaded(error == ESP_OK || error == ESP_ERR_NVS_INVALID_LENGTH ||
             error == ESP_ERR_NVS_TYPE_MISMATCH, ROUNDIE_SAFE_PERSISTENCE);
+    }
+    roundie_boot_status_t status;
+    roundie_boot_status(&status);
+    if (status.app_blocked && !block_write(status.fault_app)) {
+        /* An unrecorded block would let the package run again: recover as
+         * for any other runtime fault. */
+        roundie_boot_enter_safe(ROUNDIE_SAFE_CORE);
     }
 }
 

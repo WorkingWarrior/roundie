@@ -138,6 +138,16 @@ bool roundie_packages_allowed(void)
     return admission_conditions();
 }
 
+bool roundie_packages_blocked(const char *id)
+{
+    return roundie_boot_app_blocked(id);
+}
+
+bool roundie_packages_unblock(const char *id)
+{
+    return roundie_boot_app_unblock(id);
+}
+
 bool roundie_packages_runtime_busy(void)
 {
     return roundie_elf_busy() || staging_busy();

@@ -75,6 +75,21 @@ int injected_rename(const char *source, const char *destination)
 
 bool roundie_packages_allowed(void) { return allowed; }
 bool roundie_packages_runtime_busy(void) { return runtime_busy; }
+/* BootGuard's block of a package after an application fault. */
+static char blocked_id[64];
+static bool unblock_fails;
+bool roundie_packages_blocked(const char *id) { return strcmp(blocked_id, id) == 0; }
+bool roundie_packages_unblock(const char *id)
+{
+    if (strcmp(blocked_id, id) != 0) {
+        return true;
+    }
+    if (unblock_fails) {
+        return false;
+    }
+    blocked_id[0] = '\0';
+    return true;
+}
 bool roundie_packages_capacity(size_t *out) { *out = free_space; return true; }
 int64_t roundie_packages_clock(void) { return clock_us++; }
 void *roundie_packages_allocate(size_t size)
@@ -626,6 +641,31 @@ int main(int argc, char **argv)
     group("firmware rollback/incompatible ABI retained and reported");
     assert(roundie_packages_remove("org.roundie.hello") == ESP_OK);
     assert(status.count == 0 && allocations == 0 && !roundie_packages_busy());
+    fixture(argv[1]);
+    assert(stage() == ESP_OK && install() == ESP_OK);
+    strcpy(blocked_id, "org.roundie.hello");
+    unsigned launches = submissions;
+    assert(roundie_packages_launch("org.roundie.hello") == ESP_ERR_INVALID_STATE);
+    assert(strcmp(status.error, "launch-blocked-package") == 0 && submissions == launches && allocations == 0);
+    version(2);
+    unblock_fails = true;
+    assert(stage() == ESP_OK && install() == ESP_FAIL && strcmp(status.error, "install-unblock") == 0);
+    active_version(2); /* committed, still blocked */
+    assert(roundie_packages_launch("org.roundie.hello") == ESP_ERR_INVALID_STATE && submissions == launches);
+    unblock_fails = false;
+    version(3);
+    assert(stage() == ESP_OK && install() == ESP_OK && blocked_id[0] == '\0');
+    active_version(3);
+    assert(roundie_packages_launch("org.roundie.hello") == ESP_OK && submissions == launches + 1);
+    unload();
+    group("blocked package: launch refused, a new version unblocks it");
+    strcpy(blocked_id, "org.roundie.hello");
+    unblock_fails = true;
+    assert(roundie_packages_remove("org.roundie.hello") == ESP_FAIL && strcmp(status.error, "remove-unblock") == 0);
+    assert(status.count == 0);
+    unblock_fails = false;
+    assert(roundie_packages_remove("org.roundie.hello") == ESP_OK && blocked_id[0] == '\0' && status.count == 0);
+    group("removal unblocks; a failed unblock is retried by removing again");
     fixture(argv[1]);
     for (unsigned i = 0; i < ROUNDIE_PACKAGES_MAX; i++) {
         char id[64];

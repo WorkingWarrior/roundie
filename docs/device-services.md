@@ -671,6 +671,15 @@ wired yet (PENDING: needs the main integration and a Flash-idle signal).
   stopwatch scenarios).
 - System state that must survive a fault (deadlines, §12.11) is kept outside
   the instance (RTC no-init memory with CRC or NVS).
+- **Architectural decision (2026-12-09, by the project owner):** a fault the
+  crash record attributes to the application (origin `app_code`,
+  `app_callback` or `app_stack_overflow`) after a panic or watchdog reset
+  does not enter Safe Mode. The device starts normally and that package is
+  blocked: its launches are refused (`launch-blocked-package`) until a new
+  version is installed or the package is removed. Every other abnormal reset
+  after the stable stage still enters Safe Mode (`core`). Details, the stale
+  record guard and the fallbacks: [safe-mode.md](safe-mode.md), "Application
+  faults". The desktop has no BootGuard and blocks nothing.
 
 ## 9. Events and backpressure
 

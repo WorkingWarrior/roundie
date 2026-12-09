@@ -69,8 +69,69 @@ esp_err_t nvs_open(const char *name, unsigned mode, nvs_handle_t *handle)
     *handle = 1;
     return nvs_ok ? ESP_OK : ESP_FAIL;
 }
+/* Package blocks after an application fault: "blk" keys. */
+static struct {
+    char key[16];
+    uint8_t data[96];
+    size_t size;
+} blocks[4];
+static bool block_write_ok = true;
+static unsigned block_writes;
+
+static uint32_t key_crc(const char *text)
+{
+    uint32_t value = UINT32_MAX;
+    for (size_t i = 0; text[i] != '\0'; i++) {
+        value ^= (uint8_t)text[i];
+        for (unsigned bit = 0; bit < 8; bit++) {
+            value = (value >> 1) ^ (UINT32_C(0xedb88320) & (0U - (value & 1U)));
+        }
+    }
+    return ~value;
+}
+
+static int block_slot(const char *key, bool create)
+{
+    for (int i = 0; i < 4; i++) {
+        if (blocks[i].size != 0 && strcmp(blocks[i].key, key) == 0) {
+            return i;
+        }
+    }
+    for (int i = 0; create && i < 4; i++) {
+        if (blocks[i].size == 0) {
+            strcpy(blocks[i].key, key);
+            return i;
+        }
+    }
+    return -1;
+}
+
+esp_err_t nvs_erase_key(nvs_handle_t handle, const char *key)
+{
+    assert(handle == 1 && strncmp(key, "blk", 3) == 0);
+    int slot = block_slot(key, false);
+    if (slot < 0) {
+        return ESP_ERR_NVS_NOT_FOUND;
+    }
+    blocks[slot].size = 0;
+    return ESP_OK;
+}
+
 esp_err_t nvs_get_blob(nvs_handle_t handle, const char *key, void *data, size_t *size)
 {
+    if (strncmp(key, "blk", 3) == 0) {
+        assert(handle == 1 && strlen(key) == 11);
+        int slot = block_slot(key, false);
+        if (slot < 0) {
+            return ESP_ERR_NVS_NOT_FOUND;
+        }
+        if (*size < blocks[slot].size) {
+            return ESP_ERR_NVS_INVALID_LENGTH;
+        }
+        memcpy(data, blocks[slot].data, blocks[slot].size);
+        *size = blocks[slot].size;
+        return ESP_OK;
+    }
     if (strcmp(key, "crash") == 0) {
         assert(handle == 1 && *size <= sizeof(crash_blob));
         if (crash_size == 0) {
@@ -104,6 +165,18 @@ esp_err_t nvs_get_blob(nvs_handle_t handle, const char *key, void *data, size_t 
 }
 esp_err_t nvs_set_blob(nvs_handle_t handle, const char *key, const void *data, size_t size)
 {
+    if (strncmp(key, "blk", 3) == 0) {
+        assert(handle == 1 && size <= sizeof(blocks[0].data) && !cause_pending);
+        block_writes++;
+        if (!block_write_ok) {
+            return ESP_ERR_NVS_NOT_ENOUGH_SPACE;
+        }
+        int slot = block_slot(key, true);
+        assert(slot >= 0);
+        memcpy(blocks[slot].data, data, size);
+        blocks[slot].size = size;
+        return ESP_OK;
+    }
     if (strcmp(key, "crash") == 0) {
         assert(handle == 1 && size <= sizeof(crash_blob));
         crash_writes++;
@@ -225,9 +298,15 @@ static roundie_boot_status_t status(void)
     roundie_boot_status(&result);
     return result;
 }
+static void start_with(roundie_reset_class_t reset, bool app_fault)
+{
+    roundie_boot_begin(reset, image, app_fault);
+    roundie_boot_diag_begin(reset == ROUNDIE_RESET_POWER ? ESP_RST_POWERON : ESP_RST_SW, image);
+    roundie_boot_persistence_init(nvs_ok);
+}
 static void start(roundie_reset_class_t reset)
 {
-    roundie_boot_begin(reset, image);
+    roundie_boot_begin(reset, image, false);
     roundie_boot_diag_begin(reset == ROUNDIE_RESET_POWER ? ESP_RST_POWERON : ESP_RST_SW, image);
     roundie_boot_persistence_init(nvs_ok);
 }
@@ -243,6 +322,9 @@ static void fresh(void)
     elf_allowed = true;
     finish_during_poll = false;
     memset(blob, 0, sizeof(blob));
+    memset(blocks, 0, sizeof(blocks));
+    block_write_ok = true;
+    block_writes = 0;
     start(ROUNDIE_RESET_POWER);
     ota = (roundie_ota_status_t){.initialized = true, .boot_checked = true, .boot_passed = true};
     ota.running.state = ESP_OTA_IMG_VALID;
@@ -263,6 +345,79 @@ static bool command(const char *operation, bool discard)
     snprintf(line, sizeof(line), "!RS1 1234abcd %s", operation);
     roundie_recovery_command(line, discard);
     return strstr(response, "!RS1 1234abcd 0 ") != NULL;
+}
+
+static void application_faults(void)
+{
+    /* An application fault (crash origin app_*) after STABLE or during
+     * startup: that package is blocked, the device starts normally. */
+    const roundie_reset_class_t app_faults[] = {ROUNDIE_RESET_PANIC, ROUNDIE_RESET_WATCHDOG};
+    for (size_t i = 0; i < 2; i++) {
+        for (unsigned settled = 0; settled < 2; settled++) {
+            fresh();
+            if (settled) {
+                stable();
+            }
+            roundie_boot_app_loaded("org.roundie.fault");
+            start_with(app_faults[i], true);
+            assert(!status().safe && status().app_blocked && status().failures == 0);
+            assert(strcmp(status().fault_app, "org.roundie.fault") == 0 && block_writes == 1);
+            assert(roundie_boot_persistence_sync() && writes == 0);
+            assert(roundie_boot_app_blocked("org.roundie.fault") && !roundie_boot_app_blocked("org.roundie.other"));
+            /* The block is durable: a power cycle keeps it. */
+            start(ROUNDIE_RESET_POWER);
+            assert(!status().safe && !status().app_blocked && roundie_boot_app_blocked("org.roundie.fault"));
+            assert(roundie_boot_app_unblock("org.roundie.other") && roundie_boot_app_blocked("org.roundie.fault"));
+            assert(roundie_boot_app_unblock("org.roundie.fault") && !roundie_boot_app_blocked("org.roundie.fault"));
+        }
+    }
+    /* Not attributed to the package, or nothing loaded: Safe Mode (core). */
+    fresh();
+    stable();
+    roundie_boot_app_loaded("org.roundie.fault");
+    start_with(ROUNDIE_RESET_PANIC, false);
+    assert(status().safe && status().reason == ROUNDIE_SAFE_CORE && !status().app_blocked && block_writes == 0);
+    fresh();
+    stable();
+    start_with(ROUNDIE_RESET_PANIC, true);
+    assert(status().safe && status().reason == ROUNDIE_SAFE_CORE && !status().app_blocked && block_writes == 0);
+    /* A planned restart is no fault, whatever the stale crash record says. */
+    fresh();
+    stable();
+    roundie_boot_app_loaded("org.roundie.fault");
+    roundie_boot_planned_restart();
+    start_with(ROUNDIE_RESET_SOFTWARE, true);
+    assert(!status().safe && !status().app_blocked && block_writes == 0);
+    /* The package that ran last is the one blocked; unloading clears it. */
+    fresh();
+    stable();
+    roundie_boot_app_loaded("org.roundie.fault");
+    roundie_boot_app_loaded("");
+    start_with(ROUNDIE_RESET_WATCHDOG, true);
+    assert(status().safe && status().reason == ROUNDIE_SAFE_CORE && block_writes == 0);
+    /* A block that cannot be recorded falls back to Safe Mode (core). */
+    fresh();
+    stable();
+    roundie_boot_app_loaded("org.roundie.fault");
+    block_write_ok = false;
+    start_with(ROUNDIE_RESET_PANIC, true);
+    assert(status().safe && status().reason == ROUNDIE_SAFE_CORE && block_writes == 1);
+    assert(roundie_boot_persistence_sync() && writes == 1 && !roundie_boot_app_blocked("org.roundie.fault"));
+    /* An unreadable block entry still blocks (kept as found) until the
+     * package's install or removal erases it. */
+    fresh();
+    char key[16];
+    snprintf(key, sizeof(key), "blk%08lx", (unsigned long)key_crc("org.roundie.fault"));
+    int slot = block_slot(key, true);
+    memset(blocks[slot].data, 0x5a, 8);
+    blocks[slot].size = 8;
+    assert(roundie_boot_app_blocked("org.roundie.fault"));
+    assert(roundie_boot_app_unblock("org.roundie.fault") && !roundie_boot_app_blocked("org.roundie.fault"));
+    /* Without NVS every package counts as blocked; the device is in Safe Mode. */
+    fresh();
+    nvs_ok = false;
+    start(ROUNDIE_RESET_POWER);
+    assert(status().safe && roundie_boot_app_blocked("org.roundie.fault") && !roundie_boot_app_unblock("org.roundie.fault"));
 }
 
 int main(void)
@@ -670,6 +825,7 @@ int main(void)
         raw_reset = (esp_reset_reason_t)reason;
         assert(roundie_boot_reset_class() <= ROUNDIE_RESET_EXTERNAL);
     }
+    application_faults();
     printf("latch trace: %s\n", latch_trace);
     puts("BootGuard engine, actual NVS backend and RS1 controller PASS (mocked IDF, no hardware)");
     return 0;

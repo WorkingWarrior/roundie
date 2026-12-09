@@ -73,7 +73,7 @@ static void enter_safe(roundie_safe_reason_t reason)
     }
 }
 
-void roundie_boot_begin(roundie_reset_class_t reset, const uint8_t image[32])
+void roundie_boot_begin(roundie_reset_class_t reset, const uint8_t image[32], bool app_fault)
 {
     bool retained_reset = reset != ROUNDIE_RESET_POWER && reset != ROUNDIE_RESET_BROWNOUT;
     bool valid = retained_reset && retained.magic == UINT32_C(0x52424731) &&
@@ -101,6 +101,12 @@ void roundie_boot_begin(roundie_reset_class_t reset, const uint8_t image[32])
         if (abnormal && current.safe) {
             /* Even a late fault in recovery must not retry optional GUI. */
             current.skip_gui = true;
+        } else if (abnormal && app_fault && current.fault_app[0] != '\0') {
+            /* The crash record places the fault in the loaded package's code:
+             * block that package and start normally. Nothing starts a package
+             * at boot, so this cannot loop; persistence_init records the
+             * block or falls back to Safe Mode. */
+            current.app_blocked = true;
         } else if (abnormal && retained.stage == ROUNDIE_BOOT_STABLE) {
             /* This is a core runtime failure, not an incomplete startup.
              * Recover conservatively on the next boot instead of allowing

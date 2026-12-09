@@ -44,6 +44,10 @@ typedef struct {
     /* Package loaded when the previous session failed. Names what was loaded,
      * not the cause: the failure may be in the system instead. */
     char fault_app[ROUNDIE_BOOT_APP_ID];
+    /* The crash record attributed the failure to fault_app's code: that
+     * package is blocked instead of entering Safe Mode (docs/safe-mode.md,
+     * "Application faults"). */
+    bool app_blocked;
 } roundie_boot_status_t;
 
 #define ROUNDIE_BOOT_FAILURE_LIMIT 3U
@@ -53,8 +57,10 @@ typedef struct {
 #define ROUNDIE_BOOT_STABILITY_US (INT64_C(1000000) * CONFIG_ROUNDIE_BOOT_STABILITY_SECONDS)
 
 /* begin is exclusive early boot, before NVS, storage or board initialization.
- * No state from another ELF identity is interpreted as a failed boot. */
-void roundie_boot_begin(roundie_reset_class_t reset, const uint8_t image[32]);
+ * No state from another ELF identity is interpreted as a failed boot.
+ * app_fault: this reset's crash record has an application origin (app_code,
+ * app_callback or app_stack_overflow); the caller classifies the record. */
+void roundie_boot_begin(roundie_reset_class_t reset, const uint8_t image[32], bool app_fault);
 void roundie_boot_persistence_loaded(bool available, roundie_safe_reason_t latch);
 void roundie_boot_status(roundie_boot_status_t *out);
 void roundie_boot_enter_safe(roundie_safe_reason_t reason);
@@ -72,8 +78,15 @@ bool roundie_boot_fault_arm(void);
 bool roundie_boot_fault_step(bool confirmed_valid);
 const char *roundie_boot_reason_name(uint32_t reason);
 
-/* Thin IDF backend. No erase fallback; writes only when latch changes. */
+/* Thin IDF backend. No erase fallback; writes only when latch changes.
+ * init also records the block of an attributed application fault; if it
+ * cannot, the device enters Safe Mode (core) instead. */
 void roundie_boot_persistence_init(bool nvs_available);
+/* Packages blocked after an application fault, one NVS entry each. blocked
+ * answers true also when the entry cannot be read; unblock (after the
+ * package is installed again or removed) is false if the entry stays. */
+bool roundie_boot_app_blocked(const char *id);
+bool roundie_boot_app_unblock(const char *id);
 bool roundie_boot_persistence_sync(void);
 roundie_reset_class_t roundie_boot_reset_class(void);
 

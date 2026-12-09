@@ -1163,11 +1163,24 @@ static void headless_recovery(void)
 void app_main(void)
 {
     const esp_app_desc_t *description = esp_app_get_description();
-    roundie_boot_begin(roundie_boot_reset_class(), description->app_elf_sha256);
-    roundie_boot_diag_begin(esp_reset_reason(), description->app_elf_sha256);
     roundie_elf_crash_boot();
     roundie_elf_crash_report_t crash;
-    if (roundie_elf_crash_last(&crash) && crash.fault) {
+    const bool crash_recorded = roundie_elf_crash_last(&crash) && crash.fault;
+    /* A panic or watchdog reset whose crash record places the fault in the
+     * loaded application blocks that package instead of entering Safe Mode
+     * (docs/safe-mode.md, "Application faults"). Loading an application
+     * clears the record, so it cannot name an earlier one. */
+    const roundie_reset_class_t reset_class = roundie_boot_reset_class();
+    bool app_fault = false;
+    if (crash_recorded && crash.loaded &&
+        (reset_class == ROUNDIE_RESET_PANIC || reset_class == ROUNDIE_RESET_WATCHDOG)) {
+        const roundie_elf_crash_origin_t origin = roundie_elf_crash_classify(&crash);
+        app_fault = origin == ROUNDIE_ELF_ORIGIN_APP_CODE || origin == ROUNDIE_ELF_ORIGIN_APP_CALLBACK ||
+            origin == ROUNDIE_ELF_ORIGIN_APP_STACK_OVERFLOW;
+    }
+    roundie_boot_begin(reset_class, description->app_elf_sha256, app_fault);
+    roundie_boot_diag_begin(esp_reset_reason(), description->app_elf_sha256);
+    if (crash_recorded) {
         uint32_t elf_pc = 0;
         int section = crash.loaded ? roundie_elf_crash_locate(&crash.context, crash.details.pc, &elf_pc) : -1;
         ESP_LOGW(TAG, "Previous panic: pc=0x%08" PRIx32 " cause=%" PRIu32 " vaddr=0x%08" PRIx32
@@ -1199,6 +1212,9 @@ void app_main(void)
         roundie_boot_reason_name(boot.reason), boot.trial, (unsigned long)boot.fault_remaining);
     if (boot.fault_app[0] != '\0') {
         ESP_LOGW(TAG, "Previous session failed with package %s loaded", boot.fault_app);
+    }
+    if (boot.app_blocked && !boot.safe) {
+        ESP_LOGW(TAG, "Package %s faulted and is blocked until it is updated or removed", boot.fault_app);
     }
     /* One-shot request, read and cleared here so any failure returns to normal
      * mode. Only a planned software restart outside Safe Mode starts it. */
