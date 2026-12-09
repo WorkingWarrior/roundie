@@ -42,7 +42,10 @@ DIAG ready: ...                    reclaim phase armed; the host drives the rest
 ```
 
 The phases run in this order: start (discovery, limits, allocations, heap
-quota), timing, oneshot, quota, storage, flood, then reclaim. In the reclaim
+quota), timing, oneshot, quota, storage, flood, then reclaim. The storage phase
+first removes the files an earlier run may have left (application files
+persist; a run stopped midway leaves them) and reports their number as
+`leftovers`. In the reclaim
 phase the application deliberately leaves allocations, timers and a storage
 write open. Its `stop` callback leaves them open as well.
 
@@ -52,7 +55,7 @@ These results come from the test
 `test_desktop.DesktopRunTests.test_rep4_diagnostics_pass_and_reclaim`, run
 under ASan/UBSan with real time:
 
-- 31 PASS, 0 FAIL;
+- 33 PASS, 0 FAIL;
 - after 5 SUSPEND/RESUME cycles, STOP and UNLOAD:
   - `alloc=0`;
   - `acquired = released + reclaimed`, with reclaimed > 0;
@@ -67,11 +70,176 @@ Measurements from one run on an otherwise idle desktop (not a reference):
 | Storage round trip | 5–10 ms |
 | Flood (3 timers at 50 ms, 25 ms busy callbacks) | 79 events carried 118 expirations of about 120 periods; 39 updates coalesced, 0 dropped |
 
-Before commit `9af66f3` the same flood delivered 78 of about 120 periods. The
-third timer starved. The check `flood-every-period-counted` fails on the old
-queue.
+Flood checks (since 2026-12-09):
 
-## Device procedure (PENDING: not run on hardware)
+- `flood-every-period-counted`: for each flood timer, the expirations
+  delivered equal the periods that ended by the post time of its last
+  delivery, within the uncertainty of its start (the two clock readings
+  around `timer_start`). Periods still pending when the flood ends are neither
+  delivered nor expected. The previous check allowed two periods per timer at
+  the end; on the 1.85B a timer waits longer than that under the flood (see
+  below), so it failed without any period being lost.
+- `flood-no-starvation`: every flood timer has a delivery in the second half
+  of the flood. Section 9.3 bounds how long a state record waits; it does not
+  promise an equal share, and on the desktop one of three timers receives 8 of
+  78 deliveries (`least_deliveries` in `DIAG flood`).
+
+Before commit `9af66f3` the flood starved the third timer. With that commit's
+aging disabled (mutation of `rep4_events.c`), `flood-delivered` and
+`flood-no-starvation` fail on the desktop.
+
+## Serial port: log and tools together
+
+The tools open the board's USB port exclusively, and the board writes its log
+(with the `rep_app` lines) and the protocol replies to the same port.
+`tools/roundie_serial_hub.py` owns the port, logs every line with host time
+stamps and offers the port to the tools through a pseudo-terminal:
+
+```sh
+python3 tools/roundie_serial_hub.py --port /dev/serial/by-id/usb-Espressif_..._<MAC>-if00 \
+    --link /tmp/roundie.tty --log device.log &
+python3 tools/roundie_elf.py --port /tmp/roundie.tty status
+```
+
+It opens the port without resetting the board, reopens it after a restart
+or panic and keeps the panic output in the log. One tool at a time uses the
+link. Verified on the 1.85B on 2026-12-09: OTA uploads, package installs and
+every step below ran through it with the log captured.
+
+## Unattended runner
+
+`tools/hardware_validation/run_rep4_diag.py` runs steps 2–7 through the hub
+and writes a JSON report:
+
+```sh
+python3 tools/hardware_validation/run_rep4_diag.py --port /tmp/roundie.tty --log device.log \
+    --elf-dir build/rep4-diag --report rep4.json            # diag, early, ack, fault
+```
+
+- `diag`: steps 2–6, `--cycles` times.
+- `early`: STOP and UNLOAD at a random time within `--early-window` seconds
+  of the launch, so that timers, storage operations or the flood are in
+  flight.
+- `ack`: T_ack (§8.4 step 6). `RE1 HOLD <instance> <ms>`, a command of
+  development images only, takes a system hold that a timer releases after
+  `<ms>`; no service takes holds yet. A hold shorter than the remaining
+  T_ack makes the unload wait, a longer one ends in UNLOAD_BLOCKED until the
+  late release. The status reply carries `"ack": [holds, unload_blocked,
+  ack_wait_us, ack_wait_max_us]`.
+- `fault`: step 7.
+
+## Results on the Waveshare ESP32-S3-Touch-LCD-1.85B (2026-12-09)
+
+Board: USB serial `28:84:85:87:98:7C`, RTC present (1.85B). Firmware: `rep`
+variant, built from `eabi` with the changes of the same day (0.3.101-eabi to
+0.3.104-eabi, installed by OTA; no erase, the 7 installed packages and the
+settings kept). The final run used 0.3.104-eabi and the 33-check
+application: 8 STOPs at 7–11 s to leave files behind, then 10 diagnostic
+cycles, 10 early STOPs, 6 T_ack holds and the 6 fault builds (51 PASS; the 3
+failures are the Safe Mode question below). Earlier runs on 0.3.102 and
+0.3.103 gave the same measurements. Raw logs and JSON reports were kept outside the repository.
+
+| Step | Result |
+|---|---|
+| 1 Baseline | PASS; log captured through the serial hub |
+| 2 Install, launch | PASS; RPK2 install 3.6–4.0 s |
+| 3 Summary | PASS: `pass=33 fail=0` on 10 of 10 launches (after the fixes below); the first launch removed 8 files left by stopped runs |
+| 4 SUSPEND/RESUME ×5 | PASS on 10 of 10; ticks rise across the cycles |
+| 5 Stop, unload | PASS on 10 of 10: UNLOADED, acquired 73 = released 64 + reclaimed 9, `alloc=0` |
+| 6 Repeat ×10 | PASS: the memory snapshots after each unload are identical to the byte |
+| Early STOP/UNLOAD | PASS on 51 of 51 (0.3–12 s, 5.5–11 s, 7–8 s and 7–11 s windows; storage operations open in the storage phase, the flood running); everything reclaimed, `alloc=0`, STOP + UNLOAD ≤ 0.21 s |
+| T_ack | PASS on 6 of 6 (holds of 20 ms to 3 s), below |
+| 7 Faults | 1, 5, 6 PASS; 2, 3, 4 restart and name the application, but the board then starts in Safe Mode (below) |
+
+Measurements (10 launches unless stated; minimum / median / maximum):
+
+| Measurement | Value |
+|---|---|
+| Timer intervals at the 50 ms minimum period | 49.976–49.990 ms minimum, 50.001–50.008 ms maximum |
+| Timer delivery latency when idle | 71–73 µs |
+| Storage operation round trip (LittleFS, `io_worker`) | 0.43–9.95 ms minimum, 331–410 ms maximum per launch |
+| Flood (3 timers at 50 ms, 25 ms busy callbacks) | 49 events, 109 expirations, 13 coalesced, 0 dropped, 24 events/s, latency ≤ 40.07 ms, least-served timer 5 deliveries |
+| Callback maximum (flood) | 25.05 ms; `over_budget` 0 |
+| ELF load (relocation) | 9.4–9.8 ms; unload 0.52 ms |
+| `init` / `suspend` / `resume` / `stop` | 48–54 µs / 75–77 µs / 89–90 µs / 145–200 µs |
+| STOP + UNLOAD seen from the host | 0.04 s; up to 0.21 s with storage operations open |
+| T_ack wait (hold released after the unload began) | 70.0, 150.0 ms (plain unload); 220.0, 970.0, 2970.0 ms (UNLOAD_BLOCKED, then completed) |
+| Internal RAM free / largest block, loaded and after unload | 116387 / 43008 B (0.3.102), 111547 / 38912 B (0.3.103), 111675 / 38912 B (0.3.104), unchanged through every cycle |
+| PSRAM free | 7038308 B before load, 7028060 B loaded (10 KiB image), restored after unload |
+| OTA image upload | 1.23 MB through the hub |
+
+Executor throughput under the flood is 24 deliveries/s on the board against 39
+on the desktop: each delivery takes about 41 ms for a 25 ms callback.
+Hypothesis, not measured separately: when a batch has used its budget the
+executor yields with `vTaskDelay(1)` (`executor.c`), which at
+`CONFIG_FREERTOS_HZ=100` lasts up to 10 ms plus the wait for the tick.
+
+The 4.8 KB difference in free internal RAM between the 0.3.102 and 0.3.103
+images was not analyzed; within each boot it did not change.
+
+### Defects found on the board and fixed
+
+1. **`log` waited for the UART** (section 11 "Blocking" of
+   docs/device-services.md). The first launch measured a 240 ms `start`
+   callback: each `rep_app` line took about 10 ms on UART0 at 115200 baud, the
+   primary console. `roundie_elf.py` then refused every SUSPEND as an
+   over-budget application. The log functions now queue the line
+   (`log_ring.c`, 32 lines) and `io_worker` writes it. Afterwards the longest
+   callback is the flood's 25 ms and `over_budget` stays 0. Host tests:
+   `test_rep4_units.test_log_ring`, and `test_elf` checks that no line is
+   written during the callback (fails on the old code).
+2. **`flood-every-period-counted` failed** with 109 of about 120 periods.
+   No period was lost: the check assumed at most two periods pending per timer
+   at the end. Replaced by the exact per-timer count above.
+3. **`roundie_elf.py` refused the UNLOAD_BLOCKED state** (12) as a malformed
+   reply, so the quarantine could not be observed. Fixed, with a
+   `test_roundie_elf` case that fails on the old code.
+4. **The diagnostic application assumed empty storage.** The first launch on
+   0.3.104 failed `storage-write` with `REP_ERR_LIMIT` (and the read and
+   remove after it): an earlier run stopped in the quota step had left its 16
+   quota files, which fill the 16-file quota. The runtime was right; the
+   application now removes leftovers first (`storage-prepare`). The desktop
+   test `test_rep4_diagnostics_clear_files_left_by_a_stopped_run` starts with
+   16 such files and fails on the old application.
+
+### Faults (step 7)
+
+| Build | Observed |
+|---|---|
+| 1 | PASS: `Callback exceeded` 300 ms, `over_budget=1`, RUNNING, then a clean unload |
+| 2 | Task watchdog after 10 s; crash record `origin app_code`, PC in `on_event`, ELF digest of `rep4_fault2.app.elf` |
+| 3 | `StoreProhibited` at address 0; `origin app_code`, PC in `on_event`, digest matches |
+| 4 | Executor stack monitor; `origin app_stack_overflow`, `recurse` on the stack, digest matches |
+| 5 | PASS: `callback-start-or-policy`, UNLOADED, 3 acquired = 3 released, no restart |
+| 6 | PASS: every misuse refused, no restart |
+
+`tools/roundie_crash.py` symbolized all three records from the
+`*.app.debug.elf` files. `roundie_safe.py cause` names
+`fault_app org.roundie.rep4fault`.
+
+**Open: Safe Mode after an application fault.** After faults 2, 3 and 4 the
+board starts in Safe Mode with reason `core`, latch 5, once per fault, not
+in a loop; `roundie_safe.py reboot` returns to a normal start. This is the
+current BootGuard rule: any abnormal reset after the stable stage enters
+Safe Mode (`boot_guard.c`, "recover conservatively"). The table's expectation
+"normal boot" for fault 2 contradicts it, and §8.5 does not decide it. Either
+the expectation changes or BootGuard treats a crash attributed to an
+application (`fault_app`, crash `origin app_*`) differently, for example by
+refusing that application's next launch instead of entering Safe Mode. That
+is an architectural decision, not taken here.
+
+**Open: core panic on 0.3.99.** On arrival (before this run) the board was in
+Safe Mode after a `LoadProhibited` at address 0x1C (NULL + 28), PC
+0x42049F0B, after about 5.45 days of uptime (Safe Mode reason `core`). The ELF of that image no longer exists, so the PC could not be
+symbolized and the cause is unknown. The panic did not recur during this run.
+Keep the `build-*` ELF of every image installed on a board for long runs.
+
+## Results on the Waveshare ESP32-S3-Touch-AMOLED-1.75C
+
+BLOCKED: no 1.75C board is available. Nothing was run and nothing is
+inferred from the 1.85B.
+
+## Device procedure
 
 Run the procedure on each board: Waveshare ESP32-S3-Touch-LCD-1.85B and
 ESP32-S3-Touch-AMOLED-1.75C.
@@ -90,8 +258,7 @@ operation is involved.
    Also capture the device log, which carries the `rep_app` lines, through the
    console of the same USB port.
 
-   PENDING: confirm on the board how to capture the log while the tools use
-   the port.
+   Capture it with `tools/roundie_serial_hub.py` (above).
 2. **Install and launch.**
 
    ```sh
@@ -105,7 +272,7 @@ operation is involved.
 
    **Accept:**
    - `DIAG summary pass=N fail=0`;
-   - `flood-every-period-counted PASS`.
+   - `flood-every-period-counted PASS` and `flood-no-starvation PASS`.
 
    **Record:**
    - the `DIAG timing`, `DIAG flood` and storage lines;
@@ -150,7 +317,7 @@ operation is involved.
    | 1 | One callback over the budget | Warning `Callback exceeded`, `over_budget` set; the instance keeps running and unloads cleanly |
    | 2 | Endless loop in a callback | Task watchdog restart (10 s); a crash record names the application; normal boot, no Safe Mode loop |
    | 3 | Store to NULL | Panic and restart; crash record with `origin` in the application and the ELF digest |
-   | 4 | Unbounded recursion | Stack-guard fault and restart; crash record `origin executor_stack_overflow` |
+   | 4 | Unbounded recursion | Stack-guard fault and restart; crash record `origin app_stack_overflow` (the limit was crossed in application code, docs/crash-diagnostics.md; corrected 2026-12-09 from `executor_stack_overflow` after the 1.85B run) |
    | 5 | `start` returns an error | `error="callback-start-or-policy"`; unload with everything reclaimed; no restart |
    | 6 | Invalid arguments and forged handles | Every misuse refused (`DIAG ... PASS` lines); no restart |
 
