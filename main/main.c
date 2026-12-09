@@ -34,6 +34,7 @@
 #include "ota_diagnostics.h"
 #include "recovery_diagnostics.h"
 #include "app_runtime.h"
+#include "roundie_elf.h"
 #include "roundie_elf_power.h"
 #include "roundie_elf_motion.h"
 #include "roundie_elf_audio.h"
@@ -259,12 +260,12 @@ static void motion4_start(roundie_board_t *board)
     if ((ROUNDIE_BOARD_CAPABILITIES & ROUNDIE_BOARD_CAP_MOTION) == 0 || !roundie_board_motion_limits(board, &limits)) {
         return;
     }
-    /* On the executor's core (1, EXECUTOR_CORE in roundie_elf
-     * idf/executor_stack.c): woken from the other core, the executor ran
+    /* On the executor's core: woken from the other core, the executor ran
      * 3.4 ms (mean) after the post; from this core 0.15 ms (1.85B,
-     * docs/device-services.md section 12.9). The stack used 1328 bytes
-     * with a log call. */
-    if (xTaskCreatePinnedToCore(motion_sampler, "motion", 2560, board, 4, &motion_task, 1) != pdPASS) {
+     * docs/device-services.md section 12.9; the cause is a separate,
+     * open audit). The stack used 1328 bytes with a log call. */
+    if (xTaskCreatePinnedToCore(motion_sampler, "motion", 2560, board, 4, &motion_task, ROUNDIE_ELF_EXECUTOR_CORE) !=
+        pdPASS) {
         ESP_LOGE(TAG, "Motion sampler creation failed; the motion service stays absent");
         return;
     }

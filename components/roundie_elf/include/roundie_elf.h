@@ -16,6 +16,10 @@ typedef enum {
 } roundie_elf_state_t;
 
 #define ROUNDIE_ELF_EVENT_CAPACITY 8U
+/* The core the Application Executor is pinned to (firmware-internal, not
+ * part of the application ABI). Producers that post to the executor at a
+ * high rate may pin themselves here (docs/device-services.md section 12.9). */
+#define ROUNDIE_ELF_EXECUTOR_CORE 1
 typedef enum {
     ROUNDIE_ELF_SUSPEND = 1, ROUNDIE_ELF_RESUME, ROUNDIE_ELF_STOP, ROUNDIE_ELF_UNLOAD,
 } roundie_elf_control_t;

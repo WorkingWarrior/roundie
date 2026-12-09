@@ -46,13 +46,14 @@
 #include "soc/interrupts.h"
 #include "soc/soc.h"
 #include "xtensa_context.h"
+#include "roundie_elf.h"
 #include "roundie_elf_crash.h"
 #include "sdkconfig.h"
 
 #define GUARD_BYTES ((uint32_t)CONFIG_MMU_PAGE_SIZE)
 #define STACK_BYTES 65536U
 #define RED_ZONE_BYTES 40960U
-#define EXECUTOR_CORE 1
+#define EXECUTOR_CORE ROUNDIE_ELF_EXECUTOR_CORE
 #define EXECUTOR_PRIORITY 2
 
 _Static_assert(GUARD_BYTES == 65536U, "the guard is one 64 KiB MMU page");
