@@ -137,6 +137,18 @@ python3 tools/hardware_validation/run_rep4_diag.py --port /tmp/roundie.tty --log
   `fail` and `done=1` for the current instance, and compares the reading with
   `roundie_gauge.py battery` (voltage ±60 mV, percent ±2, charging and
   presence equal). The result never depends on a log line.
+- `display`: the display service and power leases (docs/device-services.md
+  §11.3 and §12.3), application `rep4_display`
+  (`examples/rep4_diag_elf/display.c`), run `--cycles` times on a lit screen.
+  It checks the geometry and the state, takes a brightness and a keep-on
+  lease, follows their effect in the state events, releases the brightness
+  lease and waits. The runner then turns the screen off and on as the user
+  would (`roundie_power.py screen-off`/`screen-on`), which must end the
+  keep-on lease with `USER`, report OFF without `KEPT_ON` and refuse a new
+  keep-on (`DENIED`). The application writes `display.txt`; the runner reads
+  it with `RE1 APPDATA` and compares the recorded user level with
+  `roundie_power.py status` before and after. The log line "ready for
+  screen-off" only times the runner's action; no result depends on it.
 
 ## Results on the Waveshare ESP32-S3-Touch-LCD-1.85B (2026-12-09)
 

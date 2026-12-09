@@ -957,7 +957,7 @@ system's choice (PENDING per service: E6 for frames).
 | `media` | no application buffers |
 | `motion` | `read_batch` copies from the system ring |
 
-## 11. Power leases (SPECIFIED; thresholds PENDING)
+## 11. Power leases (IMPLEMENTED in `power` 1.1 for keep-on and brightness; thresholds PENDING)
 
 ### 11.1 Kinds
 
@@ -993,6 +993,37 @@ own duration; applications never lease for them.
 - SUSPEND and STOP end leases (§8.2).
 - Implementation needs an application owner kind in PowerManager inhibitors
   and a renewal call (V12); `release_owner` exists.
+
+### 11.3 Implementation (`power` minor 1, 2026-12-09)
+
+Decision: leases are core operations (§8.2.1) owned by the power service, not
+PowerManager inhibitors. The handle is the lease; `handle_close` releases it
+without an event; any other end is one guaranteed terminal `COMPLETED` with
+`rep_power_lease_end_t{kind, reason}` (status `TIMEOUT` for expiry,
+`UNAVAILABLE` for a revocation). At STOP the handle is closed with the others
+and the system frees the lease. This reuses the core's ownership, generation
+and reclaim checks, so no new ABI 4 foundation mechanism was needed.
+
+- Logic (`power4_lease.c`, host-testable): one slot per kind, the instance,
+  grant 120 s, cap 10 min since the last user input, admission (`DENIED`
+  after a user revocation of the kind, `UNAVAILABLE` on CRITICAL and for
+  keep-on on LOW without charging, `BUSY` for a second lease of a kind) and
+  the effect (keep-on; brightness = request, held at most at the user's level
+  on LOW).
+- Who ends a lease:
+  - the GUI task's power poll (`power_gui.c`, every iteration): expiry,
+    battery, a user brightness change, leases the application released;
+  - the user's screen-off (menu, RW1 `SCREEN OFF`): keep-on, `USER`;
+  - the manager: SUSPEND (`SUSPENDED`) and STOP.
+- `acquire_lease` and `renew_lease` check the caller first (a foreign
+  instance gets `INVALID`, a stopping one `STOPPING`), then free leases the
+  application already closed, so a renewal of a closed handle is `STALE` and
+  a new acquisition is not `BUSY` until the next poll.
+- The effect is applied only by the GUI task, which owns the backlight; it
+  reports the applied state to `display` (§12.3). The user's brightness is
+  never changed by a lease.
+- Values (grant, cap, LOW and CRITICAL thresholds) are placeholders until E0
+  measures current draw; `SLEEP_INHIBIT` is not offered (no automatic sleep).
 
 ## 12. Service catalog
 
@@ -1109,6 +1140,70 @@ running while the screen is off (V11 context) and should lower their rates.
 Brightness and keep-on are `power` leases, not `display` calls (one lease
 mechanism).
 
+**Status: display 1.0 IMPLEMENTED** (EXPERIMENTAL; `include/rep/rep4_display.h`,
+`components/roundie_elf/display4.c`, `display4_state.c`).
+
+- `describe(out)`: logical width and height, shape (`ROUND`), visible
+  radius, the inset of the largest centred square inside the circle, formats
+  (`RGB565`) and flags (`EMISSIVE` from the board capability
+  `ROUNDIE_BOARD_CAP_EMISSIVE_DISPLAY`: 1.75C AMOLED yes, 1.85B LCD no). The
+  application never learns the panel, its controller or its native
+  resolution: 1.75C reports the logical 360 × 360 it is scaled to.
+- `state(out)`: `ON`/`OFF`, the applied brightness, flags `KEPT_ON` and
+  `LEASED_BRIGHTNESS` (a lease is in effect), and the time of the last
+  change. `REP_ERR_UNAVAILABLE` before the GUI reported a first state.
+  `DIMMED` is defined but not reported: the power policy has no dim step.
+- `subscribe(REP_DISPLAY_TOPIC_STATE)`: the core subscription mechanism
+  (§12.10): the current state at once, then each change, coalesced, `GAP`
+  after a suspension.
+- Source (decision): the GUI task reports the state it applied to the panel
+  (`roundie_elf_display4_set`) at the end of each power poll; an event is
+  posted only on a change. No new task, timer or panel access. Lock order:
+  the display lock, then the runtime lock.
+- Features: `STATE`, and `BRIGHTNESS` when the board has a brightness control
+  (both boards).
+- Tests (host): `tests/test_rep4_lease.c` (admission, grant, renewal up to
+  the cap, user, battery, effects, the geometry of round and rectangular
+  screens, the first report; C11 and C2x, ASan/UBSan); `tests/test_elf.c`
+  through the manager (power lease plan: release, expiry, user screen-off and
+  brightness, LOW and CRITICAL, suspend, stop with no operation left; display
+  mode 8: describe, state, arguments, first event, coalescing, GAP, stop, a
+  late instance). Mutation: 54 mutants of `power4_lease.c`,
+  `display4_state.c`, `power4.c`, `display4.c` and the caller check in
+  `manager.c`; 53 killed, 1 equivalent (the token test in renew: a cleared
+  slot also has handle 0, which is checked). T1–T3 cover `rep4_display.h`
+  and the power minor 1 fields.
+- Board (1.85B, `0.3.115-eabi`, 2026-12-09): `run_rep4_diag.py --only
+  display --cycles 3`, 7/7 PASS; the application `rep4_display`
+  (`examples/rep4_diag_elf/display.c`, public SDK only) writes
+  `display.txt`, read with `RE1 APPDATA`. Per cycle 71 checks, 0 failures:
+  geometry 360 × 360, round, radius 180, inset 53, not emissive; a brightness
+  and a keep-on lease shown in the state 6.7–8.8 ms after acquisition (next
+  GUI poll); release of the brightness lease shown 9.3–9.4 ms later; the
+  runner's screen-off (as a user) ends keep-on with `UNAVAILABLE`/`USER`, the
+  OFF state is reported without `KEPT_ON`, a new keep-on is `DENIED`; after
+  screen-on the level is the user's (60 %, equal to `roundie_power.py
+  status` before and after). `state()` 5.4–5.5 µs, `renew_lease` 5.8–6.2 µs
+  per call; STOP + UNLOAD 36 ms, acquired = released + reclaimed, nothing
+  outstanding.
+- Found on the board (0.3.114): the OFF state after a user screen-off was
+  still reported with `KEPT_ON`, because the effects of the GUI poll were
+  updated only at its next iteration. The screen-off path now clears
+  keep-on before reporting (`power_gui.c`); the host lease tests had not
+  covered the GUI side.
+- Cost (measured, temporary instrumentation in a build not committed,
+  2000 GUI iterations): the power poll plus the display report take 17.4–
+  17.6 µs on average (max 23 µs) without a lease and 20.5–25.6 µs (max 45 µs)
+  with one. Executor flood and timer figures unchanged against 0.3.113
+  (flood 40.06 ms, timer at most 71 µs, 13 coalesced, 0 dropped). Internal
+  heap free before launch 109999 B against 110191 B (−192 B: lease slots,
+  display state, the service entry); the largest block is unchanged.
+- Energy: a brightness lease changes the backlight only within the user's
+  level on LOW battery; keep-on postpones the timeout at most 10 min after
+  the last input. Current draw: **PENDING** (battery-only run).
+- 1.75C: **BLOCKED** (no board); the emissive flag and the scaled geometry
+  are host-tested only.
+
 ### 12.4 `input`
 
 Raw pointer events inside the application's view or a canvas, in logical
@@ -1178,8 +1273,10 @@ subscription (system or application) is active.
 and charge completion (`F_FULL`). Change events with hysteresis. Leases per
 §11.
 
-**Status: power 1.0 IMPLEMENTED** (EXPERIMENTAL; `include/rep/rep4_power.h`,
-`components/roundie_elf/power4.c`, `power4_state.c`). Leases are a later minor.
+**Status: power 1.1 IMPLEMENTED** (EXPERIMENTAL; `include/rep/rep4_power.h`,
+`components/roundie_elf/power4.c`, `power4_state.c`). Minor 1 adds the
+keep-on and brightness leases (§11.3, `power4_lease.c`); the table reports
+minor 1, and `service_get(POWER, 1, 2)` is `UNSUPPORTED`.
 
 - Table: `battery(out)` returns a copy of the latest sample and never touches
   the hardware; `subscribe(REP_POWER_TOPIC_BATTERY, 0, &handle)` delivers
@@ -1449,16 +1546,16 @@ app + EXIT during a request (detached), storage write + USB storage mode
 
 | # | Test | Kind | Status |
 |---|---|---|---|
-| T1 | Layout of every data struct identical on xtensa-esp32s3 (gcc), riscv32 ilp32 and ilp32f (gcc), x86-64 and i386 (gcc), AArch64, Armv7E-M and RV32 (clang); native tables match per pointer width | compile-only, `tests/abi4/check_abi4_layout.py` | **VERIFIED** for `include/rep/rep4.h`, `include/rep/rep4_storage.h` and `include/rep/rep4_power.h` (8/8 targets; a mutation with a misplaced `uint64_t` fails on all targets; a wrong golden offset of the storage table, or of `rep_power_battery_t.sampled_us`, fails on all 8) |
+| T1 | Layout of every data struct identical on xtensa-esp32s3 (gcc), riscv32 ilp32 and ilp32f (gcc), x86-64 and i386 (gcc), AArch64, Armv7E-M and RV32 (clang); native tables match per pointer width | compile-only, `tests/abi4/check_abi4_layout.py` | **VERIFIED** for `include/rep/rep4.h`, `include/rep/rep4_storage.h`, `include/rep/rep4_power.h` (minor 1) and `include/rep/rep4_display.h` (8/8 targets; a mutation with a misplaced `uint64_t` fails on all targets; a wrong golden offset of the storage table, of `rep_power_battery_t.sampled_us`, or of `rep_display_state_t.flags`, fails on all 8) |
 | T2 | Header matrix C11/C17/C23, C++17/C++20 with gcc, clang, g++, clang++, `-Wall -Wextra -pedantic -Werror` | compile-only, same script | **VERIFIED** for `include/rep/rep4.h`, `rep4_storage.h` and `rep4_power.h` (10/10; the service headers included first, so each compiles on its own); `REP4_MANIFEST` emits byte-identical `.rep.abi` from C11/C23 and C++17/C++20 on Xtensa and host compilers; a C++ application built with `sdk/cmake/Rep4App.cmake` is accepted as ABI 4 with 0 imports (`sdk_cpp_app`, which caught the hidden entry point fixed in `fcea665`) |
-| T3 | Every public ABI 4 header added to T1/T2, with a golden layout manifest diffed in CI | compile-only | **VERIFIED** for the three public ABI 4 headers, `rep4.h`, `rep4_storage.h` and `rep4_power.h` (golden `EXPECTED_DATA` and pointer-width table offsets in `check_abi4_layout.py`, run by `tests/test_abi4_layout.py`; the storage completion and table, and the power reading, event and table were added 2026-12-09). A later service header joins the probe and the golden manifest in the commit that adds it |
+| T3 | Every public ABI 4 header added to T1/T2, with a golden layout manifest diffed in CI | compile-only | **VERIFIED** for the four public ABI 4 headers, `rep4.h`, `rep4_storage.h`, `rep4_power.h` and `rep4_display.h` (golden `EXPECTED_DATA` and pointer-width table offsets in `check_abi4_layout.py`, run by `tests/test_abi4_layout.py`; the storage completion and table, and the power reading, event and table, the lease end and the display info, state, event and table were added 2026-12-09). A later service header joins the probe and the golden manifest in the commit that adds it |
 | T4 | Struct extension: smaller, larger (zero tail), larger (non-zero tail), non-zero reserved, unknown input flags | host unit test | **VERIFIED** for the size rules (`tests/test_rep4_struct.c`, `rep4_struct.c`); reserved fields and input flags are per-call checks, with the core v1 runtime |
 | T5 | Loader: ABI 4 ELF with any undefined symbol refused; ABI 4 metadata refused by firmware without ABI 4 (not routed to v3); v1–v3 example apps unchanged | host + target | **VERIFIED on host and by target compilation** (`tests/test_abi4_loader.py`, `tests/test_rep4_manifest.c`): `examples/rep4_probe_elf` built with Xtensa GCC 15.2.0 is accepted with 0 imports and `__udivdi3` linked in; variants with a firmware import, an ABI 3 table import, ABI 5 metadata and a manifest without core are refused, by the Xtensa and the x86-64 validator; the validator of `dce62ad` refuses the probe (`ABI-metadata`); v1–v3 host suites unchanged. The manager now loads ABI 4 through the core v1 runtime (`tests/test_elf.c`, `abi4_runtime_tests`, with the probe's real manifest and a patched REQUIRED declaration). The diagnostic application `examples/rep4_diag_elf` (public SDK only, docs/rep4-diag.md) builds for Xtensa with 0 imports (7 ELFs) and passes all 33 checks on the desktop (`test_rep4_diagnostics_pass_and_reclaim`, ASan/UBSan) and on the 1.85B (10 of 10 launches on 0.3.104, 2026-12-09, docs/rep4-diag.md). 1.75C: BLOCKED, no board. Running v1–v3 examples on the boards: PENDING (F7) |
 | T6 | Handles: stale after close, after revoke, after instance restart; forged values; idempotent release; generation retirement | host unit test | **VERIFIED** for the handle table (`tests/test_rep4_handles.c`: every single-bit forgery, 2·10⁶ random values, a full 2²⁰-generation cycle without a repeat, then retirement) |
 | T7 | Teardown order and linearization: completion vs STOP race, cancel vs complete, revoke during a callback, detached write finishing after unload | host (fake workers) + target | PARTIAL: the §8.4 order for core resources is VERIFIED on host (`tests/test_elf.c`: handles closed with `REP_ERR_STOPPING` before `on_stop`, no new resource in `on_stop`, `on_destroy` after a failed `init`, SDK memory reclaimed, the table refusing the unloaded instance, mutation-checked). Operations (§8.2.1) and step 6 VERIFIED on host with fake workers (`tests/test_rep4_core.c`: cancel vs complete, close vs complete, completion before and after STOP, detached completion after the next instance began, suspend holding a completion, admission limits; `tests/test_elf.c`: results freed exactly once by the worker or the release hook, T_ack wait, UNLOAD_BLOCKED quarantine and late release, 300 rounds of a worker thread against delivery, STOP and unload; mutation-checked). The storage service (§12.12) adds a real worker on its own thread: copies freed exactly once, detached jobs refused and freed after STOP, 200 stop races (host); a read is DONE before its completion is published, so result() and a close right after delivery neither fail nor leak the job slot (deterministic interleaving in `tests/test_elf.c`, fails on the previous order; `c4ab620`). End to end on the desktop: the diagnostic application leaves allocations, timers and a storage write open; after 5 SUSPEND/RESUME cycles, STOP and UNLOAD, acquired = released + reclaimed, no allocation remains and RESOURCES equals the pre-START report. On the 1.85B (2026-12-09): 10 launches with 5 SUSPEND/RESUME cycles each and 51 STOP/UNLOAD at random times, many with 5–7 storage operations open; every time acquired = released + reclaimed, `alloc=0` and the memory snapshots after unload identical. Pending: revoke during a callback; 1.75C BLOCKED (no board). Detached operations (§8.3, 2026-12-09): the contradiction found in the review is resolved by implementing them. Host: writes accepted before STOP run after it, a write cancelled before STOP does not, a queued read is dropped; `write`/`remove` from `on_stop` and `on_destroy` run after unload from the system's copies and the next instance, queued behind them, reads the saved state; `op_begin`/`should_stop` for detached, cancelled-then-detached and begun ops; pending storage jobs keep the runtime busy (`tests/test_rep4_core.c`, `tests/test_elf.c`, `tests/test_elf_development.c`; 10 mutants, 8 killed, the manager's STOPPING/UNLOADING guard surviving because the core's phase check also refuses, and the detached-read skip surviving because a skipped read has no observable effect but the saved I/O). On the 1.85B (0.3.109–0.3.110): the diagnostic application's `on_stop` write returns handle 0, is logged `Detached write …/saved.bin: 0` after the unload, and the next launch reads back the previous value (6 cycles, values chained 3→9); faults 2–4 restart without `on_stop`, and a failed start (fault 5) runs it |
 | T8 | Event classes: FIFO overflow drops only stream events; completions and terminal notices exactly once; order by sequence | host | VERIFIED on host (`tests/test_rep4_events.c`, c11 and c2x, ASan/UBSan, mutation-checked); wired for core timers and verified through the manager on host (delivery, `F_GAP` after resume, events cleared at STOP). State-record starvation under overload found by the diagnostic flood (78 of ~120 periods) and fixed with a bounded wait (§9.3, `9af66f3`, `101cbf2`); aged records take at most every second delivery, so 12 sources updating continuously no longer hold back a terminal notice or a stream event (`bf33907`); 10/10 mutants of the aging code killed; on the 1.85B the flood counts every period exactly per timer and no timer starves (10 of 10 runs, 2026-12-09) |
 | T9 | No foreign access: workers and GUI never dereference application ranges (instrumented build asserting addresses) | target | SPECIFIED |
-| T10 | Lease caps, expiry, user override, low battery | host + device | SPECIFIED / PENDING thresholds |
+| T10 | Lease caps, expiry, user override, low battery | host + device | **VERIFIED on host** (`tests/test_rep4_lease.c`, `tests/test_elf.c`; 53 of 54 mutants killed, 1 equivalent) and **on the 1.85B** for release, user screen-off, DENIED after it and the effect in the display state (3 cycles, 0.3.115); expiry, LOW and CRITICAL on the board PENDING (10 min cap; battery); thresholds PENDING (E0); 1.75C BLOCKED |
 | T11 | Call-site checks on Xtensa and RISC-V: `uint64_t` out-parameters and status returns through function pointers between separately compiled objects | target toolchains, executed on board or simulator | PENDING (no RISC-V board) |
 
 ## 17. Conditions for freezing ABI 4
