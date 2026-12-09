@@ -1089,6 +1089,60 @@ bool roundie_elf_app_range(uint32_t instance, const void *pointer, uint32_t byte
     return loaded_range(pointer, bytes, false) || owned_range(pointer, bytes);
 }
 
+bool roundie_elf_struct_output(uint32_t instance, void *pointer)
+{
+    return core4_caller(instance) && core4_struct_output(pointer);
+}
+
+int32_t roundie_elf_sub_open(uint32_t instance, uint16_t service, uint16_t topic, rep_handle_t *out)
+{
+    *out = 0;
+    if (!core4_caller(instance)) {
+        return REP_ERR_INVALID;
+    }
+    if (core4_stopping()) {
+        return REP_ERR_STOPPING;
+    }
+    rep_handle_t opened = 0;
+    roundie_lock(&lock);
+    int32_t result = rep4_core_sub_open(&core4, service, topic, &opened);
+    roundie_unlock(&lock);
+    status.api_calls++;
+    if (result == REP_OK) {
+        status.resources_acquired++;
+    }
+    *out = opened;
+    return result;
+}
+
+void roundie_elf_sub_post(uint16_t service, uint16_t topic, const rep_event_v4_t *event)
+{
+    roundie_lock(&lock);
+    uint32_t posted = rep4_core_sub_post(&core4, service, topic, event);
+    roundie_unlock(&lock);
+    if (posted != 0) {
+        roundie_elf_wake();
+    }
+}
+
+void roundie_elf_sub_post_handle(rep_handle_t handle, const rep_event_v4_t *event)
+{
+    roundie_lock(&lock);
+    int32_t result = rep4_core_sub_post_handle(&core4, handle, event);
+    roundie_unlock(&lock);
+    if (result == REP_OK) {
+        roundie_elf_wake();
+    }
+}
+
+uint32_t roundie_elf_sub_count(uint16_t service, uint16_t topic)
+{
+    roundie_lock(&lock);
+    uint32_t count = rep4_core_sub_count(&core4, service, topic);
+    roundie_unlock(&lock);
+    return count;
+}
+
 int32_t roundie_elf_op_submit(uint32_t instance, uint16_t service, uint32_t *handle, uint32_t *token)
 {
     *handle = 0;
@@ -1239,11 +1293,27 @@ static const rep_core_v1_t core_v1 = {
     core4_handle_status, core4_timer_set,
 };
 
-/* Contracts this firmware implements for ABI 4 (section 3.3). */
-static const rep4_service_t services4[] = {
+/* Contracts this firmware implements for ABI 4 (section 3.3). Entries after
+ * SERVICES4_FIXED are configured once at boot, before any application, by
+ * the board-specific code (roundie_elf_power4_configure); until then, and
+ * with no features, they are left out. */
+#define SERVICES4_FIXED 2U
+static rep4_service_t services4[] = {
     {REP_SVC_CORE, 1, 0, REP_SVC_PRESENT, 0, 0, 0, {0, 0}, &core_v1},
     {REP_SVC_STORAGE, 1, 0, REP_SVC_PRESENT, 0, 0, 0, {0, 0}, &roundie_elf_storage4_table},
+    {0, 0, 0, 0, 0, 0, 0, {0, 0}, NULL}, /* power */
 };
+static uint32_t services4_count = SERVICES4_FIXED;
+
+void roundie_elf_power4_configure(uint32_t features)
+{
+    if (features == 0 || services4_count != SERVICES4_FIXED || core4_ready) {
+        return;
+    }
+    services4[services4_count] = (rep4_service_t){REP_SVC_POWER, 1, 0, REP_SVC_PRESENT, 0, 0, 0,
+                                                  {features, 0}, &roundie_elf_power4_table};
+    services4_count++;
+}
 
 /* Section 3.5: parses a .rep.abi record and checks its REQUIRED declarations
  * against this firmware's services. Reads only constant tables, so it may run
@@ -1255,7 +1325,7 @@ static bool manifest_supported(const void *bytes, size_t size, roundie_elf_manif
         return false;
     }
     uint32_t failed = 0;
-    int32_t checked = rep4_check_services(services4, sizeof(services4) / sizeof(services4[0]), manifest, &failed);
+    int32_t checked = rep4_check_services(services4, services4_count, manifest, &failed);
     if (checked != REP_OK) {
         snprintf(error, ROUNDIE_ELF_ERROR_SIZE, "%s:0x%02" PRIx32,
                  checked == REP_ERR_DENIED ? "manifest-denied" : "manifest-unsupported", failed);
@@ -1294,7 +1364,7 @@ static void core4_boot(void)
     limits.heap_quota_bytes = CONFIG_ROUNDIE_REP4_HEAP_QUOTA_BYTES;
     limits.callback_budget_us = CALLBACK_BUDGET_US;
     limits.alloc_alignment = CORE4_ALLOC_ALIGNMENT;
-    rep4_core_init(&core4, services4, sizeof(services4) / sizeof(services4[0]), seeds, &limits);
+    rep4_core_init(&core4, services4, services4_count, seeds, &limits);
     core4_ready = true;
 }
 

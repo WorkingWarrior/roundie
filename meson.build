@@ -65,6 +65,8 @@ core_sources = files(
   'components/roundie_elf/manager.c',
   'components/roundie_elf/rep4_core.c',
   'components/roundie_elf/storage4.c',
+  'components/roundie_elf/power4.c',
+  'components/roundie_elf/power4_state.c',
   'components/roundie_elf/rep4_events.c',
   'components/roundie_elf/rep4_handles.c',
   'components/roundie_elf/rep4_struct.c',

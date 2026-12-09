@@ -1,11 +1,12 @@
 /* Layout probe for the public ABI 4 headers (include/rep/rep4.h and
- * rep4_storage.h). Compiled,
+ * rep4_storage.h, rep4_power.h). Compiled,
  * never run: the numbers land in a dedicated section that
  * check_abi4_layout.py extracts with objcopy, so cross toolchains need no
  * target to execute. The manifest macro is expanded too, so its layout is
  * checked by the same compilers. */
 #include "rep/rep4.h"
 #include "rep/rep4_storage.h"
+#include "rep/rep4_power.h"
 
 #define FIELD(type, member) (uint32_t)offsetof(type, member)
 
@@ -58,4 +59,12 @@ __attribute__((used, section(".rep_layout"))) const uint32_t rep4_layout[] = {
     (uint32_t)sizeof(rep_storage_service_v1_t),
     FIELD(rep_storage_service_v1_t, write),
     FIELD(rep_storage_service_v1_t, result),
+    (uint32_t)sizeof(rep_power_battery_t),
+    FIELD(rep_power_battery_t, percent),
+    FIELD(rep_power_battery_t, temperature_deci_c),
+    FIELD(rep_power_battery_t, sampled_us),
+    (uint32_t)sizeof(rep_power_battery_event_t),
+    FIELD(rep_power_battery_event_t, current_ma),
+    (uint32_t)sizeof(rep_power_service_v1_t),
+    FIELD(rep_power_service_v1_t, subscribe),
 };

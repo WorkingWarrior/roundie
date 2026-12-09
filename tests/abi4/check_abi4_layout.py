@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ABI 4 foundation layout conformance (include/rep/rep4.h and rep4_storage.h,
+"""ABI 4 foundation layout conformance (include/rep/rep4.h, rep4_storage.h, rep4_power.h,
 docs/device-services.md §4, T1-T3).
 
 Compiles layout_probe.c with every available target toolchain, extracts the
@@ -29,7 +29,7 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 PROBE = os.path.join(HERE, "layout_probe.c")
 INCLUDE = os.path.join(os.path.dirname(os.path.dirname(HERE)), "include")
-HEADERS = [os.path.join(INCLUDE, "rep", name) for name in ("rep4.h", "rep4_storage.h")]
+HEADERS = [os.path.join(INCLUDE, "rep", name) for name in ("rep4.h", "rep4_storage.h", "rep4_power.h")]
 ESP_TOOLS = os.path.expanduser("~/.espressif/tools")
 
 FIELDS = [
@@ -49,13 +49,16 @@ FIELDS = [
     "manifest.size", "manifest.services", "timer_event.size",
     "storage_completion.size", "storage_completion.file_size",
     "storage.size", "storage.write", "storage.result",
+    "power_battery.size", "power_battery.percent", "power_battery.temperature_deci_c",
+    "power_battery.sampled_us", "power_event.size", "power_event.current_ma",
+    "power.size", "power.subscribe",
 ]
 # Data-struct fields must agree on every target, except alignment of structs
 # holding uint64_t, which may be 4 on i386 without changing any offset.
 NATIVE = {"magic", "pointer_size", "uint64_align", "event.align",
           "core.size", "core.service_info", "core.handle_status",
           "descriptor.size", "descriptor.on_event", "descriptor.destroy",
-          "storage.size", "storage.write", "storage.result"}
+          "storage.size", "storage.write", "storage.result", "power.size", "power.subscribe"}
 EXPECTED_DATA = {
     "service_info.size": 32, "service_info.features": 20,
     "event.size": 64, "event.monotonic_us": 24, "event.data": 40,
@@ -69,6 +72,8 @@ EXPECTED_DATA = {
     "manifest_header.size": 32, "manifest_header.count": 16,
     "manifest.size": 64, "manifest.services": 32, "timer_event.size": 8,
     "storage_completion.size": 8, "storage_completion.file_size": 4,
+    "power_battery.size": 32, "power_battery.percent": 12, "power_battery.temperature_deci_c": 18,
+    "power_battery.sampled_us": 24, "power_event.size": 16, "power_event.current_ma": 8,
 }
 
 
@@ -84,6 +89,8 @@ def native_expected(pointer_size):
         "storage.size": header + 5 * pointer_size,
         "storage.write": header + pointer_size,
         "storage.result": header + 4 * pointer_size,
+        "power.size": header + 2 * pointer_size,
+        "power.subscribe": header + pointer_size,
     }
 
 

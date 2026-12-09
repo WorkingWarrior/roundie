@@ -34,6 +34,8 @@
 #include "ota_diagnostics.h"
 #include "recovery_diagnostics.h"
 #include "app_runtime.h"
+#include "roundie_elf_power.h"
+#include "rep/rep4_power.h"
 #include "elf_diagnostics.h"
 #include "package_diagnostics.h"
 #include "face_diagnostics.h"
@@ -150,6 +152,58 @@ static sensor_state_t sensors = {
 /* Wall time is valid only after a trusted sync (roundie_wall_clock.h,
  * docs/rtc-time-sync.md). */
 #define BOARD_HAS_RTC ((ROUNDIE_BOARD_CAPABILITIES & ROUNDIE_BOARD_CAP_RTC) != 0)
+
+/* ABI 4 power service (docs/device-services.md section 12.10): the board's
+ * battery senses and readings in board-neutral terms. */
+static uint32_t power4_features(void)
+{
+    const uint32_t senses = ROUNDIE_BOARD_BATTERY_SENSES;
+    uint32_t features = REP_POWER_F_BATTERY;
+    if ((senses & ROUNDIE_BOARD_BATTERY_PERCENT) != 0) {
+        features |= REP_POWER_F_PERCENT;
+    }
+    if ((senses & ROUNDIE_BOARD_BATTERY_VOLTAGE) != 0) {
+        features |= REP_POWER_F_VOLTAGE;
+    }
+    if ((senses & ROUNDIE_BOARD_BATTERY_CURRENT) != 0) {
+        features |= REP_POWER_F_CURRENT;
+    }
+    if ((senses & ROUNDIE_BOARD_BATTERY_TEMPERATURE) != 0) {
+        features |= REP_POWER_F_TEMPERATURE;
+    }
+    if ((senses & ROUNDIE_BOARD_BATTERY_EXTERNAL_POWER) != 0) {
+        features |= REP_POWER_F_SOURCE;
+    }
+    if ((senses & ROUNDIE_BOARD_BATTERY_CHARGE_DONE) != 0) {
+        features |= REP_POWER_F_FULL;
+    }
+    return features;
+}
+
+static void power4_publish(const roundie_battery_sample_t *battery)
+{
+    roundie_elf_power_sample_t sample;
+    memset(&sample, 0, sizeof(sample));
+    sample.answered = battery->state == ROUNDIE_SENSOR_VALID || battery->state == ROUNDIE_SENSOR_UNCALIBRATED ||
+        battery->state == ROUNDIE_SENSOR_BATTERY_ABSENT;
+    sample.present = battery->battery_present;
+    sample.percent_valid = battery->soc_valid;
+    sample.estimated = battery->state != ROUNDIE_SENSOR_VALID;
+    sample.voltage_valid = battery->voltage_valid;
+    sample.current_valid = battery->current_valid;
+    sample.temperature_valid = battery->temperature_valid;
+    sample.charging = battery->charging;
+    sample.external_power_valid = battery->external_power_valid;
+    sample.external_power = battery->external_power;
+    sample.charge_done_valid = battery->charge_done_valid;
+    sample.charge_done = battery->charge_done;
+    sample.percent = battery->soc_percent;
+    sample.voltage_mv = battery->voltage_mv;
+    sample.current_ma = battery->current_ma;
+    sample.temperature_deci_c = (int16_t)battery->temperature_deci_c;
+    sample.sampled_us = battery->observed_us;
+    roundie_elf_power4_update(&sample);
+}
 
 static const char *sensor_state_name(roundie_sensor_state_t state)
 {
@@ -453,6 +507,7 @@ static void sensor_worker(void *argument)
         roundie_battery_sample_t battery;
         roundie_board_rtc_read(shared->board, &rtc);
         roundie_board_battery_read(shared->board, &battery);
+        power4_publish(&battery);
         roundie_wall_clock_poll(&rtc);
         if (rtc.state != last_rtc) {
             ESP_LOGI(TAG, "RTC %s, OS=%u, error=%s",
@@ -1294,6 +1349,8 @@ void app_main(void)
     roundie_battery_sample_t initial_battery;
     roundie_board_rtc_read(board, &initial_rtc);
     roundie_board_battery_read(board, &initial_battery);
+    roundie_elf_power4_configure(power4_features());
+    power4_publish(&initial_battery);
     ESP_LOGI(TAG, "RTC startup: %s, OS=%u, error=%s",
              sensor_state_name(initial_rtc.state), initial_rtc.oscillator_stopped,
              esp_err_to_name(initial_rtc.error));

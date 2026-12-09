@@ -17,6 +17,7 @@ UNITS = {
     "core": ("tests/test_rep4_core.c", "components/roundie_elf/rep4_core.c", "components/roundie_elf/rep4_events.c",
              "components/roundie_elf/rep4_handles.c"),
     "log_ring": ("tests/test_log_ring.c", "components/roundie_elf/log_ring.c"),
+    "power": ("tests/test_rep4_power.c", "components/roundie_elf/power4_state.c"),
 }
 
 
@@ -45,6 +46,9 @@ class Rep4UnitTests(unittest.TestCase):
 
     def test_log_ring(self):
         self.run_unit("log_ring")
+
+    def test_power(self):
+        self.run_unit("power")
 
 
 if __name__ == "__main__":

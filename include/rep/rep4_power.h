@@ -1,0 +1,109 @@
+/* REP ABI 4 power service, major 1 (REP_SVC_POWER), minor 0.
+ * EXPERIMENTAL: ABI 4 is not frozen; this table may change before it is.
+ *
+ * Battery and power source state (docs/device-services.md section 12.10).
+ * The application never learns which chip or board measures it: what this
+ * device can report is in the feature bits of service_info (REP_POWER_F_*),
+ * and each reading says whether it is valid now (REP_POWER_*_VALID).
+ *
+ * The system samples the battery on its own schedule (every 5 s on the
+ * current boards); battery() returns the latest sample and never touches the
+ * hardware. A subscription receives REP_POWER_EVENT_BATTERY as a state event
+ * (section 9.2): the latest value, an undelivered one replaced and marked
+ * REP_EVENT_F_COALESCED. The first event, with the current state, follows the
+ * subscription as soon as a sample exists. Later events come when a flag
+ * changes, the percent changes, or a value moves by its dead band
+ * (REP_POWER_DEADBAND_*). LOW and CRITICAL have hysteresis: they set at or
+ * below REP_POWER_LOW_PERCENT / _CRITICAL_PERCENT and clear only at or above
+ * the threshold plus REP_POWER_HYSTERESIS_PERCENT.
+ *
+ * While the application is suspended the subscription keeps the latest
+ * update; it is delivered with REP_EVENT_F_GAP after resume. At stop the
+ * handle is closed by the system. Power leases (section 11) are a later
+ * minor. */
+#ifndef REP_REP4_POWER_H
+#define REP_REP4_POWER_H
+#include "rep/rep4.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Feature word 0: what this device can report at all. */
+#define REP_POWER_F_BATTERY UINT32_C(0x01)     /* a battery reading exists */
+#define REP_POWER_F_PERCENT UINT32_C(0x02)     /* state of charge */
+#define REP_POWER_F_VOLTAGE UINT32_C(0x04)
+#define REP_POWER_F_CURRENT UINT32_C(0x08)
+#define REP_POWER_F_TEMPERATURE UINT32_C(0x10)
+#define REP_POWER_F_SOURCE UINT32_C(0x20)      /* EXTERNAL_POWER is sensed, set and clear */
+#define REP_POWER_F_FULL UINT32_C(0x40)        /* FULL is reported by the charger */
+
+/* rep_power_battery_t.flags and the event's flags. */
+#define REP_POWER_PRESENT UINT32_C(0x0001)        /* a battery is connected */
+#define REP_POWER_CHARGING UINT32_C(0x0002)       /* being charged now */
+#define REP_POWER_EXTERNAL_POWER UINT32_C(0x0004) /* runs from USB; without F_SOURCE
+                                                     only known while CHARGING */
+#define REP_POWER_FULL UINT32_C(0x0008)           /* charge complete (F_FULL) */
+#define REP_POWER_LOW UINT32_C(0x0010)
+#define REP_POWER_CRITICAL UINT32_C(0x0020)
+#define REP_POWER_PERCENT_VALID UINT32_C(0x0040)
+#define REP_POWER_VOLTAGE_VALID UINT32_C(0x0080)
+#define REP_POWER_CURRENT_VALID UINT32_C(0x0100)
+#define REP_POWER_TEMPERATURE_VALID UINT32_C(0x0200)
+#define REP_POWER_ESTIMATED UINT32_C(0x0400)      /* percent not from a calibrated gauge */
+
+#define REP_POWER_LOW_PERCENT 15U
+#define REP_POWER_CRITICAL_PERCENT 5U
+#define REP_POWER_HYSTERESIS_PERCENT 3U
+#define REP_POWER_DEADBAND_MV 20U
+#define REP_POWER_DEADBAND_MA 20U
+#define REP_POWER_DEADBAND_DECI_C 5U
+
+#define REP_POWER_TOPIC_BATTERY UINT32_C(1)
+#define REP_POWER_EVENT_BATTERY UINT16_C(0x0100)
+
+typedef struct {
+    uint32_t struct_size;
+    uint32_t flags;             /* REP_POWER_* */
+    uint32_t revision;          /* increases with every reported change */
+    uint16_t percent;           /* 0..100 with PERCENT_VALID */
+    uint16_t voltage_mv;        /* with VOLTAGE_VALID */
+    int16_t current_ma;         /* with CURRENT_VALID; positive while charging */
+    int16_t temperature_deci_c; /* with TEMPERATURE_VALID; 0.1 degree Celsius */
+    uint32_t reserved;
+    uint64_t sampled_us;        /* monotonic time of the sample (core monotonic_us) */
+} rep_power_battery_t;
+
+/* Payload of REP_POWER_EVENT_BATTERY (payload_length 16). The event's
+ * revision is the reading's revision; its monotonic_us is when the system
+ * posted it (battery() gives the sample time, sampled_us). */
+typedef struct {
+    uint32_t flags;
+    uint16_t percent;
+    uint16_t voltage_mv;
+    int16_t current_ma;
+    int16_t temperature_deci_c;
+    uint32_t reserved;
+} rep_power_battery_event_t;
+
+typedef struct {
+    rep_table_header_t header; /* REP_SVC_POWER, major 1 */
+    /* The latest sample. REP_ERR_UNAVAILABLE before the first sample or while
+     * the measuring chip does not answer (the struct is then zeroed). */
+    int32_t (*battery)(uint32_t instance, rep_power_battery_t *out);
+    /* Subscribes to `topic` (REP_POWER_TOPIC_BATTERY); flags must be 0.
+     * REP_ERR_LIMIT when no subscription or event record is free. Close the
+     * handle with core handle_close. */
+    int32_t (*subscribe)(uint32_t instance, uint32_t topic, uint32_t flags, rep_handle_t *out);
+} rep_power_service_v1_t;
+
+REP_STATIC_ASSERT(sizeof(rep_power_battery_t) == 32, "power battery");
+REP_STATIC_ASSERT(offsetof(rep_power_battery_t, sampled_us) == 24, "power battery time");
+REP_STATIC_ASSERT(sizeof(rep_power_battery_event_t) == 16, "power battery event");
+REP_STATIC_ASSERT(sizeof(rep_power_battery_event_t) <= REP_EVENT_DATA_SIZE, "power event fits");
+REP_STATIC_ASSERT(sizeof(rep_power_service_v1_t) == 16 + 2 * sizeof(void *), "power v1 table");
+
+#ifdef __cplusplus
+}
+#endif
+#endif

@@ -130,6 +130,7 @@ bool roundie_elf_op_register(uint16_t service, void (*released)(uint32_t token))
  * writable, memory the service may also write. bytes > 0. */
 bool roundie_elf_app_range(uint32_t instance, const void *pointer, uint32_t bytes, bool writable);
 
+
 /* ABI 4 storage service (section 12.12). bind: by the owner of /storage
  * before an application starts, the directory of its private files, or NULL
  * or "" for none (calls then fail with REP_ERR_UNAVAILABLE). poll: by that

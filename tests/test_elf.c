@@ -388,6 +388,8 @@ static struct {
     uint32_t late[2];     /* mode 4: submitted detached in on_stop, on_destroy */
     uint8_t storage_data[REP_STORAGE_IO_MAX]; /* written from image memory */
     rep_handle_t storage_ops[24];
+    rep_power_battery_t battery;
+    rep_handle_t power_subs[REP4_SUB_SLOTS + 1];
 } abi4_data;
 
 /* Mode 4 holds the instance from on_start (section 8.4 step 6); modes 4 and
@@ -690,6 +692,115 @@ static int32_t storage_event(uint32_t id, const rep_event_v4_t *event)
     return REP_OK;
 }
 
+/* Mode 7: an application of the power service (section 12.10) that uses only
+ * its table. on_start checks the arguments and subscribes; on_event records
+ * the power events and runs the action the test thread set before the step. */
+enum {
+    POWER_UNDECLARED = 1,
+    POWER_BASIC,
+    POWER_LIMIT,
+};
+enum {
+    POWER_ACT_NONE = 0,
+    POWER_ACT_CLOSE_SECOND, /* close power_subs[1] */
+    POWER_ACT_SUBSCRIBE,    /* subscribe power_subs[2] */
+};
+#define POWER_TEST_FEATURES (REP_POWER_F_BATTERY | REP_POWER_F_PERCENT | REP_POWER_F_VOLTAGE | REP_POWER_F_CURRENT)
+static unsigned power_plan;
+static unsigned power_action;
+static const rep_power_service_v1_t *power_app;
+static rep_event_v4_t power_events[16];
+static uint32_t power_event_count;
+static int32_t power_read_status;           /* battery() from the last on_event */
+static uint32_t power_subscribed;
+static uint32_t power_outstanding;         /* POWER_LIMIT: before subscribing */
+
+static int32_t power_start(uint32_t id)
+{
+    const void *table = NULL;
+    if (power_plan == POWER_UNDECLARED) {
+        assert(abi4_core->service_get(id, REP_SVC_POWER, 1, 0, &table) == REP_ERR_DENIED && table == NULL);
+        return REP_OK;
+    }
+    abi4_data.info.struct_size = sizeof(abi4_data.info);
+    assert(abi4_core->service_info(id, REP_SVC_POWER, &abi4_data.info) == REP_OK);
+    assert(abi4_data.info.state == REP_SVC_PRESENT && abi4_data.info.major_max == 1);
+    assert(abi4_data.info.features[0] == POWER_TEST_FEATURES && abi4_data.info.features[1] == 0);
+    assert(abi4_core->service_get(id, REP_SVC_POWER, 1, 0, &table) == REP_OK && table != NULL);
+    assert(abi4_core->service_get(id, REP_SVC_POWER, 1, 1, &table) == REP_ERR_UNSUPPORTED);
+    assert(abi4_core->service_get(id, REP_SVC_POWER, 1, 0, &table) == REP_OK);
+    power_app = table;
+    const rep_power_service_v1_t *p = power_app;
+    assert(p->header.service == REP_SVC_POWER && p->header.major == 1 && p->header.struct_size == sizeof(*p));
+    rep_handle_t *subs = abi4_data.power_subs;
+    if (power_plan == POWER_LIMIT) {
+        roundie_elf_status_t before;
+        roundie_elf_status(&before);
+        power_outstanding = before.resources_outstanding;
+        uint32_t opened = 0;
+        while (opened <= REP4_SUB_SLOTS && p->subscribe(id, REP_POWER_TOPIC_BATTERY, 0, &subs[opened]) == REP_OK) {
+            opened++;
+        }
+        assert(opened == REP4_SUB_SLOTS && subs[opened] == 0);
+        assert(abi4_core->handle_close(id, subs[0]) == REP_OK);
+        assert(p->subscribe(id, REP_POWER_TOPIC_BATTERY, 0, &subs[0]) == REP_OK);
+        power_subscribed = opened;
+        return REP_OK;
+    }
+    /* Before the first sample: unavailable, the struct zeroed. */
+    memset(&abi4_data.battery, 0xA5, sizeof(abi4_data.battery));
+    abi4_data.battery.struct_size = sizeof(abi4_data.battery);
+    assert(p->battery(id, &abi4_data.battery) == REP_ERR_UNAVAILABLE);
+    assert(abi4_data.battery.struct_size == sizeof(abi4_data.battery) && abi4_data.battery.flags == 0);
+    assert(abi4_data.battery.revision == 0 && abi4_data.battery.sampled_us == 0);
+    /* Arguments: foreign instance, no struct, a struct too small, bad topic,
+     * flags and handle pointers. Nothing is opened. */
+    assert(p->battery(id + 1, &abi4_data.battery) == REP_ERR_INVALID);
+    assert(p->battery(id, NULL) == REP_ERR_INVALID);
+    abi4_data.battery.struct_size = 16;
+    assert(p->battery(id, &abi4_data.battery) == REP_ERR_INVALID);
+    rep_handle_t *out = &subs[0];
+    *out = 9;
+    assert(p->subscribe(id, 2, 0, out) == REP_ERR_INVALID && *out == 0);
+    assert(p->subscribe(id, REP_POWER_TOPIC_BATTERY, 1, out) == REP_ERR_INVALID && *out == 0);
+    assert(p->subscribe(id, REP_POWER_TOPIC_BATTERY, 0, NULL) == REP_ERR_INVALID);
+    assert(p->subscribe(id, REP_POWER_TOPIC_BATTERY, 0, (rep_handle_t *)(void *)((char *)abi4_data.words + 2)) ==
+           REP_ERR_INVALID);
+    assert(p->subscribe(id + 1, REP_POWER_TOPIC_BATTERY, 0, out) == REP_ERR_INVALID);
+    assert(roundie_elf_sub_count(REP_SVC_POWER, REP_POWER_TOPIC_BATTERY) == 0);
+    /* Two subscriptions; without a sample no first event follows. */
+    assert(p->subscribe(id, REP_POWER_TOPIC_BATTERY, 0, &subs[0]) == REP_OK && subs[0] != 0);
+    assert(p->subscribe(id, REP_POWER_TOPIC_BATTERY, 0, &subs[1]) == REP_OK && subs[1] != 0);
+    assert(subs[0] != subs[1]);
+    abi4_data.handle.struct_size = sizeof(abi4_data.handle);
+    assert(abi4_core->handle_status(id, subs[0], &abi4_data.handle) == REP_OK);
+    assert(abi4_data.handle.service == REP_SVC_POWER && abi4_data.handle.state == REP_HANDLE_OPEN);
+    power_subscribed = 2;
+    return REP_OK;
+}
+
+static int32_t power_event(uint32_t id, const rep_event_v4_t *event)
+{
+    if (event->service != REP_SVC_POWER) {
+        return REP_OK; /* the suspend hook's timer */
+    }
+    assert(event->kind == REP_POWER_EVENT_BATTERY && event->payload_length == sizeof(rep_power_battery_event_t));
+    assert(power_event_count < 16U);
+    power_events[power_event_count] = *event;
+    power_event_count++;
+    abi4_data.battery.struct_size = sizeof(abi4_data.battery);
+    power_read_status = power_app->battery(id, &abi4_data.battery);
+    if (power_action == POWER_ACT_CLOSE_SECOND) {
+        assert(abi4_core->handle_close(id, abi4_data.power_subs[1]) == REP_OK);
+        power_subscribed--;
+    } else if (power_action == POWER_ACT_SUBSCRIBE) {
+        assert(power_app->subscribe(id, REP_POWER_TOPIC_BATTERY, 0, &abi4_data.power_subs[2]) == REP_OK);
+        power_subscribed++;
+    }
+    power_action = POWER_ACT_NONE;
+    return REP_OK;
+}
+
 static int32_t abi4_init(const rep_context_v4_t *context)
 {
     const rep_core_v1_t *core = abi4_core;
@@ -785,6 +896,9 @@ static int32_t abi4_start(const rep_context_v4_t *context)
     if (abi4_mode == 6) {
         return storage_start(id);
     }
+    if (abi4_mode == 7) {
+        return power_start(id);
+    }
     if (abi4_mode == 4 || abi4_mode == 5) {
         for (uint32_t i = 0; i < ABI4_OPS; i++) {
             assert(roundie_elf_op_submit(id, ABI4_TEST_SERVICE, &abi4_data.ops[i], &abi4_data.tokens[i]) == REP_OK);
@@ -841,6 +955,9 @@ static int32_t abi4_event(const rep_context_v4_t *context, const rep_event_v4_t 
     abi4_calls[2]++;
     if (abi4_mode == 6) {
         return storage_event(context->instance, event);
+    }
+    if (abi4_mode == 7) {
+        return power_event(context->instance, event);
     }
     if (abi4_mode == 4 || abi4_mode == 5) {
         assert(event->kind == REP_EVENT_COMPLETED && event->service == ABI4_TEST_SERVICE);
@@ -901,6 +1018,22 @@ static int32_t abi4_stop(const rep_context_v4_t *context)
     abi4_calls[5]++;
     if (abi4_mode == 6) {
         storage_teardown(id, false);
+        return REP_OK;
+    }
+    if (abi4_mode == 7) {
+        /* Section 8.4: subscriptions closed with STOPPING, no new one; the
+         * latest reading stays readable. */
+        rep_handle_t *refused = &abi4_data.power_subs[REP4_SUB_SLOTS];
+        if (power_plan == POWER_UNDECLARED) {
+            return REP_OK;
+        }
+        abi4_data.handle.struct_size = sizeof(abi4_data.handle);
+        assert(core->handle_status(id, abi4_data.power_subs[0], &abi4_data.handle) == REP_OK);
+        assert(abi4_data.handle.state == REP_HANDLE_CLOSED && abi4_data.handle.final_status == REP_ERR_STOPPING);
+        assert(power_app->subscribe(id, REP_POWER_TOPIC_BATTERY, 0, refused) == REP_ERR_STOPPING && *refused == 0);
+        assert(roundie_elf_sub_count(REP_SVC_POWER, REP_POWER_TOPIC_BATTERY) == 0);
+        abi4_data.battery.struct_size = sizeof(abi4_data.battery);
+        power_read_status = power_app->battery(id, &abi4_data.battery);
         return REP_OK;
     }
     if (abi4_mode == 4 || abi4_mode == 5) {
@@ -2268,6 +2401,191 @@ static void *storage_worker(void *argument)
     return NULL;
 }
 
+static void power_reset(unsigned plan)
+{
+    power_plan = plan;
+    power_action = POWER_ACT_NONE;
+    power_app = NULL;
+    memset(power_events, 0, sizeof(power_events));
+    power_event_count = 0;
+    power_read_status = 1;
+    power_subscribed = 0;
+}
+
+static roundie_elf_power_sample_t power_sample(uint16_t percent, uint16_t voltage_mv, int64_t sampled_us)
+{
+    roundie_elf_power_sample_t sample;
+    memset(&sample, 0, sizeof(sample));
+    sample.answered = true;
+    sample.present = true;
+    sample.percent_valid = true;
+    sample.percent = percent;
+    sample.voltage_valid = true;
+    sample.voltage_mv = voltage_mv;
+    sample.current_valid = true;
+    sample.current_ma = -50;
+    sample.sampled_us = sampled_us;
+    return sample;
+}
+
+static rep_power_battery_event_t power_payload(uint32_t index)
+{
+    rep_power_battery_event_t payload;
+    assert(index < power_event_count);
+    memcpy(&payload, power_events[index].data, sizeof(payload));
+    return payload;
+}
+
+/* The steps between two samples: everything queued is delivered. */
+static void power_drive(void)
+{
+    for (unsigned round = 0; round < 4; round++) {
+        roundie_elf_step(esp_timer_get_time());
+    }
+}
+
+/* Section 12.10 through the manager: declaration, arguments, first event,
+ * coalescing, dead band, close, late subscription, suspend, stop, limits. */
+static void abi4_power_tests(void)
+{
+    unsigned char *declared = malloc(fixture_size);
+    assert(declared != NULL);
+    memcpy(declared, fixture, fixture_size);
+    roundie_elf_info_t info;
+    char error[ROUNDIE_ELF_ERROR_SIZE];
+    assert(roundie_elf_validate(declared, fixture_size, &info, error));
+    size_t offset = info.manifest_offset + sizeof(rep4_manifest_header_t) + sizeof(rep4_service_decl_t);
+    rep4_service_decl_t declaration;
+    memcpy(&declaration, declared + offset, sizeof(declaration));
+    assert(declaration.service == REP_SVC_TIME);
+    declaration.service = REP_SVC_POWER;
+    memcpy(declared + offset, &declaration, sizeof(declaration));
+
+    power_reset(POWER_UNDECLARED);
+    abi4_load(7, fixture, fixture_size);
+    uint32_t generation = status.instance;
+    assert(status.state == ROUNDIE_ELF_RUNNING && abi4_calls[1] == 1);
+    control_step(ROUNDIE_ELF_UNLOAD);
+    abi4_unloaded(generation);
+
+    /* No sample yet: subscriptions open, nothing delivered. */
+    power_reset(POWER_BASIC);
+    abi4_load(7, declared, fixture_size);
+    generation = status.instance;
+    assert(status.state == ROUNDIE_ELF_RUNNING && power_subscribed == 2);
+    assert(roundie_elf_sub_count(REP_SVC_POWER, REP_POWER_TOPIC_BATTERY) == 2);
+    power_drive();
+    assert(power_event_count == 0);
+
+    /* The first sample reaches both, and battery() reads the same state. */
+    roundie_elf_power_sample_t sample = power_sample(60, 3900, 1000);
+    uint64_t posted = (uint64_t)esp_timer_get_time();
+    roundie_elf_power4_update(&sample);
+    power_drive();
+    assert(power_event_count == 2);
+    assert(power_events[0].handle != power_events[1].handle);
+    for (uint32_t i = 0; i < 2; i++) {
+        rep_power_battery_event_t payload = power_payload(i);
+        assert(power_events[i].handle == abi4_data.power_subs[0] || power_events[i].handle == abi4_data.power_subs[1]);
+        assert((power_events[i].flags & REP_EVENT_F_COALESCED) == 0);
+        assert(power_events[i].monotonic_us >= posted && power_events[i].monotonic_us != 1000);
+        assert(payload.percent == 60 && payload.voltage_mv == 3900 && payload.current_ma == -50);
+        assert(payload.flags == (REP_POWER_PRESENT | REP_POWER_PERCENT_VALID | REP_POWER_VOLTAGE_VALID |
+                                 REP_POWER_CURRENT_VALID));
+    }
+    uint32_t revision = power_events[0].revision;
+    assert(power_read_status == REP_OK && abi4_data.battery.revision == revision);
+    assert(abi4_data.battery.percent == 60 && abi4_data.battery.sampled_us == 1000);
+
+    /* Inside the dead band: no event, but battery() has the new sample. */
+    sample = power_sample(60, 3910, 2000);
+    roundie_elf_power4_update(&sample);
+    power_drive();
+    assert(power_event_count == 2);
+
+    /* Two changes before a step: one coalesced event each, the latest. The
+     * application closes the second subscription while handling it. */
+    sample = power_sample(59, 3910, 3000);
+    roundie_elf_power4_update(&sample);
+    sample = power_sample(58, 3910, 4000);
+    roundie_elf_power4_update(&sample);
+    power_action = POWER_ACT_CLOSE_SECOND;
+    power_drive();
+    assert(power_event_count == 3 || power_event_count == 4);
+    assert(power_payload(2).percent == 58 && (power_events[2].flags & REP_EVENT_F_COALESCED) != 0);
+    assert(power_events[2].revision == revision + 2 && power_events[2].monotonic_us >= posted);
+    if (power_event_count == 4) {
+        /* Closed after it was taken from the queue: the other one's event. */
+        assert(power_events[3].handle != power_events[2].handle && power_payload(3).percent == 58);
+    }
+    assert(roundie_elf_sub_count(REP_SVC_POWER, REP_POWER_TOPIC_BATTERY) == 1);
+    uint32_t before = power_event_count;
+
+    /* Closed: only the first receives. A late subscription gets the current
+     * state at once, without a new sample. */
+    sample = power_sample(57, 3910, 5000);
+    roundie_elf_power4_update(&sample);
+    power_action = POWER_ACT_SUBSCRIBE;
+    power_drive();
+    assert(power_event_count == before + 2);
+    assert(power_events[before].handle == abi4_data.power_subs[0] && power_payload(before).percent == 57);
+    assert(power_events[before + 1].handle == abi4_data.power_subs[2] && power_payload(before + 1).percent == 57);
+    assert(power_events[before + 1].revision == power_events[before].revision);
+
+    /* Suspended: the latest update waits and arrives with F_GAP. */
+    control_step(ROUNDIE_ELF_SUSPEND);
+    before = power_event_count;
+    sample = power_sample(56, 3910, 6000);
+    roundie_elf_power4_update(&sample);
+    sample = power_sample(55, 3910, 7000);
+    roundie_elf_power4_update(&sample);
+    power_drive();
+    assert(power_event_count == before);
+    control_step(ROUNDIE_ELF_RESUME);
+    power_drive();
+    assert(power_event_count == before + 2);
+    for (uint32_t i = before; i < before + 2; i++) {
+        assert(power_payload(i).percent == 55 && (power_events[i].flags & REP_EVENT_F_GAP) != 0);
+    }
+
+    /* The chip stops answering: reported as unavailable, no event. */
+    roundie_elf_power_sample_t lost;
+    memset(&lost, 0, sizeof(lost));
+    before = power_event_count;
+    roundie_elf_power4_update(&lost);
+    power_drive();
+    assert(power_event_count == before);
+    sample = power_sample(55, 3910, 8000);
+    roundie_elf_power4_update(&sample);
+    power_drive();
+    assert(power_event_count == before + 2 && power_read_status == REP_OK);
+
+    /* Stop: on_stop sees them closed; nothing is left behind. */
+    control_step(ROUNDIE_ELF_UNLOAD);
+    assert(power_read_status == REP_OK && abi4_data.battery.percent == 55);
+    abi4_unloaded(generation);
+    before = power_event_count;
+    sample = power_sample(40, 3800, 9000);
+    roundie_elf_power4_update(&sample);
+    power_drive();
+    assert(power_event_count == before);
+
+    /* Limits: REP4_SUB_SLOTS subscriptions; a closed one can be reopened.
+     * Each first event carries the current state. */
+    power_reset(POWER_LIMIT);
+    abi4_load(7, declared, fixture_size);
+    generation = status.instance;
+    assert(power_subscribed == REP4_SUB_SLOTS);
+    power_drive();
+    assert(power_event_count == REP4_SUB_SLOTS && power_payload(0).percent == 40);
+    roundie_elf_status_t result;
+    roundie_elf_status(&result);
+    assert(result.resources_outstanding == power_outstanding + REP4_SUB_SLOTS); /* one closed, one reopened */
+    control_step(ROUNDIE_ELF_UNLOAD);
+    abi4_unloaded(generation);
+    free(declared);
+}
+
 static void abi4_storage_tests(void)
 {
     char root[] = "/tmp/roundie-storage4-XXXXXX";
@@ -2658,6 +2976,7 @@ static void abi4_runtime_tests(const char *path)
     free(patched);
     abi4_operation_tests();
     abi4_storage_tests();
+    abi4_power_tests();
     puts("ABI4 core v1 lifecycle/timers/suspend/stop order/stale handles/launch check PASS; host only");
 }
 
@@ -2669,6 +2988,8 @@ int main(int argc, char **argv)
     fixture_size = fread(fixture, 1, sizeof(fixture), source);
     assert(fclose(source) == 0);
     validation_tests();
+    roundie_elf_power4_configure(POWER_TEST_FEATURES);
+    roundie_elf_power4_configure(REP_POWER_F_BATTERY); /* once only */
     assert(!roundie_elf_prepare()); /* Default denied: Safe Mode/pending boot. */
     roundie_elf_set_allowed(true);
     roundie_elf_bind_executor((void *)1);

@@ -42,4 +42,21 @@ typedef struct {
     uint32_t kind;
 } roundie_elf_storage4_timing_t;
 void roundie_elf_storage4_slowest(roundie_elf_storage4_timing_t *out);
+/* ABI 4 power service v1 (power4.c). */
+#include "roundie_elf_power.h"
+#include "rep/rep4_power.h"
+extern const rep_power_service_v1_t roundie_elf_power4_table;
+/* Subscriptions (section 8.2) for services outside the manager. open: only
+ * from the instance's callback; REP_ERR_STOPPING, REP_ERR_LIMIT as
+ * rep4_core_sub_open. post: any task; posts to every open subscription of
+ * service and topic and wakes the executor. post_handle: the one
+ * subscription. */
+int32_t roundie_elf_sub_open(uint32_t instance, uint16_t service, uint16_t topic, rep_handle_t *out);
+void roundie_elf_sub_post(uint16_t service, uint16_t topic, const rep_event_v4_t *event);
+void roundie_elf_sub_post_handle(rep_handle_t handle, const rep_event_v4_t *event);
+/* Open subscriptions of service and topic (any task). */
+uint32_t roundie_elf_sub_count(uint16_t service, uint16_t topic);
+/* An output struct of the calling instance: aligned, writable, its first word
+ * the caller's size (section 4.3). */
+bool roundie_elf_struct_output(uint32_t instance, void *pointer);
 bool roundie_elf_input_busy(void);
