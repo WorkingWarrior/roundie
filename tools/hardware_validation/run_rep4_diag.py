@@ -29,6 +29,12 @@ Steps:
          line decides the result), compares the reading with the board's own
          gauge report (roundie_gauge.py battery), then STOP, UNLOAD and the
          accounting; repeated --cycles times.
+  display the display service and power leases (sections 11 and 12.3): the
+         rep4_display application takes a brightness and a keep-on lease and
+         follows their effect in the display state; the runner turns the
+         screen off and on as the user would (RW1 SCREEN, roundie_power.py),
+         which must end the keep-on lease; display.txt is read with RE1
+         APPDATA, then STOP, UNLOAD and the accounting; --cycles times.
 """
 
 import argparse
@@ -49,6 +55,7 @@ STATES = ["UNLOADED", "LOADING", "READY", "RUNNING", "STOPPING", "UNLOADING", "I
 DIAG_ID = "org.roundie.rep4diag"
 FAULT_ID = "org.roundie.rep4fault"
 POWER_ID = "org.roundie.rep4power"
+DISPLAY_ID = "org.roundie.rep4display"
 
 
 class Runner:
@@ -391,6 +398,60 @@ class Runner:
                     account["acquired"] == account["released"] + account["reclaimed"],
                     stop_unload_s=round(took, 3), stopped=STATES[stopped["state"]], **account)
 
+    def report_file(self, package_id, name, instance, timeout):
+        report = {}
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            data = self.appdata(package_id, name)
+            if data is not None:
+                report = dict(line.split("=", 1) for line in data.decode().splitlines() if "=" in line)
+                if report.get("instance") == str(instance) and report.get("done") == "1":
+                    break
+            time.sleep(1.0)
+        return report
+
+    def display(self, cycles):
+        install_s = self.install(self.elf_dir / "rep4_display.app.elf", DISPLAY_ID, "REP4 display")
+        self.record("display install", True, install_s=round(install_s, 2))
+        try:
+            for index in range(cycles):
+                self.display_cycle(index)
+        finally:
+            self.remove(DISPLAY_ID)
+
+    def display_cycle(self, index):
+        # The application starts on a lit screen: the user's timeout may have
+        # turned it off since the last step.
+        self.tool("roundie_power.py", "screen-on")
+        time.sleep(1.0)
+        before = self.json_tool("roundie_power.py", "status")
+        offset, running = self.launch(DISPLAY_ID)
+        instance = running["instance"]
+        # The application reaches PHASE_OFF once the GUI applied and dropped
+        # its brightness lease; the log line only says when to act, the file
+        # carries the result.
+        ready = self.wait_log(r"DIAG display ready for screen-off", offset, 10) is not None
+        self.tool("roundie_power.py", "screen-off")
+        time.sleep(2.0)
+        off = self.json_tool("roundie_power.py", "status")
+        self.tool("roundie_power.py", "screen-on")
+        report = self.report_file(DISPLAY_ID, "display.txt", instance, 45)
+        after = self.json_tool("roundie_power.py", "status")
+        fresh = report.get("instance") == str(instance) and report.get("done") == "1"
+        values = {key: int(value) for key, value in report.items() if re.fullmatch(r"-?\d+", value)}
+        checks = fresh and values.get("fail", 1) == 0 and values.get("pass", 0) > 0 and values.get("phase") == 5
+        # The user's level is the board's own report; the lease never changed it.
+        user = values.get("user_brightness") == before.get("brightness") == after.get("brightness")
+        self.record(f"display[{index}] checks", checks and user, report=report, ready_marker=ready,
+                    brightness=(before.get("brightness"), after.get("brightness")),
+                    pm=(before.get("state"), off.get("state"), after.get("state")))
+        stopped, unloaded, took = self.stop_unload(instance)
+        account = self.accounting(unloaded)
+        self.record(f"display[{index}] reclaim", account["state"] == "UNLOADED" and account["alloc"] == 0 and
+                    account["outstanding"] == 0 and account["error"] == "" and
+                    account["acquired"] == account["released"] + account["reclaimed"],
+                    stop_unload_s=round(took, 3), stopped=STATES[stopped["state"]], **account)
+
     def fault(self, number):
         elf = self.elf_dir / f"rep4_fault{number}.app.elf"
         self.install(elf, FAULT_ID, f"ABI4 Fault {number}")
@@ -526,6 +587,8 @@ def main():
             runner.ack([int(v) for v in args.holds.split(",")])
         if "power" in only:
             runner.power(args.cycles)
+        if "display" in only:
+            runner.display(args.cycles)
         if "fault" in only:
             for number in (int(n) for n in args.faults.split(",")):
                 runner.fault(number)
