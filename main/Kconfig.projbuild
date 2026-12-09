@@ -38,8 +38,9 @@ config ROUNDIE_REP4_CALLBACK_BUDGET_US
     range 1000 1000000
     default 100000
     help
-        The run-to-completion budget reported by core limits(). Callbacks over
-        it are counted in the executor budget statistics.
+        The run-to-completion budget of every application callback (ABI 1-4),
+        reported by core limits(). Callbacks over it are counted in the
+        executor budget statistics and logged; it is not enforced.
 
 config ROUNDIE_REP4_BATCH_US
     int "Event batch budget in microseconds"

@@ -61,7 +61,8 @@ application that descends into the red zone is aborted as
 `app_stack_overflow`. It waits at most 10 ms for system work; this is a scheduling granularity,
 not a latency guarantee. Task watchdog subscription covers native execution
 and teardown, and is removed while waiting. Every callback and entry is timed;
-exceeding the existing 100 ms soft budget sets a sticky diagnostic and warning.
+exceeding the soft budget (`CONFIG_ROUNDIE_REP4_CALLBACK_BUDGET_US`, default
+100 ms, the same value for every ABI) sets a sticky diagnostic and warning.
 A timeout does not mean instructions stopped. Non-returning native code is
 left to the configured watchdog/BootGuard; no task deletion or forced unload.
 
@@ -76,7 +77,8 @@ corrupts memory below the stack and appears as an unrelated panic
 
 Budget counters (M9, `roundie_elf_budget()`), kept per instance (reset on
 prepare) and per boot: callback durations in five buckets (< 1 ms, < 10 ms,
-< 80 ms, 80–100 ms near, > 100 ms over; exactly 100 ms is within the budget),
+< 80 % of the budget, near up to the budget, over it; with the default 100 ms:
+< 80 ms, 80–100 ms near, > 100 ms over; exactly the budget is within it),
 the longest callback, the longest post-to-dispatch latency, the mailbox peak,
 and events dropped (queue full, `ESP_ERR_NO_MEM` to the poster), coalesced,
 rejected (stale instance or not admitted) and discarded (queued, then cleared

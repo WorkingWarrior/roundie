@@ -40,8 +40,12 @@
 #define CONFIG_ROUNDIE_REP4_ACK_TIMEOUT_US 200000
 #endif
 #ifndef CONFIG_ROUNDIE_REP4_CALLBACK_BUDGET_US
-#define CONFIG_ROUNDIE_REP4_CALLBACK_BUDGET_US 100000
+#define CONFIG_ROUNDIE_REP4_CALLBACK_BUDGET_US ROUNDIE_ELF_CALLBACK_BUDGET_US
 #endif
+/* One soft budget for every ABI: the one ABI 4 limits report is the one
+ * the executor counts and warns about. Near is 80 % of it. */
+#define CALLBACK_BUDGET_US ((uint32_t)CONFIG_ROUNDIE_REP4_CALLBACK_BUDGET_US)
+#define CALLBACK_NEAR_US (CALLBACK_BUDGET_US / 5U * 4U)
 /* Guaranteed alignment of core alloc(): the system heap's minimum. */
 #define CORE4_ALLOC_ALIGNMENT 4U
 /* Bookkeeping before each ABI 4 block; a multiple of every heap alignment. */
@@ -1264,7 +1268,7 @@ static void core4_boot(void)
     limits.timer_quota = CONFIG_ROUNDIE_REP4_TIMER_QUOTA;
     limits.timer_min_period_us = CONFIG_ROUNDIE_REP4_TIMER_MIN_PERIOD_US;
     limits.heap_quota_bytes = CONFIG_ROUNDIE_REP4_HEAP_QUOTA_BYTES;
-    limits.callback_budget_us = CONFIG_ROUNDIE_REP4_CALLBACK_BUDGET_US;
+    limits.callback_budget_us = CALLBACK_BUDGET_US;
     limits.alloc_alignment = CORE4_ALLOC_ALIGNMENT;
     rep4_core_init(&core4, services4, sizeof(services4) / sizeof(services4[0]), seeds, &limits);
     core4_ready = true;
@@ -1333,10 +1337,10 @@ static unsigned budget_bucket(uint32_t elapsed_us)
     if (elapsed_us < 10000U) {
         return 1;
     }
-    if (elapsed_us < ROUNDIE_ELF_CALLBACK_NEAR_US) {
+    if (elapsed_us < CALLBACK_NEAR_US) {
         return 2;
     }
-    if (elapsed_us <= ROUNDIE_ELF_CALLBACK_BUDGET_US) {
+    if (elapsed_us <= CALLBACK_BUDGET_US) {
         return 3;
     }
     return 4;
@@ -1385,9 +1389,9 @@ static void callback_finished(int64_t started)
     if (elapsed > status.callback_max_us) {
         status.callback_max_us = elapsed;
     }
-    if (elapsed > ROUNDIE_ELF_CALLBACK_BUDGET_US) {
+    if (elapsed > CALLBACK_BUDGET_US) {
         status.over_budget = true;
-        ESP_LOGW("elf", "Callback exceeded 100 ms: %" PRIu32 " us", elapsed);
+        ESP_LOGW("elf", "Callback exceeded its %" PRIu32 " us budget: %" PRIu32 " us", CALLBACK_BUDGET_US, elapsed);
     }
     roundie_lock(&lock);
     budget_callback(&budget, elapsed);

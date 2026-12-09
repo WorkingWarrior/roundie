@@ -198,9 +198,10 @@ void roundie_elf_set_allowed(bool allowed);
 
 /* Soft callback budget (docs/app-lifecycle.md). A callback is timed after it
  * returns; native code cannot be interrupted, so exceeding the budget is
- * counted, never enforced. Near-budget callbacks are counted separately. */
+ * counted, never enforced. Near-budget callbacks (80 % of it and more) are
+ * counted separately. The default here; CONFIG_ROUNDIE_REP4_CALLBACK_BUDGET_US
+ * sets the value for every ABI, and ABI 4 reports it in its limits. */
 #define ROUNDIE_ELF_CALLBACK_BUDGET_US 100000U
-#define ROUNDIE_ELF_CALLBACK_NEAR_US 80000U
 /* Callback durations: below 1 ms, below 10 ms, below the near threshold,
  * near (up to and including the budget), over the budget. */
 #define ROUNDIE_ELF_BUDGET_BUCKETS 5U
