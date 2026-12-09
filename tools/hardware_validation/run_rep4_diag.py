@@ -123,6 +123,17 @@ class Runner:
                         "--id", package_id, "--name", name, "--version", "1.0.0"], check=True, capture_output=True)
         return rpk
 
+    def wait_admitted(self, timeout):
+        # Packages are admitted only in normal mode after the stable stage
+        # (CONFIG_ROUNDIE_BOOT_STABILITY_SECONDS after boot).
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            status = self.json_tool("roundie_package.py", "status", check=False)
+            if status.get("allowed") == 1:
+                return True
+            time.sleep(1.0)
+        return False
+
     def install(self, elf, package_id, name):
         installed = [app[0] for app in self.json_tool("roundie_package.py", "list")["apps"]]
         if package_id in installed:
@@ -301,11 +312,17 @@ class Runner:
                            crash_digest=record.get("digest"), raw_reset=record.get("raw_reset"),
                            cause_latch=cause.get("cause", {}).get("latch"),
                            panic=[l for l in text.splitlines() if re.search(r"Guru|panic|watchdog|Backtrace|stack", l)][:8])
-            # docs/crash-diagnostics.md: the record names the application
-            # (origin app_*); fault 4 is a stack overflow of either kind.
+            # docs/safe-mode.md "Application faults": an app_* origin blocks
+            # the package and the device starts normally; the next launch is
+            # refused. Removing it (below) unblocks: faults 5 and 6 launch
+            # the same id again.
+            admitted = self.wait_admitted(30)
+            refused = self.tool("roundie_package.py", "launch", FAULT_ID, check=False)
+            blocked = refused.returncode != 0 and "launch-blocked-package" in refused.stdout + refused.stderr
+            details.update(admitted=admitted, blocked=blocked, blocked_log="is blocked until" in self.log_since(offset))
             origin = record.get("origin") or ""
-            named = origin.endswith("stack_overflow") if number == 4 else origin.startswith("app_")
-            passed = booted is not None and safe["safe"] == 0 and named
+            named = origin.startswith("app_")
+            passed = booted is not None and safe["safe"] == 0 and named and blocked
             if number == 2:
                 passed = passed and "watchdog" in text.lower()
             self.record(f"fault{number}", passed, safe_before=safe_before["safe"], **details)

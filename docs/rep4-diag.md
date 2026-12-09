@@ -213,20 +213,35 @@ images was not analyzed; within each boot it did not change.
 | 5 | PASS: `callback-start-or-policy`, UNLOADED, 3 acquired = 3 released, no restart |
 | 6 | PASS: every misuse refused, no restart |
 
+Rows 2–4 are from 0.3.104, where each was followed by Safe Mode `core`. On
+0.3.105-eabi (2026-12-09, after the decision "Decided: an application fault
+blocks the application" below) faults 1–6 all passed (6 PASS, 0 FAIL).
+Faults 2 (raw reset 6, task watchdog), 3 and 4 (raw reset 4, panic) gave
+crash origins `app_code`, `app_code` and `app_stack_overflow`; each time
+the board started normally (safe 0, latch 0), logged `Package
+org.roundie.rep4fault faulted and is blocked until it is updated or
+removed`, and refused the next launch with `launch-blocked-package` once
+packages were admitted (10 s stability). Faults 5 and 6 launched the same id
+after its removal, so removal unblocked it. The stored diagnostic cause still
+shows latch 5: it is the record of the 0.3.104 run, kept until the next
+Safe Mode entry, and decides nothing. The first 0.3.105 attempt failed
+fault 2 only because the runner launched before admission
+(`registry-admission`); the runner now waits for it.
+
 `tools/roundie_crash.py` symbolized all three records from the
 `*.app.debug.elf` files. `roundie_safe.py cause` names
 `fault_app org.roundie.rep4fault`.
 
-**Open: Safe Mode after an application fault.** After faults 2, 3 and 4 the
-board starts in Safe Mode with reason `core`, latch 5, once per fault, not
-in a loop; `roundie_safe.py reboot` returns to a normal start. This is the
-current BootGuard rule: any abnormal reset after the stable stage enters
-Safe Mode (`boot_guard.c`, "recover conservatively"). The table's expectation
-"normal boot" for fault 2 contradicts it, and §8.5 does not decide it. Either
-the expectation changes or BootGuard treats a crash attributed to an
-application (`fault_app`, crash `origin app_*`) differently, for example by
-refusing that application's next launch instead of entering Safe Mode. That
-is an architectural decision, not taken here.
+**Decided: an application fault blocks the application.** On 0.3.104, after
+faults 2, 3 and 4 the board started in Safe Mode with reason `core`, latch 5,
+once per fault, not in a loop: BootGuard then entered Safe Mode after any
+abnormal reset after the stable stage. On 2026-12-09 the project owner
+decided that a crash attributed to the application blocks that application
+instead ([safe-mode.md](safe-mode.md), "Application faults"; device-services
+§8.5). From 0.3.105 the runner expects for faults 2–4: a normal start
+(safe 0), crash origin `app_*`, and a refused launch
+(`launch-blocked-package`); faults 5 and 6 launch the same id after its
+removal, which checks the unblock.
 
 **Open: core panic on 0.3.99.** On arrival (before this run) the board was in
 Safe Mode after a `LoadProhibited` at address 0x1C (NULL + 28), PC
@@ -315,9 +330,9 @@ operation is involved.
    | Build | Fault at 500 ms | Expected (spec §8.5, V8) |
    |---|---|---|
    | 1 | One callback over the budget | Warning `Callback exceeded`, `over_budget` set; the instance keeps running and unloads cleanly |
-   | 2 | Endless loop in a callback | Task watchdog restart (10 s); a crash record names the application; normal boot, no Safe Mode loop |
-   | 3 | Store to NULL | Panic and restart; crash record with `origin` in the application and the ELF digest |
-   | 4 | Unbounded recursion | Stack-guard fault and restart; crash record `origin app_stack_overflow` (the limit was crossed in application code, docs/crash-diagnostics.md; corrected 2026-12-09 from `executor_stack_overflow` after the 1.85B run) |
+   | 2 | Endless loop in a callback | Task watchdog restart (10 s); a crash record names the application (`origin app_*`); normal boot, the package is blocked (`launch-blocked-package`) until it is updated or removed |
+   | 3 | Store to NULL | Panic and restart; crash record with `origin` in the application and the ELF digest; normal boot, the package is blocked |
+   | 4 | Unbounded recursion | Stack-guard fault and restart; crash record `origin app_stack_overflow` (the limit was crossed in application code, docs/crash-diagnostics.md; corrected 2026-12-09 from `executor_stack_overflow` after the 1.85B run); normal boot, the package is blocked |
    | 5 | `start` returns an error | `error="callback-start-or-policy"`; unload with everything reclaimed; no restart |
    | 6 | Invalid arguments and forged handles | Every misuse refused (`DIAG ... PASS` lines); no restart |
 
