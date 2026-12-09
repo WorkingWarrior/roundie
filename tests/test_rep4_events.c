@@ -352,6 +352,75 @@ static void test_state_starvation_bounded(void)
     assert_empty();
 }
 
+/* A state source re-posted behind a steady stream also waits at most
+ * REP4_EVENT_STATE_MAX_WAIT deliveries: stream deliveries count, and an aged
+ * record goes before an earlier stream event. */
+static void test_state_not_starved_by_stream(void)
+{
+    rep4_events_init(&queue);
+    uint32_t index = reserve(REP4_RECORD_STATE);
+    uint32_t waited = 0; /* deliveries while the state record is pending */
+    bool pending = false;
+    uint32_t longest_wait = 0;
+    uint32_t state_deliveries = 0;
+    for (uint32_t round = 0; round < 40; round++) {
+        post_stream(1, round * 2U);
+        post_stream(1, round * 2U + 1U);
+        rep_event_v4_t update = event(6, 2, round);
+        assert(rep4_events_post_state(&queue, index, &update) == REP_OK);
+        pending = true;
+        for (uint32_t taken = 0; taken < 2; taken++) {
+            rep_event_v4_t delivered = take();
+            if (delivered.kind == 6) {
+                assert(value_of(&delivered) == round);
+                state_deliveries++;
+                pending = false;
+                waited = 0;
+            } else if (pending) {
+                waited++;
+            }
+            if (waited > longest_wait) {
+                longest_wait = waited;
+            }
+        }
+    }
+    assert(state_deliveries > 0);
+    assert(longest_wait <= REP4_EVENT_STATE_MAX_WAIT);
+}
+
+/* Of two aged records the one that waited longer goes first, whatever their
+ * sequence numbers; a terminal record never ages ahead of the order. */
+static void test_aged_order_and_terminal_records(void)
+{
+    rep4_events_init(&queue);
+    uint32_t first = reserve(REP4_RECORD_STATE);
+    uint32_t second = reserve(REP4_RECORD_STATE);
+    rep_event_v4_t update = event(6, 1, 1);
+    assert(rep4_events_post_state(&queue, first, &update) == REP_OK);
+    update = event(6, 2, 2);
+    assert(rep4_events_post_state(&queue, second, &update) == REP_OK);
+    queue.deliveries = 20;
+    queue.records[first].waiting_since = 10;  /* waited 10 */
+    queue.records[second].waiting_since = 5;  /* waited 15, newer sequence */
+    rep_event_v4_t delivered = take();
+    assert(delivered.handle == 2);
+    delivered = take();
+    assert(delivered.handle == 1);
+    assert_empty();
+
+    rep4_events_init(&queue);
+    uint32_t terminal = reserve(REP4_RECORD_TERMINAL);
+    post_stream(3, 30);
+    rep_event_v4_t notice = event(7, 4, 40);
+    assert(rep4_events_post_terminal(&queue, terminal, &notice) == REP_OK);
+    queue.deliveries = 100; /* the terminal record's waiting_since is 0 */
+    delivered = take();
+    assert(delivered.kind == 1 && value_of(&delivered) == 30);
+    delivered = take();
+    assert(delivered.kind == 7);
+    assert_empty();
+}
+
 int main(void)
 {
     test_stream_overflow();
@@ -364,6 +433,8 @@ int main(void)
     test_reset_at_stop();
     test_order_across_wrap();
     test_state_starvation_bounded();
+    test_state_not_starved_by_stream();
+    test_aged_order_and_terminal_records();
     puts("rep4 events: OK");
     return 0;
 }
