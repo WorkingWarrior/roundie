@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""ABI 4 foundation layout conformance (include/rep/rep4.h, docs/device-services.md §4, T1-T3).
+"""ABI 4 foundation layout conformance (include/rep/rep4.h and rep4_storage.h,
+docs/device-services.md §4, T1-T3).
 
 Compiles layout_probe.c with every available target toolchain, extracts the
 layout table from the object's .rep_layout section with objcopy (nothing is
@@ -8,7 +9,7 @@ executed on the target), and checks that
   * every data struct has one identical layout on all targets;
   * native structs (pointer tables) match the expected size for their pointer
     width;
-  * the public header compiles cleanly as C11, C17, C23, C++17 and C++20.
+  * the public headers compile cleanly as C11, C17, C23, C++17 and C++20.
 
 EXPECTED_DATA is the golden layout: a change to it is an ABI change and needs
 the matching decision in docs/device-services.md.
@@ -28,7 +29,7 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 PROBE = os.path.join(HERE, "layout_probe.c")
 INCLUDE = os.path.join(os.path.dirname(os.path.dirname(HERE)), "include")
-HEADER = os.path.join(INCLUDE, "rep", "rep4.h")
+HEADERS = [os.path.join(INCLUDE, "rep", name) for name in ("rep4.h", "rep4_storage.h")]
 ESP_TOOLS = os.path.expanduser("~/.espressif/tools")
 
 FIELDS = [
@@ -46,12 +47,15 @@ FIELDS = [
     "service_decl.size", "service_decl.features",
     "manifest_header.size", "manifest_header.count",
     "manifest.size", "manifest.services", "timer_event.size",
+    "storage_completion.size", "storage_completion.file_size",
+    "storage.size", "storage.write", "storage.result",
 ]
 # Data-struct fields must agree on every target, except alignment of structs
 # holding uint64_t, which may be 4 on i386 without changing any offset.
 NATIVE = {"magic", "pointer_size", "uint64_align", "event.align",
           "core.size", "core.service_info", "core.handle_status",
-          "descriptor.size", "descriptor.on_event", "descriptor.destroy"}
+          "descriptor.size", "descriptor.on_event", "descriptor.destroy",
+          "storage.size", "storage.write", "storage.result"}
 EXPECTED_DATA = {
     "service_info.size": 32, "service_info.features": 20,
     "event.size": 64, "event.monotonic_us": 24, "event.data": 40,
@@ -64,6 +68,7 @@ EXPECTED_DATA = {
     "service_decl.size": 16, "service_decl.features": 8,
     "manifest_header.size": 32, "manifest_header.count": 16,
     "manifest.size": 64, "manifest.services": 32, "timer_event.size": 8,
+    "storage_completion.size": 8, "storage_completion.file_size": 4,
 }
 
 
@@ -76,6 +81,9 @@ def native_expected(pointer_size):
         "descriptor.size": 8 + 7 * pointer_size,
         "descriptor.on_event": 8 + 2 * pointer_size,
         "descriptor.destroy": 8 + 6 * pointer_size,
+        "storage.size": header + 5 * pointer_size,
+        "storage.write": header + pointer_size,
+        "storage.result": header + 4 * pointer_size,
     }
 
 
@@ -164,7 +172,9 @@ def header_matrix(workdir):
     source_cpp = os.path.join(workdir, "header.cpp")
     for path in (source_c, source_cpp):
         with open(path, "w") as handle:
-            handle.write('#include "%s"\nint rep4_header_probe;\n' % HEADER)
+            # rep4_storage.h first: it must include what it needs.
+            handle.write("".join('#include "%s"\n' % header for header in reversed(HEADERS)) +
+                         "int rep4_header_probe;\n")
     matrix = []
     for compiler in ("gcc", "clang"):
         path = host_tool(compiler)
@@ -178,7 +188,7 @@ def header_matrix(workdir):
                 matrix.append(([path, "-std=" + standard], source_cpp))
     for command, source in matrix:
         run = subprocess.run(command + ["-fsyntax-only", "-Wall", "-Wextra", "-pedantic",
-                                        "-Werror", source], capture_output=True, text=True)
+                                        "-Werror", "-I" + INCLUDE, source], capture_output=True, text=True)
         label = " ".join([os.path.basename(command[0])] + command[1:])
         status = "ok" if run.returncode == 0 else "FAIL"
         print("header  %-22s %s" % (label, status))

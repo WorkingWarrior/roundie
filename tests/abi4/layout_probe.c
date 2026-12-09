@@ -1,9 +1,11 @@
-/* Layout probe for the public ABI 4 header (include/rep/rep4.h). Compiled,
+/* Layout probe for the public ABI 4 headers (include/rep/rep4.h and
+ * rep4_storage.h). Compiled,
  * never run: the numbers land in a dedicated section that
  * check_abi4_layout.py extracts with objcopy, so cross toolchains need no
  * target to execute. The manifest macro is expanded too, so its layout is
  * checked by the same compilers. */
 #include "rep/rep4.h"
+#include "rep/rep4_storage.h"
 
 #define FIELD(type, member) (uint32_t)offsetof(type, member)
 
@@ -51,4 +53,9 @@ __attribute__((used, section(".rep_layout"))) const uint32_t rep4_layout[] = {
     (uint32_t)sizeof(rep4_probe_manifest),
     FIELD(__typeof__(rep4_probe_manifest), services),
     (uint32_t)sizeof(rep_core_timer_event_t),
+    (uint32_t)sizeof(rep_storage_completion_t),
+    FIELD(rep_storage_completion_t, file_size),
+    (uint32_t)sizeof(rep_storage_service_v1_t),
+    FIELD(rep_storage_service_v1_t, write),
+    FIELD(rep_storage_service_v1_t, result),
 };
