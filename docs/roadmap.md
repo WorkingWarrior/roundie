@@ -177,6 +177,8 @@ Kontrakt ABI 4 ([device-services.md](device-services.md) §12.6–12.7) zmienia 
 
 **Zależności i nakład.** Komponent `espressif/esp_sysview` (pobranie wymaga zgody), **S–M**.
 
+**Stan (2026-12-09, 0.3.149).** Audyt wykonany na 1.85B, metodologia i wyniki w [performance-tracing.md](performance-tracing.md). SystemView jest opcjonalnym buildem diagnostycznym (`-DROUNDIE_TRACE=ON`); w buildzie produkcyjnym kod jest identyczny (objdump). **Przyczyna (fakt):** tylko rdzeń 0 liczy ticki, więc timeout executora (rdzeń 1) czyni go gotowym bez przerwania międzyrdzeniowego; rdzeń 1 uruchamia go dopiero przy swoim ticku, mediana 4991 µs. Post z rdzenia 0 w tym czasie także nie przerywa rdzenia 1. Naprawiono wywołania FreeRTOS pod spinlockiem w power, display, motion, launcherze i mostku UI (test hosta z licznikiem sekcji krytycznej, mutacje). Terminy aplikacji krótsze niż 10 ms kończy teraz esp_timer z dokładnością do µs. Wariant z timerem dla każdego oczekiwania odrzucono: dodawał 30 µs do każdego zdarzenia motion. Tick rate i taktowanie CPU bez zmian. Bramka: przyczyna zidentyfikowana; post z rdzenia 0 trafiający w okno timeoutu nadal może czekać do pół ticka, co uzasadniono pomiarem. **Obserwacje bez naprawy:** polling io_worker co 10 ms, fałszywe trafienia monitora stosu, przepełnienie odpowiedzi `HEALTH`.
+
 ## Decyzja po E5
 
 Porównać wartość grafiki, sieci i radia z wynikami obu płytek. Użyć delty E0, największych wolnych bloków, zapasów stosów, dokładności alarmów i budżetu energetycznego. Można zakończyć na funkcjach offline, wykonać samą grafikę albo przejść do sieci. E7 nie potrzebuje E6. Zgoda na dalszy etap nie zastępuje jego bramki sprzętowej.

@@ -1420,13 +1420,14 @@ not as the original design:
 - **Sampler on the executor's core.** Measured (1.85B, temporary probes, not
   committed): woken from core 0 the executor ran 3.4 ms after the post on
   average (max 6.2 ms), with the screen on or off; from core 1 0.15 ms.
-  Pinning is an optimization for this producer only; it does not explain
-  the delay, which probably applies to every producer on core 0 posting to
-  the executor. **PENDING** as a separate performance audit (roadmap E5a):
-  method, a JTAG trace (OpenOCD app_trace with SystemView) of the post, the
-  semaphore give, the scheduler's cross-core yield and the executor's run,
-  for a core-0 and a core-1 producer; criterion, the cause identified and
-  the delay below 0.5 ms or explained.
+  Pinning is an optimization for this producer only. Cause (E5a, verified
+  with a SystemView trace, docs/performance-tracing.md §4): only core 0
+  counts ticks, so the executor's tick timeout makes it ready on core 0
+  without an interrupt to core 1, which runs it at its own tick half a
+  period later (median 4991 µs at 100 Hz); a post from core 0 in that
+  interval does not interrupt core 1 either. With the sampler on core 1
+  both see the same tick. Since 0.3.149 an application deadline below
+  10 ms ends the executor's wait with an esp_timer instead (§6 there).
 
 Driver (verified on the 1.85B, 0.3.131–0.3.139). The chip reads WHO_AM_I
 0x05 and REVISION_ID 0x7C: the QMI8658**A** (datasheet rev A, QST 2022).
