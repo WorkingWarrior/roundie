@@ -1529,7 +1529,10 @@ static int32_t abi4_stop(const rep_context_v4_t *context)
         rep_handle_t current = abi4_data.audio_sessions[audio_session_count - 1U];
         assert(audio_app->write(id, current, abi4_data.audio_pcm, 8) == REP_ERR_STALE);
         rep_handle_t *next = &abi4_data.audio_sessions[audio_session_count];
+        /* Refused before the speaker is touched: no stream opened. */
+        uint32_t opens = mock_audio.opens;
         assert(audio_app->open(id, 16000, 1, 50, next) == REP_ERR_STOPPING && *next == 0);
+        assert(mock_audio.opens == opens);
         return REP_OK;
     }
     if (abi4_mode == 9) {
