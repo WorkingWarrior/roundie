@@ -1,8 +1,8 @@
 #pragma once
 /* QMI8658 6-axis IMU on the shared I2C master (both boards, address 0x6B).
- * Register values follow the QMI8658A datasheet; each is an assumption until
- * the board check (WHO_AM_I, gravity magnitude and sign) confirms it,
- * docs/device-services.md section 12.9. */
+ * Register values and timings follow the QMI8658A datasheet rev A (QST,
+ * 2022): the 1.85B's chip reads REVISION_ID 0x7C, the A's value (the C
+ * datasheet gives 0x79 and other timings), docs/device-services.md 12.9. */
 #include <stdbool.h>
 #include <stdint.h>
 #include "roundie_motion.h"
@@ -12,12 +12,9 @@
 #define QMI8658_GYRO_RANGE_DPS 512U   /* +/- 512 degree per second */
 #define QMI8658_PERIOD_MIN_US 20000U  /* 50 Hz: a read holds the 100 kHz bus 2.2 ms (1.85B) */
 #define QMI8658_PERIOD_MAX_US 1000000U
-/* Readings this soon after start are not used, nor the first new output
- * after it. Measured on the 1.85B (0.3.125p, 0.3.126): the first new
- * accelerometer output after a start had full-scale or fixed values (-2777 mg
- * on z), read 20-24 ms after the start and, after the first start since
- * boot, also later than 40 ms; the next was right. */
-#define QMI8658_SETTLE_US 40000
+/* Datasheet tables 7-8 and section 7.4: from a software reset to the first
+ * write (system turn-on time, at most 15 ms). */
+#define QMI8658_RESET_US 15000
 
 /* Where each screen axis (x right, y up, z out of the screen) comes from:
  * the chip axis 0..2 and a sign. */
@@ -29,15 +26,22 @@ typedef struct {
 /* Pure: output data rate code (CTRL2/CTRL3 bits 3..0) for a sampling period,
  * at least two output samples per read. */
 uint8_t qmi8658_rate_code(uint32_t period_us);
-/* One read: STATUS0 to the last gyroscope byte (19 bytes); the axes start
- * at QMI8658_BLOCK_DATA (AX_L, 0x35). */
-#define QMI8658_BLOCK_BYTES 19U
-#define QMI8658_BLOCK_DATA 7U
+/* Pure: from enabling the sensors to the first correct output (datasheet
+ * tables 7-8: accelerometer 3 ms + 3/ODR, gyroscope 150 ms + 3/ODR; with
+ * the gyroscope on, the gyroscope's output rate applies to both). */
+uint32_t qmi8658_settle_us(bool gyro, uint8_t rate_code);
+/* One read: STATUSINT (0x2D) to the last gyroscope byte (20 bytes); the
+ * axes start at QMI8658_BLOCK_DATA (AX_L, 0x35). */
+#define QMI8658_BLOCK_BYTES 20U
+#define QMI8658_BLOCK_DATA 8U
 /* Pure: the block to the screen frame (accel x, y, z, then gyro x, y, z,
- * little endian). Without the STATUS0 data-available flag the reading is not
- * new: invalid. An all-zero acceleration (no conversion yet) is invalid too. */
+ * little endian). Without STATUSINT Avail (a locked sample) and the STATUS0
+ * data-available flag the reading is not new: invalid. An all-zero acceleration (no conversion yet) is invalid too. */
 void qmi8658_convert(const uint8_t block[QMI8658_BLOCK_BYTES], bool gyro, const qmi8658_axes_t *axes,
                      roundie_motion_reading_t *out);
+/* Pure: the block's sample time stamp, the chip's output counter (24 bits,
+ * circular, datasheet section 5.6). An unchanged value means no new output. */
+uint32_t qmi8658_timestamp(const uint8_t block[QMI8658_BLOCK_BYTES]);
 
 #ifdef ESP_PLATFORM
 #include "driver/i2c_master.h"
@@ -49,19 +53,38 @@ typedef struct {
     bool present;
     bool running;
     bool gyro;
-    int64_t started_us; /* esp_timer time of the last start */
-    bool settled;       /* the first new output since the start was dropped */
+    uint32_t period_us;
+    bool configured;     /* CTRL1 written after the reset */
+    bool powered_down;   /* CTRL1 SensorDisable set */
+    bool primed;         /* the accelerometer ran once since the reset */
+    bool gating_off;     /* AHB clock gating disabled for the locking read */
+    int64_t reset_us;    /* esp_timer time of the software reset */
+    int64_t settled_us;  /* esp_timer time of the first correct output */
+    uint32_t timestamp;  /* of the last fresh output */
+    bool have_timestamp;
+    /* Since the start, logged at the stop (docs section 12.9). */
+    uint32_t reads;
+    uint32_t fresh;
+    uint32_t without_flag;  /* aDA clear */
+    uint32_t same_stamp;    /* aDA set, output counter unchanged */
+    uint32_t outputs;       /* output counter advance over fresh reads */
+    uint32_t same_in_row;
+    uint32_t recoveries;    /* stop and start after stopped outputs */
+    uint32_t stamp_back;    /* output counter went backwards */
 } qmi8658_t;
 
-/* Board start: probes, resets and leaves the sensors disabled. Not present
- * (ESP_ERR_NOT_FOUND) when the chip does not answer with its identity. */
+/* Board start: probes and resets; the configuration (power-down, sensors
+ * off) follows QMI8658_RESET_US later, at the first start or stop, so the
+ * boot does not wait. Not present (ESP_ERR_NOT_FOUND) when the chip does not
+ * answer with its identity. */
 esp_err_t qmi8658_attach(qmi8658_t *imu, i2c_master_bus_handle_t bus, uint32_t scl_hz, const qmi8658_axes_t *axes);
 void qmi8658_detach(qmi8658_t *imu);
 esp_err_t qmi8658_start(qmi8658_t *imu, bool gyro, uint32_t period_us);
-/* Before QMI8658_SETTLE_US after the start: ESP_OK with an invalid reading
- * and no bus transfer. The first new output after that is read and reported
- * invalid. */
+/* Before qmi8658_settle_us() after the start: ESP_OK with an invalid reading
+ * and no bus transfer. A reading is valid only with the data-available flag
+ * and an output counter that moved since the last valid one. */
 esp_err_t qmi8658_read(qmi8658_t *imu, roundie_motion_reading_t *out);
-/* Disables both sensors (the chip's lowest-power state short of a reset). */
+/* Disables both sensors and enters power-down (CTRL1 SensorDisable: typical
+ * 6 uA against 15 uA with the sensors merely off, datasheet table 31). */
 esp_err_t qmi8658_stop(qmi8658_t *imu);
 #endif

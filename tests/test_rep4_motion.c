@@ -169,7 +169,8 @@ static void test_convert(void)
     uint8_t raw[QMI8658_BLOCK_BYTES];
     roundie_motion_reading_t out;
     memset(raw, 0, sizeof(raw));
-    raw[0] = 0x03;
+    raw[0] = 0x01; /* STATUSINT Avail */
+    raw[1] = 0x03; /* STATUS0 aDA, gDA */
     qmi8658_convert(raw, true, &identity, &out);
     assert(!out.accel_valid && !out.gyro_valid);
     put(raw, 0, 1024);   /* 250 mg */
@@ -186,21 +187,28 @@ static void test_convert(void)
     assert(out.gyro_valid);
     assert(out.gyro_ddps[0] == 10 && out.gyro_ddps[1] == -100 && out.gyro_ddps[2] == 1000);
     /* Not new (STATUS0 without aDA): invalid; without gDA: no rotation. */
-    raw[0] = 0x02;
+    raw[1] = 0x02;
     qmi8658_convert(raw, true, &identity, &out);
     assert(!out.accel_valid && !out.gyro_valid && out.accel_mg[2] == 0);
-    raw[0] = 0x01;
+    raw[1] = 0x01;
     qmi8658_convert(raw, true, &identity, &out);
     assert(out.accel_valid && !out.gyro_valid && out.gyro_ddps[2] == 0);
-    raw[0] = 0x03;
+    raw[1] = 0x03;
+    /* No sample available (not locked): invalid even with aDA. */
+    raw[0] = 0x00;
+    qmi8658_convert(raw, true, &identity, &out);
+    assert(!out.accel_valid && !out.gyro_valid);
+    raw[0] = 0x01;
     /* Other status and header bytes are ignored. */
-    for (uint32_t i = 1; i < QMI8658_BLOCK_DATA; i++) {
+    for (uint32_t i = 2; i < QMI8658_BLOCK_DATA; i++) {
         raw[i] = 0xFF;
     }
-    raw[0] = 0xF3;
+    raw[0] = 0x83;
+    raw[1] = 0xF3;
     qmi8658_convert(raw, true, &identity, &out);
     assert(out.accel_valid && out.gyro_valid && out.accel_mg[0] == 250);
-    raw[0] = 0x03;
+    raw[0] = 0x01;
+    raw[1] = 0x03;
     /* Screen x = -chip y, screen y = chip x. */
     qmi8658_convert(raw, true, &rotated, &out);
     assert(out.accel_mg[0] == 500 && out.accel_mg[1] == 250 && out.accel_mg[2] == 1000);
@@ -210,6 +218,30 @@ static void test_convert(void)
     put(raw, 4, INT16_MIN);
     qmi8658_convert(raw, true, &rotated, &out);
     assert(out.accel_mg[0] == 8000 && out.gyro_ddps[0] == 5120);
+}
+
+static void test_settle_and_timestamp(void)
+{
+    /* Accelerometer alone: 3 ms + 3/ODR (250, 125, 62.5, 31.25 Hz). */
+    assert(qmi8658_settle_us(false, 0x05) == 3000U + 12000U);
+    assert(qmi8658_settle_us(false, 0x06) == 3000U + 24000U);
+    assert(qmi8658_settle_us(false, 0x07) == 3000U + 48000U);
+    assert(qmi8658_settle_us(false, 0x08) == 3000U + 96000U);
+    /* With the gyroscope: 150 ms + 3/ODR at the gyroscope rates (224.2,
+     * 112.1, 56.05, 28.025 Hz), rounded up. */
+    assert(qmi8658_settle_us(true, 0x05) == 150000U + 13381U);
+    assert(qmi8658_settle_us(true, 0x06) == 150000U + 26762U);
+    assert(qmi8658_settle_us(true, 0x07) == 150000U + 53524U);
+    assert(qmi8658_settle_us(true, 0x08) == 150000U + 107048U);
+    /* An unknown code takes the slowest rate. */
+    assert(qmi8658_settle_us(true, 0x02) == qmi8658_settle_us(true, 0x08));
+    uint8_t raw[QMI8658_BLOCK_BYTES];
+    memset(raw, 0, sizeof(raw));
+    raw[3] = 0x56;
+    raw[4] = 0x34;
+    raw[5] = 0x12;
+    raw[6] = 0xFF;
+    assert(qmi8658_timestamp(raw) == 0x123456U);
 }
 
 static void test_rate_code(void)
@@ -235,6 +267,7 @@ int main(void)
     test_sample();
     test_convert();
     test_rate_code();
+    test_settle_and_timestamp();
     printf("test_rep4_motion: PASS\n");
     return 0;
 }

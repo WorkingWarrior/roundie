@@ -208,6 +208,13 @@ static void motion_sampler(void *argument)
     uint32_t run_period_us = 0;
     bool running = false;
     bool read_failed = false;
+    /* Power-down until a subscription asks: done here, not at board start,
+     * because the chip needs 15 ms after its reset and runs its accelerometer
+     * once first (components/roundie_board/qmi8658.h). */
+    esp_err_t idle = roundie_board_motion_stop(board);
+    if (idle != ESP_OK) {
+        ESP_LOGW(TAG, "Motion power-down: %s", esp_err_to_name(idle));
+    }
     TickType_t wake = xTaskGetTickCount();
     for (;;) {
         uint32_t period_us = 0;

@@ -4,19 +4,33 @@
 #include "qmi8658.h"
 
 #define REG_WHO_AM_I 0x00
+#define REG_REVISION 0x01
 #define REG_CTRL1 0x02
 #define REG_CTRL2 0x03
 #define REG_CTRL3 0x04
 #define REG_CTRL7 0x08
-#define REG_STATUS0 0x2E /* then STATUS1, TIMESTAMP (3), TEMP (2), AX_L.. */
+#define REG_CTRL8 0x09
+#define REG_CTRL9 0x0A
+#define REG_CAL1_L 0x0B
+#define REG_STATUSINT 0x2D /* then STATUS0, STATUS1, TIMESTAMP (3), TEMP (2), AX_L.. */
+#define REG_GZ_H 0x40
+#define REG_RESET_RESULT 0x4D
 #define REG_RESET 0x60
 
 #define WHO_AM_I_VALUE 0x05
 #define CTRL1_ADDRESS_INCREMENT 0x40 /* little endian (BE bit clear) */
+#define CTRL1_SENSOR_DISABLE 0x01    /* power-down: the 2 MHz oscillator off */
 #define CTRL2_ACCEL_8G 0x20
 #define CTRL3_GYRO_512DPS 0x50
 #define CTRL7_ACCEL_ENABLE 0x01
 #define CTRL7_GYRO_ENABLE 0x02
+#define CTRL7_SYNC_SAMPLE 0x80 /* syncSmpl: reading STATUSINT locks the outputs until GZ_H */
+#define CTRL8_HANDSHAKE_STATUSINT 0x80 /* CTRL9 done in STATUSINT bit 7, not INT1 */
+#define CTRL9_NOP 0x00                  /* also the acknowledgement after CmdDone */
+#define CTRL9_AHB_CLOCK_GATING 0x12
+#define STATUSINT_CMD_DONE 0x80
+#define STATUSINT_AVAILABLE 0x01
+#define RESET_DONE 0x80
 #define STATUS0_ACCEL_NEW 0x01 /* aDA */
 #define STATUS0_GYRO_NEW 0x02  /* gDA */
 #define RESET_VALUE 0xB0
@@ -35,6 +49,23 @@ uint8_t qmi8658_rate_code(uint32_t period_us)
         }
     }
     return rates[sizeof(rates) / sizeof(rates[0]) - 1].code;
+}
+
+uint32_t qmi8658_settle_us(bool gyro, uint8_t rate_code)
+{
+    /* Output rates in mHz for codes 5..8: accelerometer alone, and 6DOF
+     * (datasheet table 26, CTRL2 and CTRL3). */
+    static const uint32_t accel_mhz[] = {250000, 125000, 62500, 31250};
+    static const uint32_t six_dof_mhz[] = {224200, 112100, 56050, 28025};
+    uint32_t index = rate_code >= 0x05 && rate_code <= 0x08 ? (uint32_t)(rate_code - 0x05) : 3U;
+    uint32_t odr_mhz = gyro ? six_dof_mhz[index] : accel_mhz[index];
+    uint32_t three_outputs_us = (uint32_t)((3000000000ULL + odr_mhz - 1U) / odr_mhz);
+    return (gyro ? 150000U : 3000U) + three_outputs_us;
+}
+
+uint32_t qmi8658_timestamp(const uint8_t block[QMI8658_BLOCK_BYTES])
+{
+    return (uint32_t)block[3] | ((uint32_t)block[4] << 8) | ((uint32_t)block[5] << 16);
 }
 
 static int16_t word_at(const uint8_t *raw, uint32_t index)
@@ -57,7 +88,9 @@ void qmi8658_convert(const uint8_t block[QMI8658_BLOCK_BYTES], bool gyro, const 
                      roundie_motion_reading_t *out)
 {
     memset(out, 0, sizeof(*out));
-    const uint8_t status = block[0];
+    /* With syncSmpl, STATUSINT Avail: a sample is available (and locked). */
+    const bool available = (block[0] & STATUSINT_AVAILABLE) != 0;
+    const uint8_t status = block[1];
     const uint8_t *raw = block + QMI8658_BLOCK_DATA;
     int32_t accel[3];
     int32_t rate[3];
@@ -70,7 +103,7 @@ void qmi8658_convert(const uint8_t block[QMI8658_BLOCK_BYTES], bool gyro, const 
         accel[i] = ((int32_t)a * 1000) / 4096;
         rate[i] = ((int32_t)g * 10) / 64;
     }
-    out->accel_valid = any && (status & STATUS0_ACCEL_NEW) != 0;
+    out->accel_valid = available && any && (status & STATUS0_ACCEL_NEW) != 0;
     out->gyro_valid = gyro && out->accel_valid && (status & STATUS0_GYRO_NEW) != 0;
     for (uint32_t i = 0; i < 3U; i++) {
         uint8_t source = axes->source[i];
@@ -88,8 +121,12 @@ void qmi8658_convert(const uint8_t block[QMI8658_BLOCK_BYTES], bool gyro, const 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_timer.h"
+#include "esp_log.h"
+#include <inttypes.h>
 
 #define I2C_TIMEOUT_MS 50
+
+static const char *TAG = "qmi8658";
 
 static esp_err_t write_register(qmi8658_t *imu, uint8_t reg, uint8_t value)
 {
@@ -100,6 +137,79 @@ static esp_err_t write_register(qmi8658_t *imu, uint8_t reg, uint8_t value)
 static esp_err_t read_registers(qmi8658_t *imu, uint8_t reg, uint8_t *data, size_t length)
 {
     return i2c_master_transmit_receive(imu->device, &reg, 1, data, length, I2C_TIMEOUT_MS);
+}
+
+/* CTRL9 protocol (datasheet section 5.9): the command, CmdDone in STATUSINT
+ * (CTRL8 bit 7 selects it instead of INT1, which this driver does not use),
+ * then NOP. Only with syncSmpl clear (section 6.1). */
+static esp_err_t command(qmi8658_t *imu, uint8_t cal1_l, uint8_t value)
+{
+    esp_err_t error = write_register(imu, REG_CAL1_L, cal1_l);
+    if (error == ESP_OK) {
+        error = write_register(imu, REG_CTRL9, value);
+    }
+    for (uint32_t poll = 0; error == ESP_OK && poll < 20U; poll++) {
+        uint8_t status = 0;
+        error = read_registers(imu, REG_STATUSINT, &status, 1);
+        if (error == ESP_OK && (status & STATUSINT_CMD_DONE) != 0) {
+            return write_register(imu, REG_CTRL9, CTRL9_NOP);
+        }
+        vTaskDelay(pdMS_TO_TICKS(1) > 0 ? pdMS_TO_TICKS(1) : 1);
+    }
+    return error == ESP_OK ? ESP_ERR_TIMEOUT : error;
+}
+
+/* Datasheet section 13.5: with syncSmpl cleared, wait 1 ms and read GZ_H,
+ * which releases a lock a STATUSINT read may have left (also the CTRL9
+ * handshake polls STATUSINT). */
+static esp_err_t release_lock(qmi8658_t *imu)
+{
+    vTaskDelay(pdMS_TO_TICKS(1) > 0 ? pdMS_TO_TICKS(1) : 1);
+    uint8_t ignored = 0;
+    return read_registers(imu, REG_GZ_H, &ignored, 1);
+}
+
+static void log_run(const qmi8658_t *imu, const char *why)
+{
+    if (imu->running) {
+        ESP_LOGI(TAG, "QMI8658 run (%s): %" PRIu32 " reads, %" PRIu32 " fresh, %" PRIu32 " without aDA, %" PRIu32
+                      " same stamp, %" PRIu32 " outputs over fresh reads, %" PRIu32 " recoveries, %" PRIu32
+                      " stamp back",
+                 why, imu->reads, imu->fresh, imu->without_flag, imu->same_stamp, imu->outputs, imu->recoveries,
+                 imu->stamp_back);
+    }
+}
+
+/* Once after the reset: address increment, little endian, power-down. */
+static esp_err_t configure(qmi8658_t *imu)
+{
+    if (imu->configured) {
+        return ESP_OK;
+    }
+    int64_t ready_us = imu->reset_us + QMI8658_RESET_US;
+    int64_t now_us = esp_timer_get_time();
+    if (now_us < ready_us) {
+        vTaskDelay(pdMS_TO_TICKS((uint32_t)((ready_us - now_us + 999) / 1000)) + 1);
+    }
+    /* 0x80 after a successful reset (datasheet section 7.4), until the
+     * first sensor start or CTRL9 command overwrites it. */
+    uint8_t reset_result = 0;
+    esp_err_t error = read_registers(imu, REG_RESET_RESULT, &reset_result, 1);
+    if (error == ESP_OK && reset_result != RESET_DONE) {
+        ESP_LOGW(TAG, "QMI8658 reset result 0x%02x", reset_result);
+    }
+    if (error == ESP_OK) {
+        error = write_register(imu, REG_CTRL1, CTRL1_ADDRESS_INCREMENT | CTRL1_SENSOR_DISABLE);
+    }
+    if (error == ESP_OK) {
+        error = write_register(imu, REG_CTRL7, 0);
+    }
+    if (error == ESP_OK) {
+        error = write_register(imu, REG_CTRL8, CTRL8_HANDSHAKE_STATUSINT);
+    }
+    imu->configured = error == ESP_OK;
+    imu->powered_down = imu->configured;
+    return error;
 }
 
 esp_err_t qmi8658_attach(qmi8658_t *imu, i2c_master_bus_handle_t bus, uint32_t scl_hz, const qmi8658_axes_t *axes)
@@ -124,21 +234,20 @@ esp_err_t qmi8658_attach(qmi8658_t *imu, i2c_master_bus_handle_t bus, uint32_t s
     if (error == ESP_OK && identity != WHO_AM_I_VALUE) {
         error = ESP_ERR_NOT_FOUND;
     }
+    uint8_t revision = 0;
+    if (error == ESP_OK) {
+        error = read_registers(imu, REG_REVISION, &revision, 1);
+    }
     if (error == ESP_OK) {
         error = write_register(imu, REG_RESET, RESET_VALUE);
-    }
-    if (error == ESP_OK) {
-        vTaskDelay(pdMS_TO_TICKS(20));
-        error = write_register(imu, REG_CTRL1, CTRL1_ADDRESS_INCREMENT);
-    }
-    if (error == ESP_OK) {
-        error = write_register(imu, REG_CTRL7, 0);
+        imu->reset_us = esp_timer_get_time();
     }
     if (error != ESP_OK) {
         qmi8658_detach(imu);
         return error;
     }
     imu->present = true;
+    ESP_LOGI(TAG, "QMI8658 revision 0x%02x", revision);
     return ESP_OK;
 }
 
@@ -158,7 +267,30 @@ esp_err_t qmi8658_start(qmi8658_t *imu, bool gyro, uint32_t period_us)
         return ESP_ERR_NOT_SUPPORTED;
     }
     uint8_t code = qmi8658_rate_code(period_us);
-    esp_err_t error = write_register(imu, REG_CTRL7, 0);
+    log_run(imu, "restart");
+    esp_err_t error = configure(imu);
+    if (error == ESP_OK) {
+        error = write_register(imu, REG_CTRL7, 0);
+    }
+    if (error == ESP_OK && imu->running) {
+        error = release_lock(imu);
+    }
+    if (error == ESP_OK && imu->powered_down) {
+        /* Out of power-down: the system turn-on time again (datasheet
+         * tables 7-8); CTRL9 commands need the oscillator. */
+        error = write_register(imu, REG_CTRL1, CTRL1_ADDRESS_INCREMENT);
+        vTaskDelay(pdMS_TO_TICKS(QMI8658_RESET_US / 1000U) + 1);
+        imu->powered_down = error != ESP_OK;
+    }
+    if (error == ESP_OK && !imu->gating_off) {
+        /* With I2C the locking read needs the AHB clock gating off
+         * (datasheet section 13.2.1). */
+        error = command(imu, 0x01, CTRL9_AHB_CLOCK_GATING);
+        imu->gating_off = error == ESP_OK;
+        if (error == ESP_OK) {
+            error = release_lock(imu);
+        }
+    }
     if (error == ESP_OK) {
         error = write_register(imu, REG_CTRL2, CTRL2_ACCEL_8G | code);
     }
@@ -166,12 +298,22 @@ esp_err_t qmi8658_start(qmi8658_t *imu, bool gyro, uint32_t period_us)
         error = write_register(imu, REG_CTRL3, CTRL3_GYRO_512DPS | code);
     }
     if (error == ESP_OK) {
-        error = write_register(imu, REG_CTRL7, gyro ? (CTRL7_ACCEL_ENABLE | CTRL7_GYRO_ENABLE) : CTRL7_ACCEL_ENABLE);
+        uint8_t sensors = gyro ? (CTRL7_ACCEL_ENABLE | CTRL7_GYRO_ENABLE) : CTRL7_ACCEL_ENABLE;
+        error = write_register(imu, REG_CTRL7, CTRL7_SYNC_SAMPLE | sensors);
     }
     imu->running = error == ESP_OK;
     imu->gyro = gyro;
-    imu->started_us = esp_timer_get_time();
-    imu->settled = false;
+    imu->period_us = period_us;
+    imu->settled_us = esp_timer_get_time() + qmi8658_settle_us(gyro, code);
+    imu->have_timestamp = false;
+    imu->reads = 0;
+    imu->fresh = 0;
+    imu->without_flag = 0;
+    imu->same_stamp = 0;
+    imu->same_in_row = 0;
+    imu->recoveries = 0;
+    imu->stamp_back = 0;
+    imu->outputs = 0;
     return error;
 }
 
@@ -181,20 +323,76 @@ esp_err_t qmi8658_read(qmi8658_t *imu, roundie_motion_reading_t *out)
     if (!imu->running) {
         return ESP_ERR_INVALID_STATE;
     }
-    if (esp_timer_get_time() - imu->started_us < QMI8658_SETTLE_US) {
+    if (esp_timer_get_time() < imu->settled_us) {
         return ESP_OK;
     }
+    /* One burst from STATUSINT: with syncSmpl, reading it while a sample is
+     * available locks the outputs and reading GZ_H releases them (datasheet
+     * section 13.2.3), so the axes come from one output. The lock takes at
+     * most 48 us at these rates (tables 40-41); the data bytes follow
+     * STATUSINT by 7 bytes on the bus, at least 140 us at 400 kHz. */
     uint8_t block[QMI8658_BLOCK_BYTES];
-    esp_err_t error = read_registers(imu, REG_STATUS0, block, sizeof(block));
+    esp_err_t error = read_registers(imu, REG_STATUSINT, block, sizeof(block));
     if (error != ESP_OK) {
         return error;
     }
+    imu->reads++;
     qmi8658_convert(block, imu->gyro, &imu->axes, out);
-    if (!imu->settled && out->accel_valid) {
-        imu->settled = true;
-        memset(out, 0, sizeof(*out));
+    if (!out->accel_valid) {
+        imu->without_flag++;
+        return ESP_OK;
     }
+    uint32_t stamp = qmi8658_timestamp(block);
+    if (imu->have_timestamp && stamp == imu->timestamp) {
+        imu->same_stamp++;
+        imu->same_in_row++;
+        memset(out, 0, sizeof(*out));
+        /* The rate gives at least two outputs per read (qmi8658_rate_code),
+         * so a repeated stamp means the outputs stopped. Seen on the 1.85B:
+         * the first start after the chip's reset stays locked (STATUSINT
+         * 0x03, the stamp frozen) although every read ends at GZ_H. The
+         * section 13.5 sequence did not restart it; a stop and a start did
+         * (docs section 12.9). */
+        if (imu->same_in_row >= 2U) {
+            ESP_LOGW(TAG, "QMI8658 outputs stopped: STATUSINT 0x%02x STATUS0 0x%02x", block[0], block[1]);
+            uint32_t recoveries = imu->recoveries + 1U;
+            error = qmi8658_stop(imu);
+            if (error == ESP_OK) {
+                error = qmi8658_start(imu, imu->gyro, imu->period_us);
+            }
+            imu->recoveries = recoveries;
+        }
+        return error;
+    }
+    imu->same_in_row = 0;
+    if (imu->have_timestamp) {
+        uint32_t advance = (stamp - imu->timestamp) & 0xFFFFFFU;
+        if (advance > 0x800000U) {
+            imu->stamp_back++;
+        } else {
+            imu->outputs += advance;
+        }
+    }
+    imu->timestamp = stamp;
+    imu->have_timestamp = true;
+    imu->fresh++;
     return ESP_OK;
+}
+
+/* The first start after the chip's reset gave one wrong output and then
+ * none (docs section 12.9), so the first stop runs the accelerometer once:
+ * start, settle, one read, stop. */
+static esp_err_t prime(qmi8658_t *imu)
+{
+    imu->primed = true;
+    esp_err_t error = qmi8658_start(imu, false, 1);
+    if (error == ESP_OK) {
+        vTaskDelay(pdMS_TO_TICKS(qmi8658_settle_us(false, qmi8658_rate_code(1)) / 1000U + 5U) + 1);
+        roundie_motion_reading_t reading;
+        error = qmi8658_read(imu, &reading);
+        ESP_LOGI(TAG, "QMI8658 prime: %s, z %d mg", esp_err_to_name(error), reading.accel_mg[2]);
+    }
+    return error;
 }
 
 esp_err_t qmi8658_stop(qmi8658_t *imu)
@@ -202,7 +400,26 @@ esp_err_t qmi8658_stop(qmi8658_t *imu)
     if (!imu->present) {
         return ESP_OK;
     }
+    if (!imu->primed) {
+        esp_err_t error = prime(imu);
+        if (error != ESP_OK) {
+            ESP_LOGW(TAG, "QMI8658 prime: %s", esp_err_to_name(error));
+        }
+    }
+    log_run(imu, "stop");
     imu->running = false;
-    return write_register(imu, REG_CTRL7, 0);
+    esp_err_t error = configure(imu);
+    if (error == ESP_OK) {
+        error = write_register(imu, REG_CTRL7, 0);
+    }
+    if (error == ESP_OK && imu->gating_off) {
+        error = command(imu, 0x00, CTRL9_AHB_CLOCK_GATING);
+        imu->gating_off = error != ESP_OK;
+    }
+    if (error == ESP_OK && !imu->powered_down) {
+        error = write_register(imu, REG_CTRL1, CTRL1_ADDRESS_INCREMENT | CTRL1_SENSOR_DISABLE);
+        imu->powered_down = error == ESP_OK;
+    }
+    return error;
 }
 #endif
