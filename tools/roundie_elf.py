@@ -130,6 +130,40 @@ def request(port, operation, timeout=8):
     return retry_busy(send)
 
 
+APPDATA_NAME = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]*")
+ESP_ERR_NOT_FOUND = 0x105
+
+
+def appdata(port, package_id, name, timeout=8):
+    """RE1 APPDATA (development builds): an ABI 4 application's private file,
+    at most 640 bytes. None when the file does not exist."""
+    if (APPDATA_NAME.fullmatch(package_id) is None or len(package_id) >= 64 or
+            APPDATA_NAME.fullmatch(name) is None or len(name) >= 32):
+        raise DeviceError("invalid application id or file name")
+
+    def send():
+        request_id = secrets.token_hex(4)
+        deadline = time.monotonic() + timeout
+        write_command(port, f"!RE1 {request_id} APPDATA {package_id} {name}")
+        prefix = f"!RE1 {request_id} ".encode()
+        line = read_serial_reply(port, prefix, deadline, 2048)
+        if line is None or not line.startswith(prefix) or not line.endswith(b"\n"):
+            raise TransportError("no APPDATA reply")
+        code, raw = line[len(prefix):].split(b" ", 1)
+        status = json.loads(raw)
+        check_busy(int(code), status)
+        return int(code), status
+    code, status = retry_busy(send)
+    if code == ESP_ERR_NOT_FOUND:
+        return None
+    if code != 0:
+        raise DeviceError(f"APPDATA refused: {code}")
+    data = bytes.fromhex(status["hex"])
+    if len(data) != status["size"] or status["truncated"] not in (0, 1):
+        raise DeviceError("malformed APPDATA reply")
+    return data
+
+
 def upload(port, path, info):
     before = request(port, "STATUS")
     if not before["allowed"] or before["busy"]:
@@ -230,6 +264,9 @@ def main(argv=None):
         if operation == "event":
             command.add_argument("--value", type=int, required=True)
     commands.add_parser("abort").add_argument("--session", required=True)
+    command = commands.add_parser("appdata", help="an ABI 4 application's private file (development builds)")
+    command.add_argument("package_id")
+    command.add_argument("name")
     args = parser.parse_args(argv)
     try:
         info = inspect(args.file) if args.command in ("inspect", "upload") else None
@@ -252,6 +289,9 @@ def main(argv=None):
                 if not 1 <= args.instance <= 0xffffffff or not 0 <= args.value <= 0xffffffff:
                     raise DeviceError("invalid event instance/value")
                 result = request(port, f"EVENT {args.instance} {args.value}")
+            elif args.command == "appdata":
+                data = appdata(port, args.package_id, args.name)
+                result = {"found": data is not None, "text": data.decode("utf-8", "replace") if data else ""}
             elif args.command == "abort":
                 if re.fullmatch(r"[0-9a-f]{8}", args.session) is None or args.session == "00000000":
                     raise DeviceError("invalid session")

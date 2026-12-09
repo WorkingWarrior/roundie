@@ -15,6 +15,8 @@
 #include "freertos/FreeRTOS.h"
 #include "psa/crypto.h"
 #include "roundie_elf.h"
+#include "roundie_package_format.h"
+#include "rep/rep4_storage.h"
 #include "roundie_app_ui.h"
 #include "roundie_ota_protocol.h"
 #include "roundie_bounded_io.h"
@@ -435,13 +437,108 @@ static void budget_reply(const char *id, esp_err_t error)
     }
 }
 
+/* APPDATA <package id> <name>: the contents of an ABI 4 application's private
+ * file (docs/device-services.md section 12.12), at most APPDATA_MAX bytes, in
+ * hex. Hardware tests read the report a diagnostic application wrote through
+ * the public storage service, so their key assertions do not depend on log
+ * lines that a full buffer can drop. Development builds only; read-only;
+ * the names follow the storage service's rules, so no path leaves the
+ * application's directory. Runs on io_worker, as the storage service does. */
+#define APPDATA_MAX 640U
+
+static bool appdata_name_valid(const char *name, size_t length, size_t limit)
+{
+    if (length == 0 || length >= limit || name[0] == '.') {
+        return false;
+    }
+    for (size_t i = 0; i < length; i++) {
+        char ch = name[i];
+        bool allowed = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') ||
+            ch == '.' || ch == '_' || ch == '-';
+        if (!allowed) {
+            return false;
+        }
+    }
+    return true;
+}
+
+#define APPDATA_RESPONSE (64U + 2U * APPDATA_MAX)
+
+static void appdata_reply(const char *id, esp_err_t error, const char *argument)
+{
+    /* PSRAM for the command's lifetime: a static buffer cost about 2 KiB of
+     * internal RAM in every development build (measured, 0.3.111). */
+    uint8_t *contents = heap_caps_malloc(APPDATA_MAX + APPDATA_RESPONSE, MALLOC_CAP_SPIRAM);
+    if (contents == NULL) {
+        char refused[64];
+        int length = snprintf(refused, sizeof(refused), "\n!RE1 %s %d {}\n", id, (int)ESP_ERR_NO_MEM);
+        if (length > 0 && (size_t)length < sizeof(refused)) {
+            usb_serial_jtag_write_bytes(refused, (size_t)length, pdMS_TO_TICKS(100));
+        }
+        return;
+    }
+    char *response = (char *)contents + APPDATA_MAX;
+    size_t size = 0;
+    bool truncated = false;
+    const char *space = argument != NULL ? strchr(argument, ' ') : NULL;
+    if (error == ESP_OK && space == NULL) {
+        error = ESP_ERR_INVALID_ARG;
+    }
+    if (error == ESP_OK) {
+        size_t id_length = (size_t)(space - argument);
+        const char *name = space + 1;
+        if (!appdata_name_valid(argument, id_length, ROUNDIE_PACKAGE_ID) ||
+            !appdata_name_valid(name, strlen(name), REP_STORAGE_NAME_MAX)) {
+            error = ESP_ERR_INVALID_ARG;
+        } else {
+            char path[sizeof(ROUNDIE_APP_DATA_DIRECTORY) + ROUNDIE_PACKAGE_ID + REP_STORAGE_NAME_MAX + 2];
+            int written = snprintf(path, sizeof(path), "%s/%.*s/%s", ROUNDIE_APP_DATA_DIRECTORY, (int)id_length,
+                                   argument, name);
+            int file = -1;
+            if (written > 0 && (size_t)written < sizeof(path)) {
+                file = roundie_io_open(path, O_RDONLY, 0);
+            }
+            if (file < 0) {
+                error = ESP_ERR_NOT_FOUND;
+            } else {
+                ssize_t got = roundie_io_read(file, contents, APPDATA_MAX);
+                uint8_t extra = 0;
+                if (got < 0) {
+                    error = ESP_FAIL;
+                } else {
+                    size = (size_t)got;
+                    truncated = size == APPDATA_MAX && roundie_io_read(file, &extra, 1) == 1;
+                }
+                roundie_io_close(file);
+            }
+        }
+    }
+    int length = snprintf(response, APPDATA_RESPONSE, "\n!RE1 %s %d {\"size\":%u,\"truncated\":%u,\"hex\":\"",
+                          id, (int)error, (unsigned)size, truncated ? 1U : 0U);
+    if (length <= 0 || (size_t)length + 2U * size + 3U > APPDATA_RESPONSE) {
+        heap_caps_free(contents);
+        return;
+    }
+    static const char digits[] = "0123456789abcdef";
+    size_t used = (size_t)length;
+    for (size_t i = 0; i < size; i++) {
+        response[used] = digits[contents[i] >> 4];
+        response[used + 1] = digits[contents[i] & 0x0F];
+        used += 2;
+    }
+    memcpy(response + used, "\"}\n", 3);
+    used += 3;
+    usb_serial_jtag_write_bytes(response, used, pdMS_TO_TICKS(200));
+    heap_caps_free(contents);
+}
+
 void roundie_elf_command(char *line, bool discard)
 {
     roundie_elf_poll(esp_timer_get_time());
     roundie_ota_command_t command;
     /* Save only the bounded runtime operation before the shared transfer parser
      * tokenizes it. A second STATUS parse validates its exact frame/ID. */
-    char runtime[96] = {0};
+    char runtime[128] = {0}; /* APPDATA: 8 + package id + 1 + name */
     size_t length_in = strlen(line);
     bool start = length_in >= 20 && strncmp(line + 14, "START ", 6) == 0;
     if (length_in >= 14 && length_in - 14 < sizeof(runtime)) {
@@ -456,6 +553,14 @@ void roundie_elf_command(char *line, bool discard)
             ui_error = ui_command(runtime);
         }
         ui_reply(command.id, ui_error);
+        return;
+    }
+    if (strncmp(runtime, "APPDATA ", 8) == 0) {
+        char frame[21];
+        memcpy(frame, line, 14);
+        memcpy(frame + 14, "STATUS", 7);
+        esp_err_t appdata_error = roundie_transfer_parse(frame, discard, "!RE1 ", "RUN", &command);
+        appdata_reply(command.id, appdata_error, appdata_error == ESP_OK ? runtime + 8 : NULL);
         return;
     }
     if (strcmp(runtime, "BUDGET") == 0) {
