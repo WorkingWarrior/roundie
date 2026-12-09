@@ -77,8 +77,13 @@ bool roundie_packages_allowed(void) { return allowed; }
 bool roundie_packages_runtime_busy(void) { return runtime_busy; }
 /* BootGuard's block of a package after an application fault. */
 static char blocked_id[64];
+static uint8_t blocked_digest[32];
+static uint8_t executed_digest[32];
 static bool unblock_fails;
-bool roundie_packages_blocked(const char *id) { return strcmp(blocked_id, id) == 0; }
+bool roundie_packages_blocked(const char *id, const uint8_t elf_digest[32])
+{
+    return strcmp(blocked_id, id) == 0 && memcmp(blocked_digest, elf_digest, 32) == 0;
+}
 bool roundie_packages_unblock(const char *id)
 {
     if (strcmp(blocked_id, id) != 0) {
@@ -140,8 +145,10 @@ bool roundie_elf_manifest_supported(const void *bytes, size_t size, char error[R
     return true;
 }
 
-int roundie_packages_execute(const char *id, uint8_t *bytes, size_t size, uint16_t abi)
+int roundie_packages_execute(const char *id, uint8_t *bytes, size_t size, uint16_t abi,
+                             const uint8_t elf_digest[32])
 {
+    memcpy(executed_digest, elf_digest, sizeof(executed_digest));
     assert(allowed && !runtime_busy && !roundie_packages_busy() && roundie_package_id_valid(id));
     size_t elf_offset = ROUNDIE_PACKAGE_PREFIX + requirements_size();
     assert(size == package_size - elf_offset);
@@ -643,8 +650,16 @@ int main(int argc, char **argv)
     assert(status.count == 0 && allocations == 0 && !roundie_packages_busy());
     fixture(argv[1]);
     assert(stage() == ESP_OK && install() == ESP_OK);
+    /* The block names the image: another ELF digest of the package runs. */
+    assert(roundie_packages_find("org.roundie.hello", &record) == ESP_OK);
     strcpy(blocked_id, "org.roundie.hello");
+    memset(blocked_digest, 0x5a, sizeof(blocked_digest));
     unsigned launches = submissions;
+    assert(roundie_packages_launch("org.roundie.hello") == ESP_OK && submissions == launches + 1);
+    assert(memcmp(executed_digest, record.metadata.elf_digest, 32) == 0);
+    unload();
+    launches = submissions;
+    memcpy(blocked_digest, record.metadata.elf_digest, sizeof(blocked_digest));
     assert(roundie_packages_launch("org.roundie.hello") == ESP_ERR_INVALID_STATE);
     assert(strcmp(status.error, "launch-blocked-package") == 0 && submissions == launches && allocations == 0);
     version(2);
@@ -658,7 +673,7 @@ int main(int argc, char **argv)
     active_version(3);
     assert(roundie_packages_launch("org.roundie.hello") == ESP_OK && submissions == launches + 1);
     unload();
-    group("blocked package: launch refused, a new version unblocks it");
+    group("blocked image: launch refused, another image runs, a new version unblocks it");
     strcpy(blocked_id, "org.roundie.hello");
     unblock_fails = true;
     assert(roundie_packages_remove("org.roundie.hello") == ESP_FAIL && strcmp(status.error, "remove-unblock") == 0);

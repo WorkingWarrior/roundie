@@ -520,7 +520,7 @@ esp_err_t roundie_packages_launch(const char *id)
     if (record.health != ROUNDIE_PACKAGE_OK) {
         return failed(ESP_ERR_INVALID_STATE, "launch-unhealthy-package");
     }
-    if (roundie_packages_blocked(id)) {
+    if (roundie_packages_blocked(id, record.metadata.elf_digest)) {
         return failed(ESP_ERR_INVALID_STATE, "launch-blocked-package");
     }
     char path[PATH_SIZE];
@@ -530,7 +530,7 @@ esp_err_t roundie_packages_launch(const char *id)
     if (elf == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
-    result = roundie_packages_execute(id, elf, metadata.elf_size, metadata.abi);
+    result = roundie_packages_execute(id, elf, metadata.elf_size, metadata.abi, metadata.elf_digest);
     if (result != ESP_OK) {
         roundie_packages_free(elf);
     }

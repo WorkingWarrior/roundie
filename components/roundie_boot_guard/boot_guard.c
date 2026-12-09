@@ -29,6 +29,8 @@ static RTC_NOINIT_ATTR struct {
     uint32_t fault_remaining;
     uint32_t skip_gui;
     char app[ROUNDIE_BOOT_APP_ID];
+    uint8_t app_digest[32]; /* ELF SHA-256 of app, as the crash record's */
+    uint32_t app_faults;    /* attributed application faults in a row */
     uint32_t crc;
 } retained;
 
@@ -56,6 +58,7 @@ static void seal(void)
     retained.reason = current.reason;
     retained.skip_gui = current.skip_gui;
     retained.fault_remaining = current.fault_remaining;
+    retained.app_faults = current.app_faults;
     retained.crc = checksum();
 }
 
@@ -73,16 +76,17 @@ static void enter_safe(roundie_safe_reason_t reason)
     }
 }
 
-void roundie_boot_begin(roundie_reset_class_t reset, const uint8_t image[32], bool app_fault)
+void roundie_boot_begin(roundie_reset_class_t reset, const uint8_t image[32], const uint8_t *fault_digest)
 {
     bool retained_reset = reset != ROUNDIE_RESET_POWER && reset != ROUNDIE_RESET_BROWNOUT;
     bool valid = retained_reset && retained.magic == UINT32_C(0x52424731) &&
-        retained.version == 2 && retained.crc == checksum() &&
+        retained.version == 3 && retained.crc == checksum() &&
         memcmp(retained.image, image, 32) == 0 &&
         retained.stage <= ROUNDIE_BOOT_STABLE && retained.reason <= ROUNDIE_SAFE_PERSISTENCE &&
         retained.failures <= ROUNDIE_BOOT_FAILURE_LIMIT && retained.safe <= 1 &&
         retained.planned <= 1 && retained.trial <= 2 && retained.skip_gui <= 1 &&
         retained.fault_remaining <= ROUNDIE_BOOT_FAILURE_LIMIT &&
+        retained.app_faults <= ROUNDIE_BOOT_APP_FAULT_LIMIT &&
         memchr(retained.app, '\0', sizeof(retained.app)) != NULL;
     current = (roundie_boot_status_t){.retained_valid = valid, .reset = reset};
     operational_since = -1;
@@ -93,20 +97,33 @@ void roundie_boot_begin(roundie_reset_class_t reset, const uint8_t image[32], bo
         current.reason = retained.reason;
         current.skip_gui = retained.skip_gui;
         current.fault_remaining = retained.fault_remaining;
+        current.app_faults = retained.app_faults;
         bool abnormal = reset == ROUNDIE_RESET_PANIC || reset == ROUNDIE_RESET_WATCHDOG ||
             (reset == ROUNDIE_RESET_SOFTWARE && !retained.planned);
         if (abnormal) {
             memcpy(current.fault_app, retained.app, sizeof(current.fault_app));
+            memcpy(current.fault_digest, retained.app_digest, sizeof(current.fault_digest));
         }
+        /* The crash record of this reset names the image BootGuard saw
+         * launched under fault_app. Packages run only after STABLE; an
+         * earlier fault stays a startup failure. */
+        bool attributed = abnormal && fault_digest != NULL && current.fault_app[0] != '\0' &&
+            retained.stage == ROUNDIE_BOOT_STABLE &&
+            memcmp(fault_digest, retained.app_digest, sizeof(retained.app_digest)) == 0;
         if (abnormal && current.safe) {
             /* Even a late fault in recovery must not retry optional GUI. */
             current.skip_gui = true;
-        } else if (abnormal && app_fault && current.fault_app[0] != '\0') {
-            /* The crash record places the fault in the loaded package's code:
-             * block that package and start normally. Nothing starts a package
+        } else if (attributed) {
+            /* Block that package and start normally. Nothing starts a package
              * at boot, so this cannot loop; persistence_init records the
-             * block or falls back to Safe Mode. */
+             * block or falls back to Safe Mode. Attributed faults with no
+             * application session ending in between may be the firmware's
+             * own (app_callback is firmware code): at the limit, Safe Mode. */
             current.app_blocked = true;
+            current.app_faults++;
+            if (current.app_faults >= ROUNDIE_BOOT_APP_FAULT_LIMIT) {
+                enter_safe(ROUNDIE_SAFE_CORE);
+            }
         } else if (abnormal && retained.stage == ROUNDIE_BOOT_STABLE) {
             /* This is a core runtime failure, not an incomplete startup.
              * Recover conservatively on the next boot instead of allowing
@@ -134,10 +151,11 @@ void roundie_boot_begin(roundie_reset_class_t reset, const uint8_t image[32], bo
     } else {
         memset(&retained, 0, sizeof(retained));
         retained.magic = UINT32_C(0x52424731);
-        retained.version = 2;
+        retained.version = 3;
         memcpy(retained.image, image, 32);
     }
     memset(retained.app, 0, sizeof(retained.app));
+    memset(retained.app_digest, 0, sizeof(retained.app_digest));
     /* 2 means the one-shot token was consumed by this boot. */
     retained.trial = current.trial ? 2 : 0;
     retained.planned = 0;
@@ -215,12 +233,20 @@ void roundie_boot_tick(int64_t now_us)
     UNLOCK();
 }
 
-void roundie_boot_app_loaded(const char *id)
+void roundie_boot_app_loaded(const char *id, const uint8_t *digest)
 {
     LOCK();
     if (strncmp(retained.app, id, sizeof(retained.app) - 1) != 0) {
+        if (id[0] == '\0') {
+            /* A session ended without a reset: the runtime works. */
+            current.app_faults = 0;
+        }
         memset(retained.app, 0, sizeof(retained.app));
         strncpy(retained.app, id, sizeof(retained.app) - 1);
+        memset(retained.app_digest, 0, sizeof(retained.app_digest));
+        if (digest != NULL) {
+            memcpy(retained.app_digest, digest, sizeof(retained.app_digest));
+        }
         seal();
     }
     UNLOCK();
@@ -242,6 +268,7 @@ bool roundie_boot_clear(void)
         current.latch = ROUNDIE_SAFE_NONE;
         current.failures = 0;
         current.fault_remaining = 0;
+        current.app_faults = 0;
         retained.trial = 0;
         seal();
     }

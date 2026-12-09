@@ -72,7 +72,7 @@ esp_err_t nvs_open(const char *name, unsigned mode, nvs_handle_t *handle)
 /* Package blocks after an application fault: "blk" keys. */
 static struct {
     char key[16];
-    uint8_t data[96];
+    uint8_t data[128];
     size_t size;
 } blocks[4];
 static bool block_write_ok = true;
@@ -298,15 +298,15 @@ static roundie_boot_status_t status(void)
     roundie_boot_status(&result);
     return result;
 }
-static void start_with(roundie_reset_class_t reset, bool app_fault)
+static void start_with(roundie_reset_class_t reset, const uint8_t *fault_digest)
 {
-    roundie_boot_begin(reset, image, app_fault);
+    roundie_boot_begin(reset, image, fault_digest);
     roundie_boot_diag_begin(reset == ROUNDIE_RESET_POWER ? ESP_RST_POWERON : ESP_RST_SW, image);
     roundie_boot_persistence_init(nvs_ok);
 }
 static void start(roundie_reset_class_t reset)
 {
-    roundie_boot_begin(reset, image, false);
+    roundie_boot_begin(reset, image, NULL);
     roundie_boot_diag_begin(reset == ROUNDIE_RESET_POWER ? ESP_RST_POWERON : ESP_RST_SW, image);
     roundie_boot_persistence_init(nvs_ok);
 }
@@ -349,75 +349,123 @@ static bool command(const char *operation, bool discard)
 
 static void application_faults(void)
 {
-    /* An application fault (crash origin app_*) after STABLE or during
-     * startup: that package is blocked, the device starts normally. */
+    /* An application fault (this reset's crash record, origin app_*, with the
+     * ELF digest BootGuard saw launched) after STABLE: that image is blocked,
+     * the device starts normally. */
+    uint8_t faulty[32];
+    uint8_t update[32];
+    memset(faulty, 0x11, sizeof(faulty));
+    memset(update, 0x22, sizeof(update));
     const roundie_reset_class_t app_faults[] = {ROUNDIE_RESET_PANIC, ROUNDIE_RESET_WATCHDOG};
     for (size_t i = 0; i < 2; i++) {
-        for (unsigned settled = 0; settled < 2; settled++) {
-            fresh();
-            if (settled) {
-                stable();
-            }
-            roundie_boot_app_loaded("org.roundie.fault");
-            start_with(app_faults[i], true);
-            assert(!status().safe && status().app_blocked && status().failures == 0);
-            assert(strcmp(status().fault_app, "org.roundie.fault") == 0 && block_writes == 1);
-            assert(roundie_boot_persistence_sync() && writes == 0);
-            assert(roundie_boot_app_blocked("org.roundie.fault") && !roundie_boot_app_blocked("org.roundie.other"));
-            /* The block is durable: a power cycle keeps it. */
-            start(ROUNDIE_RESET_POWER);
-            assert(!status().safe && !status().app_blocked && roundie_boot_app_blocked("org.roundie.fault"));
-            assert(roundie_boot_app_unblock("org.roundie.other") && roundie_boot_app_blocked("org.roundie.fault"));
-            assert(roundie_boot_app_unblock("org.roundie.fault") && !roundie_boot_app_blocked("org.roundie.fault"));
-        }
+        fresh();
+        stable();
+        roundie_boot_app_loaded("org.roundie.fault", faulty);
+        start_with(app_faults[i], faulty);
+        assert(!status().safe && status().app_blocked && status().failures == 0 && status().app_faults == 1);
+        assert(strcmp(status().fault_app, "org.roundie.fault") == 0 && block_writes == 1);
+        assert(roundie_boot_persistence_sync() && writes == 0);
+        assert(roundie_boot_app_blocked("org.roundie.fault", faulty));
+        assert(!roundie_boot_app_blocked("org.roundie.other", faulty));
+        /* Another image of the package (an update) is not blocked, even
+         * while the entry stays (a failed erase or power loss on install). */
+        assert(!roundie_boot_app_blocked("org.roundie.fault", update));
+        /* The block is durable: a power cycle keeps it. */
+        start(ROUNDIE_RESET_POWER);
+        assert(!status().safe && !status().app_blocked && roundie_boot_app_blocked("org.roundie.fault", faulty));
+        assert(roundie_boot_app_unblock("org.roundie.other") && roundie_boot_app_blocked("org.roundie.fault", faulty));
+        assert(roundie_boot_app_unblock("org.roundie.fault") && !roundie_boot_app_blocked("org.roundie.fault", faulty));
     }
-    /* Not attributed to the package, or nothing loaded: Safe Mode (core). */
+    /* Before STABLE no package runs: a fault is a startup failure. */
+    fresh();
+    roundie_boot_app_loaded("org.roundie.fault", faulty);
+    start_with(ROUNDIE_RESET_PANIC, faulty);
+    assert(!status().safe && !status().app_blocked && status().failures == 1 && block_writes == 0);
+    /* Not attributed, nothing loaded, or a record of another image (a stale
+     * record, not this session's): Safe Mode (core). */
     fresh();
     stable();
-    roundie_boot_app_loaded("org.roundie.fault");
-    start_with(ROUNDIE_RESET_PANIC, false);
+    roundie_boot_app_loaded("org.roundie.fault", faulty);
+    start_with(ROUNDIE_RESET_PANIC, NULL);
     assert(status().safe && status().reason == ROUNDIE_SAFE_CORE && !status().app_blocked && block_writes == 0);
     fresh();
     stable();
-    start_with(ROUNDIE_RESET_PANIC, true);
+    start_with(ROUNDIE_RESET_PANIC, faulty);
     assert(status().safe && status().reason == ROUNDIE_SAFE_CORE && !status().app_blocked && block_writes == 0);
-    /* A planned restart is no fault, whatever the stale crash record says. */
     fresh();
     stable();
-    roundie_boot_app_loaded("org.roundie.fault");
+    roundie_boot_app_loaded("org.roundie.fault", update);
+    start_with(ROUNDIE_RESET_PANIC, faulty);
+    assert(status().safe && status().reason == ROUNDIE_SAFE_CORE && !status().app_blocked && block_writes == 0);
+    /* A planned restart is no fault, whatever the crash record says. */
+    fresh();
+    stable();
+    roundie_boot_app_loaded("org.roundie.fault", faulty);
     roundie_boot_planned_restart();
-    start_with(ROUNDIE_RESET_SOFTWARE, true);
+    start_with(ROUNDIE_RESET_SOFTWARE, faulty);
     assert(!status().safe && !status().app_blocked && block_writes == 0);
     /* The package that ran last is the one blocked; unloading clears it. */
     fresh();
     stable();
-    roundie_boot_app_loaded("org.roundie.fault");
-    roundie_boot_app_loaded("");
-    start_with(ROUNDIE_RESET_WATCHDOG, true);
+    roundie_boot_app_loaded("org.roundie.fault", faulty);
+    roundie_boot_app_loaded("", NULL);
+    start_with(ROUNDIE_RESET_WATCHDOG, faulty);
     assert(status().safe && status().reason == ROUNDIE_SAFE_CORE && block_writes == 0);
+    /* Attributed faults in a row with no application session ending in
+     * between may be the firmware's (app_callback is firmware code): the
+     * third enters Safe Mode (core), still blocking the image. A session that
+     * ends without a reset restarts the count. */
+    fresh();
+    stable();
+    const char *ids[] = {"org.roundie.a", "org.roundie.b", "org.roundie.c"};
+    for (unsigned n = 0; n < ROUNDIE_BOOT_APP_FAULT_LIMIT; n++) {
+        roundie_boot_app_loaded(ids[n], faulty);
+        start_with(ROUNDIE_RESET_PANIC, faulty);
+        assert(status().app_blocked && status().app_faults == n + 1);
+        assert(status().safe == (n + 1 == ROUNDIE_BOOT_APP_FAULT_LIMIT));
+        if (!status().safe) {
+            stable();
+        }
+    }
+    assert(status().reason == ROUNDIE_SAFE_CORE && roundie_boot_app_blocked("org.roundie.c", faulty));
+    assert(roundie_boot_clear() && status().app_faults == 0);
+    fresh();
+    stable();
+    for (unsigned n = 0; n < ROUNDIE_BOOT_APP_FAULT_LIMIT; n++) {
+        roundie_boot_app_loaded(ids[n], faulty);
+        if (n == 1) {
+            roundie_boot_app_loaded("", NULL);
+            roundie_boot_app_loaded(ids[n], faulty);
+        }
+        start_with(ROUNDIE_RESET_PANIC, faulty);
+        assert(!status().safe && status().app_blocked);
+        stable();
+    }
+    assert(status().app_faults == 2);
     /* A block that cannot be recorded falls back to Safe Mode (core). */
     fresh();
     stable();
-    roundie_boot_app_loaded("org.roundie.fault");
+    roundie_boot_app_loaded("org.roundie.fault", faulty);
     block_write_ok = false;
-    start_with(ROUNDIE_RESET_PANIC, true);
+    start_with(ROUNDIE_RESET_PANIC, faulty);
     assert(status().safe && status().reason == ROUNDIE_SAFE_CORE && block_writes == 1);
-    assert(roundie_boot_persistence_sync() && writes == 1 && !roundie_boot_app_blocked("org.roundie.fault"));
-    /* An unreadable block entry still blocks (kept as found) until the
-     * package's install or removal erases it. */
+    assert(roundie_boot_persistence_sync() && writes == 1 && !roundie_boot_app_blocked("org.roundie.fault", faulty));
+    /* An unreadable block entry (also a version 1 entry) blocks every image
+     * of the package, kept as found, until an unblock erases it. */
     fresh();
     char key[16];
     snprintf(key, sizeof(key), "blk%08lx", (unsigned long)key_crc("org.roundie.fault"));
     int slot = block_slot(key, true);
     memset(blocks[slot].data, 0x5a, 8);
     blocks[slot].size = 8;
-    assert(roundie_boot_app_blocked("org.roundie.fault"));
-    assert(roundie_boot_app_unblock("org.roundie.fault") && !roundie_boot_app_blocked("org.roundie.fault"));
+    assert(roundie_boot_app_blocked("org.roundie.fault", faulty) && roundie_boot_app_blocked("org.roundie.fault", update));
+    assert(roundie_boot_app_unblock("org.roundie.fault") && !roundie_boot_app_blocked("org.roundie.fault", faulty));
     /* Without NVS every package counts as blocked; the device is in Safe Mode. */
     fresh();
     nvs_ok = false;
     start(ROUNDIE_RESET_POWER);
-    assert(status().safe && roundie_boot_app_blocked("org.roundie.fault") && !roundie_boot_app_unblock("org.roundie.fault"));
+    assert(status().safe && roundie_boot_app_blocked("org.roundie.fault", faulty) &&
+           !roundie_boot_app_unblock("org.roundie.fault"));
 }
 
 int main(void)
@@ -788,7 +836,7 @@ int main(void)
     /* A failed session names its loaded package for exactly the next boot. */
     fresh();
     stable();
-    roundie_boot_app_loaded("org.roundie.ui");
+    roundie_boot_app_loaded("org.roundie.ui", NULL);
     start(ROUNDIE_RESET_WATCHDOG);
     assert(status().safe && status().reason == ROUNDIE_SAFE_CORE);
     assert(strcmp(status().fault_app, "org.roundie.ui") == 0);
@@ -798,19 +846,19 @@ int main(void)
     assert(status().fault_app[0] == '\0');
     fresh();
     stable();
-    roundie_boot_app_loaded("org.roundie.ui");
-    roundie_boot_app_loaded("");
+    roundie_boot_app_loaded("org.roundie.ui", NULL);
+    roundie_boot_app_loaded("", NULL);
     start(ROUNDIE_RESET_PANIC);
     assert(status().safe && status().fault_app[0] == '\0');
     fresh();
     stable();
-    roundie_boot_app_loaded("org.roundie.ui");
+    roundie_boot_app_loaded("org.roundie.ui", NULL);
     roundie_boot_planned_restart();
     start(ROUNDIE_RESET_SOFTWARE);
     assert(!status().safe && status().fault_app[0] == '\0');
     fresh();
     stable();
-    roundie_boot_app_loaded("org.roundie.ui");
+    roundie_boot_app_loaded("org.roundie.ui", NULL);
     start(ROUNDIE_RESET_POWER);
     assert(status().fault_app[0] == '\0');
     fresh();
@@ -818,7 +866,7 @@ int main(void)
     char longest[ROUNDIE_BOOT_APP_ID + 8];
     memset(longest, 'a', sizeof(longest) - 1);
     longest[sizeof(longest) - 1] = '\0';
-    roundie_boot_app_loaded(longest);
+    roundie_boot_app_loaded(longest, NULL);
     start(ROUNDIE_RESET_PANIC);
     assert(status().retained_valid && strlen(status().fault_app) == ROUNDIE_BOOT_APP_ID - 1);
     for (int reason = ESP_RST_UNKNOWN; reason <= ESP_RST_CPU_LOCKUP; reason++) {

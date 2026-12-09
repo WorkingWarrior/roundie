@@ -1592,9 +1592,10 @@ static void crash_tests(void)
     roundie_elf_crash_fault_t fault = {.pc = context->sections[0].addr + 4, .exccause = 29, .excvaddr = 0x10,
         .sp = 0x3fc90000, .exception = 4, .core = 1, .depth = 99,
         .frames = {context->sections[0].addr + 4, 0x40380000}};
+    assert(!roundie_elf_crash_fresh());
     roundie_elf_crash_fault(&fault);
     roundie_elf_crash_boot();
-    assert(roundie_elf_crash_last(&report) && report.loaded && report.fault);
+    assert(roundie_elf_crash_last(&report) && report.loaded && report.fault && roundie_elf_crash_fresh());
     assert(report.details.pc == fault.pc && report.details.exccause == 29 && report.details.excvaddr == 0x10);
     assert(report.details.depth == ROUNDIE_ELF_CRASH_FRAMES && report.context.instance == generation);
     uint32_t vaddr = 0;
@@ -1602,6 +1603,14 @@ static void crash_tests(void)
     assert(roundie_elf_crash_locate(&report.context, report.details.frames[1], &vaddr) == -1);
     roundie_elf_crash_boot(); /* Safe Mode, then RS1 REBOOT: still reported. */
     assert(roundie_elf_crash_last(&report) && report.fault && report.context.instance == generation);
+    /* ...but no longer as this reset's fault: a later reset without a panic
+     * record (power glitch, RTC watchdog) cannot be blamed on it. */
+    assert(!roundie_elf_crash_fresh());
+    roundie_elf_crash_fault(&fault);
+    roundie_elf_crash_boot();
+    assert(roundie_elf_crash_fresh());
+    roundie_elf_crash_boot();
+    assert(!roundie_elf_crash_fresh());
 
     /* Unload keeps the fault; the next load clears it. */
     control_step(ROUNDIE_ELF_STOP);

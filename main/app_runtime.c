@@ -128,7 +128,7 @@ void roundie_app_runtime_poll(int64_t now_us)
     roundie_packages_poll(now_us);
     roundie_watchface_poll(now_us);
     if (!roundie_elf_busy()) {
-        roundie_boot_app_loaded("");
+        roundie_boot_app_loaded("", NULL);
         persist_storage();
     }
 }
@@ -138,9 +138,9 @@ bool roundie_packages_allowed(void)
     return admission_conditions();
 }
 
-bool roundie_packages_blocked(const char *id)
+bool roundie_packages_blocked(const char *id, const uint8_t elf_digest[32])
 {
-    return roundie_boot_app_blocked(id);
+    return roundie_boot_app_blocked(id, elf_digest);
 }
 
 bool roundie_packages_unblock(const char *id)
@@ -191,7 +191,8 @@ void roundie_app_runtime_faces_init(bool fallback_only)
     roundie_watchface_init(&face_store, fallback_only);
 }
 
-int roundie_packages_execute(const char *id, uint8_t *bytes, size_t size, uint16_t abi)
+int roundie_packages_execute(const char *id, uint8_t *bytes, size_t size, uint16_t abi,
+                             const uint8_t elf_digest[32])
 {
     /* Reopen admission after a package transaction has retired. Runtime still
      * checks its own policy/reservation before accepting the input. */
@@ -212,11 +213,11 @@ int roundie_packages_execute(const char *id, uint8_t *bytes, size_t size, uint16
     char directory[sizeof(ROUNDIE_APP_DATA_DIRECTORY) + ROUNDIE_PACKAGE_ID + 1];
     snprintf(directory, sizeof(directory), "%s/%s", ROUNDIE_APP_DATA_DIRECTORY, id);
     roundie_elf_storage4_bind(abi == 4 ? directory : NULL);
-    roundie_boot_app_loaded(id);
+    roundie_boot_app_loaded(id, elf_digest);
     esp_err_t error = abi == 1 ? roundie_elf_submit(bytes, size) : roundie_elf_start(bytes, size);
     if (error != ESP_OK) {
         roundie_elf_storage_clear();
-        roundie_boot_app_loaded("");
+        roundie_boot_app_loaded("", NULL);
     }
     return error;
 }

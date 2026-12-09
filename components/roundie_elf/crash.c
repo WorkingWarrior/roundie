@@ -10,7 +10,7 @@
 #endif
 
 #define CRASH_MAGIC UINT32_C(0x52435231) /* "RCR1" */
-#define CRASH_VERSION 2U /* 2: phase, trigger, monitor PC and executor stack (M9.1) */
+#define CRASH_VERSION 3U /* 2: phase, trigger, monitor PC and executor stack (M9.1); 3: seen */
 
 /* Private, same-image RTC record; separate from the Boot Guard record. */
 typedef struct {
@@ -18,6 +18,9 @@ typedef struct {
     uint32_t version;
     uint32_t loaded;
     uint32_t fault;
+    /* 1 once a boot has read the fault: a later reset that records no new
+     * fault (power glitch, RTC watchdog) cannot be blamed on it again. */
+    uint32_t seen;
     roundie_elf_crash_context_t context;
     roundie_elf_crash_fault_t details;
     uint32_t crc;
@@ -26,6 +29,7 @@ typedef struct {
 static RTC_NOINIT_ATTR crash_record_t crash_retained;
 static roundie_elf_crash_report_t crash_last;
 static bool crash_last_valid;
+static bool crash_last_fresh;
 
 /* Live state copied into a fault by the panic hook; plain DRAM words. */
 static volatile uint32_t crash_phase_now;
@@ -60,7 +64,8 @@ static CRASH_IRAM void crash_copy(void *destination, const void *source, size_t 
 static bool crash_valid(void)
 {
     return crash_retained.magic == CRASH_MAGIC && crash_retained.version == CRASH_VERSION &&
-        crash_retained.loaded <= 1U && crash_retained.fault <= 1U && crash_retained.details.depth <= ROUNDIE_ELF_CRASH_FRAMES &&
+        crash_retained.loaded <= 1U && crash_retained.fault <= 1U && crash_retained.seen <= 1U &&
+        crash_retained.details.depth <= ROUNDIE_ELF_CRASH_FRAMES &&
         crash_retained.details.phase <= ROUNDIE_ELF_PHASE_UNLOAD &&
         crash_retained.details.trigger <= ROUNDIE_ELF_TRIGGER_FOREIGN &&
         crash_retained.crc == crash_checksum(&crash_retained);
@@ -78,11 +83,15 @@ static void crash_reset(void)
 void roundie_elf_crash_boot(void)
 {
     crash_last_valid = crash_valid();
+    crash_last_fresh = false;
     if (crash_last_valid) {
         crash_last.loaded = crash_retained.loaded != 0U;
         crash_last.fault = crash_retained.fault != 0U;
         crash_last.context = crash_retained.context;
         crash_last.details = crash_retained.details;
+        crash_last_fresh = crash_last.fault && crash_retained.seen == 0U;
+        crash_retained.seen = 1U;
+        crash_retained.crc = crash_checksum(&crash_retained);
     } else {
         crash_reset();
     }
@@ -166,7 +175,13 @@ void CRASH_IRAM roundie_elf_crash_fault(const roundie_elf_crash_fault_t *fault)
     crash_retained.details.monitor_pc = crash_monitor_pc;
     crash_copy(&crash_retained.details.stack, &crash_stack_now, sizeof(crash_retained.details.stack));
     crash_retained.fault = 1U;
+    crash_retained.seen = 0U;
     crash_retained.crc = crash_checksum(&crash_retained);
+}
+
+bool roundie_elf_crash_fresh(void)
+{
+    return crash_last_valid && crash_last_fresh;
 }
 
 bool roundie_elf_crash_last(roundie_elf_crash_report_t *out)

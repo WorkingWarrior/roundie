@@ -125,6 +125,10 @@ const char *roundie_elf_crash_origin_name(roundie_elf_crash_origin_t origin);
 const char *roundie_elf_crash_phase_name(uint32_t phase);
 /* The record found at boot; false when none was valid. */
 bool roundie_elf_crash_last(roundie_elf_crash_report_t *out);
+/* The record found at boot holds a fault no earlier boot has read: the fault
+ * belongs to the reset this boot follows. Later boots still report the
+ * record (RS1 CRASH) but no longer as fresh. */
+bool roundie_elf_crash_fresh(void);
 
 /* SHA-256 of the ELF bytes (platform part; ESP-IDF: idf/crash_target.c). */
 bool roundie_elf_crash_digest(const uint8_t *bytes, size_t size, uint8_t digest[32]);

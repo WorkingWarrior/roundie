@@ -273,9 +273,10 @@ bool roundie_packages_runtime_busy(void)
 /* The desktop has no BootGuard: an application fault ends the process and
  * the next session only names the package (docs/safe-mode.md, "Application
  * faults"). Nothing is blocked. */
-bool roundie_packages_blocked(const char *id)
+bool roundie_packages_blocked(const char *id, const uint8_t elf_digest[32])
 {
     (void)id;
+    (void)elf_digest;
     return false;
 }
 
@@ -341,8 +342,10 @@ void roundie_packages_free(void *memory)
     free(memory);
 }
 
-int roundie_packages_execute(const char *id, uint8_t *bytes, size_t size, uint16_t abi)
+int roundie_packages_execute(const char *id, uint8_t *bytes, size_t size, uint16_t abi,
+                             const uint8_t elf_digest[32])
 {
+    (void)elf_digest;
     if (!atomic_load(&native_apps)) {
         ESP_LOGW("elf", "%s: native applications are disabled; start the desktop with --native-apps", id);
         return ESP_ERR_NOT_SUPPORTED;
