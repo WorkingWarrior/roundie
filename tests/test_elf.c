@@ -1608,6 +1608,11 @@ static void crash_tests(void)
     roundie_elf_crash_fault(&fault);
     roundie_elf_crash_boot();
     assert(roundie_elf_crash_last(&report) && report.loaded && report.fault && roundie_elf_crash_fresh());
+    /* Attribution (app_main -> roundie_boot_begin): this reset's own record,
+     * a fault reset, an application origin. */
+    const uint8_t *attributed = roundie_elf_crash_attributed_digest(true);
+    assert(attributed != NULL && memcmp(attributed, report.context.digest, 32) == 0);
+    assert(roundie_elf_crash_attributed_digest(false) == NULL); /* not a panic or watchdog reset */
     assert(report.details.pc == fault.pc && report.details.exccause == 29 && report.details.excvaddr == 0x10);
     assert(report.details.depth == ROUNDIE_ELF_CRASH_FRAMES && report.context.instance == generation);
     uint32_t vaddr = 0;
@@ -1618,17 +1623,29 @@ static void crash_tests(void)
     /* ...but no longer as this reset's fault: a later reset without a panic
      * record (power glitch, RTC watchdog) cannot be blamed on it. */
     assert(!roundie_elf_crash_fresh());
+    assert(roundie_elf_crash_attributed_digest(true) == NULL); /* a record read before */
     roundie_elf_crash_fault(&fault);
     roundie_elf_crash_boot();
     assert(roundie_elf_crash_fresh());
     roundie_elf_crash_boot();
     assert(!roundie_elf_crash_fresh());
+    /* A fresh panic outside the application (firmware PC, idle executor)
+     * is not attributed although an application is loaded. */
+    roundie_elf_crash_phase(ROUNDIE_ELF_PHASE_IDLE);
+    roundie_elf_crash_fault(&(roundie_elf_crash_fault_t){.pc = 0x40380000, .sp = 0x3fc90000});
+    roundie_elf_crash_boot();
+    assert(roundie_elf_crash_fresh() && roundie_elf_crash_last(&report) && report.loaded);
+    assert(roundie_elf_crash_attributed_digest(true) == NULL);
 
     /* Unload keeps the fault; the next load clears it. */
     control_step(ROUNDIE_ELF_STOP);
     control_step(ROUNDIE_ELF_UNLOAD);
     assert(status.state == ROUNDIE_ELF_UNLOADED && crash_valid() && crash_retained.loaded == 0 &&
            crash_retained.fault == 1);
+    /* A fresh application-text panic with no application loaded any more. */
+    roundie_elf_crash_fault(&fault);
+    roundie_elf_crash_boot();
+    assert(roundie_elf_crash_fresh() && roundie_elf_crash_attributed_digest(true) == NULL);
     assert(roundie_elf_prepare());
     assert(roundie_elf_execute(fixture, fixture_size));
     assert(crash_retained.loaded == 1 && crash_retained.fault == 0 &&

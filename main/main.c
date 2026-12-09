@@ -1173,15 +1173,8 @@ void app_main(void)
      * faults"); BootGuard also matches the record's ELF digest with the image
      * it saw launched. */
     const roundie_reset_class_t reset_class = roundie_boot_reset_class();
-    const uint8_t *fault_digest = NULL;
-    if (crash_recorded && roundie_elf_crash_fresh() && crash.loaded &&
-        (reset_class == ROUNDIE_RESET_PANIC || reset_class == ROUNDIE_RESET_WATCHDOG)) {
-        const roundie_elf_crash_origin_t origin = roundie_elf_crash_classify(&crash);
-        if (origin == ROUNDIE_ELF_ORIGIN_APP_CODE || origin == ROUNDIE_ELF_ORIGIN_APP_CALLBACK ||
-            origin == ROUNDIE_ELF_ORIGIN_APP_STACK_OVERFLOW) {
-            fault_digest = crash.context.digest;
-        }
-    }
+    const uint8_t *fault_digest = roundie_elf_crash_attributed_digest(
+        reset_class == ROUNDIE_RESET_PANIC || reset_class == ROUNDIE_RESET_WATCHDOG);
     roundie_boot_begin(reset_class, description->app_elf_sha256, fault_digest);
     roundie_boot_diag_begin(esp_reset_reason(), description->app_elf_sha256);
     if (crash_recorded) {

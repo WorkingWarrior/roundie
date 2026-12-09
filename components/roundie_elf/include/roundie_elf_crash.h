@@ -106,6 +106,12 @@ typedef struct {
 void roundie_elf_crash_boot(void);
 /* Once at boot: the running firmware's ELF SHA-256, for faults of this boot. */
 void roundie_elf_crash_firmware(const uint8_t elf_sha256[32]);
+/* After roundie_elf_crash_boot(): the ELF digest of the application this
+ * reset is attributed to, or NULL. Only a panic or watchdog reset
+ * (fault_reset) with this reset's own record (fresh), an application loaded
+ * and an origin in the application (app_code, app_callback,
+ * app_stack_overflow) qualifies (docs/safe-mode.md, "Application faults"). */
+const uint8_t *roundie_elf_crash_attributed_digest(bool fault_reset);
 /* Executor: the image is relocated / about to be released. */
 void roundie_elf_crash_loaded(const roundie_elf_crash_context_t *context);
 void roundie_elf_crash_unloaded(void);

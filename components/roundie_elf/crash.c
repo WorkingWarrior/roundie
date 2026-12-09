@@ -186,6 +186,19 @@ void CRASH_IRAM roundie_elf_crash_fault(const roundie_elf_crash_fault_t *fault)
     crash_retained.crc = crash_checksum(&crash_retained);
 }
 
+const uint8_t *roundie_elf_crash_attributed_digest(bool fault_reset)
+{
+    if (!fault_reset || !crash_last_valid || !crash_last_fresh || !crash_last.fault || !crash_last.loaded) {
+        return NULL;
+    }
+    roundie_elf_crash_origin_t origin = roundie_elf_crash_classify(&crash_last);
+    if (origin != ROUNDIE_ELF_ORIGIN_APP_CODE && origin != ROUNDIE_ELF_ORIGIN_APP_CALLBACK &&
+        origin != ROUNDIE_ELF_ORIGIN_APP_STACK_OVERFLOW) {
+        return NULL;
+    }
+    return crash_last.context.digest;
+}
+
 bool roundie_elf_crash_fresh(void)
 {
     return crash_last_valid && crash_last_fresh;
