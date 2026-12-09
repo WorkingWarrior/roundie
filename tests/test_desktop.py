@@ -14,7 +14,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 # Checks examples/rep4_diag_elf/diag.c runs before its reclaim phase.
-REP4_DIAG_CHECKS = 31
+REP4_DIAG_CHECKS = 32
 from xtensa_toolchain import TOOLCHAIN
 LVGL = ROOT / "managed_components/lvgl__lvgl/lvgl.h"
 

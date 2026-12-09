@@ -198,6 +198,13 @@ static struct {
     uint64_t latency_max_us;
     uint64_t started_us;
     uint32_t begun;
+    /* Per flood timer (index in timers[]): when timer_start was called, the
+     * expirations delivered and the post time of the last delivery. */
+    uint64_t start_before_us[DIAG_FLOOD_TIMERS];
+    uint64_t start_after_us[DIAG_FLOOD_TIMERS];
+    uint32_t delivered[DIAG_FLOOD_TIMERS];
+    uint32_t deliveries[DIAG_FLOOD_TIMERS];
+    uint64_t last_post_us[DIAG_FLOOD_TIMERS];
 } flood;
 
 static struct {
@@ -613,7 +620,9 @@ static void flood_begin(void)
         wanted = DIAG_FLOOD_TIMERS;
     }
     for (uint32_t index = 0; index < wanted; index++) {
+        flood.start_before_us[index] = now_us();
         int32_t status = start_timer(minimum_period(), 0);
+        flood.start_after_us[index] = now_us();
         if (status != REP_OK) {
             check("flood-timer", 0, status);
             break;
@@ -625,6 +634,26 @@ static void flood_begin(void)
 static void flood_end(void)
 {
     uint64_t took = now_us() - flood.started_us;
+    /* A late executor coalesces ticks but counts every period (section 9):
+     * a timer's delivered expirations are exactly the periods that ended by
+     * the post time of its last delivery. Its start lies between the two
+     * clock readings around timer_start, hence a range. Periods still
+     * pending at the end are not delivered and not expected. */
+    int32_t off = 0;
+    uint32_t never = 0;
+    /* Section 9.3 bounds how long a state record waits, it does not share
+     * deliveries equally: a starved timer is one without a delivery in the
+     * second half of the flood. */
+    uint32_t starved = 0;
+    uint32_t least = UINT32_MAX;
+    for (uint32_t index = 0; index < timer_count; index++) {
+        if (flood.last_post_us[index] < flood.started_us + took / 2U) {
+            starved++;
+        }
+        if (flood.deliveries[index] < least) {
+            least = flood.deliveries[index];
+        }
+    }
     line_t line = {.length = 0};
     put(&line, "DIAG flood");
     put_value(&line, "events", flood.events);
@@ -634,16 +663,29 @@ static void flood_end(void)
     put_value(&line, "latency_max_us", flood.latency_max_us);
     put_value(&line, "events_per_s", took == 0 ? 0 : (uint64_t)flood.events * 1000000U / took);
     put_value(&line, "timers", timer_count);
+    put_value(&line, "least_deliveries", least);
     put_value(&line, "took_us", took);
     emit(&line);
-    uint32_t timers = timer_count;
+    for (uint32_t index = 0; index < timer_count; index++) {
+        if (flood.delivered[index] == 0) {
+            never++;
+            continue;
+        }
+        uint64_t last = flood.last_post_us[index];
+        uint64_t fewest = last > flood.start_after_us[index] ?
+                          (last - flood.start_after_us[index]) / minimum_period() : 0;
+        uint64_t most = last > flood.start_before_us[index] ?
+                        (last - flood.start_before_us[index]) / minimum_period() : 0;
+        if (flood.delivered[index] < fewest) {
+            off -= (int32_t)(fewest - flood.delivered[index]);
+        } else if (flood.delivered[index] > most) {
+            off += (int32_t)(flood.delivered[index] - most);
+        }
+    }
     close_timers();
-    check("flood-delivered", flood.events > 0 && flood.expirations >= flood.events, 0);
-    /* A late executor coalesces ticks but counts every period (section 9):
-     * allow two periods per timer still pending at the end. */
-    uint64_t periods = (uint64_t)timers * (took / minimum_period());
-    check("flood-every-period-counted", flood.expirations + 2U * timers >= periods,
-          (int32_t)(periods - flood.expirations));
+    check("flood-delivered", flood.events > 0 && flood.expirations >= flood.events && never == 0, (int32_t)never);
+    check("flood-every-period-counted", off == 0, off);
+    check("flood-no-starvation", starved == 0, (int32_t)starved);
     next_phase();
 }
 
@@ -798,6 +840,13 @@ static void timer_fired(const rep_event_v4_t *event, uint64_t latency)
     case PHASE_FLOOD:
         flood.events++;
         flood.expirations += payload.expirations;
+        for (uint32_t index = 0; index < timer_count && index < DIAG_FLOOD_TIMERS; index++) {
+            if (timers[index] == event->handle) {
+                flood.delivered[index] += payload.expirations;
+                flood.deliveries[index]++;
+                flood.last_post_us[index] = event->monotonic_us;
+            }
+        }
         if ((event->flags & REP_EVENT_F_COALESCED) != 0 || payload.expirations > 1U) {
             flood.coalesced++;
         }
