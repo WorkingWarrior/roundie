@@ -1380,52 +1380,175 @@ subscription (system or application) is active.
 - `latest(handle, out)`: the last sample, `UNAVAILABLE` before the first or
   after close; allowed during STOP like the other reads.
 - Source: a sampler task (`main.c`, 2560 B stack, priority 4, pinned to
-  core 1) that sleeps on a notification while nobody subscribes, starts the
-  sensor at the demanded rate (output rate at least twice the sampling rate),
-  reads and posts with `xTaskDelayUntil`. Lock order: the motion lock, then
+  `ROUNDIE_ELF_EXECUTOR_CORE`, an internal constant shared with the
+  executor, not ABI) that sleeps on a notification while nobody subscribes,
+  starts the sensor at the demanded rate (output rate at least twice the
+  sampling rate), reads and posts with `xTaskDelayUntil`. Lock order: the motion lock, then
   the runtime lock. `SERVICES4_MAX` grew from 4 to 17 (one entry per catalog
   ID): with 4 the service was not registered (found on the board).
 
-Decisions (made during this stage; review before freezing ABI 4):
+Decisions (made during this stage; review before freezing ABI 4). Three
+of them depart from the catalog as first written; each is kept only with the
+cost to future applications stated, and §6 and §9 record them as decisions,
+not as the original design:
 
-- **Rate unit 0.1 dps**, not mdps (§6): `int16_t` mdps saturates at ±32 dps,
-  far below normal hand motion.
-- **State event, no FIFO.** A slow application receives the newest sample,
-  never a backlog; no per-sample allocation, no drop accounting. `read_batch`
-  and `F_BATCH` (sensor FIFO into a system ring) are left to a later minor
-  for loggers; no current application needs them.
+- **Rate unit 0.1 dps**, not mdps (§6). Why: the sample is six `int16_t`;
+  in mdps the range ends at ±32.7 dps, below a wrist turn (hundreds of dps)
+  and far below the chip's ±512 dps range. Cost: a step of 0.1 dps against
+  0.0156 dps from the chip at ±512 dps. Its quantization noise (0.029 dps
+  RMS) is below the sensor's own noise at 56 Hz (13 mdps/√Hz over about
+  28 Hz: 0.069 dps RMS), so orientation, gesture and step use lose nothing
+  measurable; slow-bias work (a heading held for minutes) relies on that
+  noise to dither the step, an assumption not measured. Alternatives
+  rejected for 1.0: `int32_t` mdps (12 more bytes per sample on every
+  event, for a precision no current application asks for), a scale field
+  (every consumer handles units). An application that needs raw counts gets
+  them from `read_batch` in a later minor, with the scale in its record.
+- **Samples as a state event**, not a stream (§9.2 lists motion batches as
+  stream events). Why: a 50 Hz stream through the per-instance FIFO is best
+  effort anyway (drop oldest), so it gives neither every sample nor the
+  newest one promptly to a slow application; tilt and orientation, the
+  common use, want the newest. Cost: an application needing every sample
+  (step or gesture recognition, logging) cannot get it from 1.0; it sees
+  `F_COALESCED` when it falls behind. Lossless delivery is `read_batch`'s
+  job (§9.4: sources faster than the delivery rate are offered as rings).
+- **No `read_batch` / `F_BATCH` in 1.0.** Why: no current application needs
+  it, and the FIFO analysis below shows it changes the driver mode, so it
+  is designed together with that. Cost: the motion logger of §14 is not
+  possible on 1.0. Planned as minor 1.1 with the measurements below.
 - **Polling, no interrupt.** INT wiring is unverified on both boards.
-- **Sampler on core 1**, the executor's core. Measured (1.85B, temporary
-  probes, not committed): woken from core 0 the executor ran 3.4 ms after the
-  post on average (max 6.2 ms), with the screen on or off; from core 1
-  0.15 ms. This cross-core delay probably applies to every producer on core 0
-  posting to the executor; **PENDING** investigation (method: timestamp post
-  and callback for a core-0 producer, compare with a core-1 one; criterion:
-  cause identified or the delay below 0.5 ms).
+- **Sampler on the executor's core.** Measured (1.85B, temporary probes, not
+  committed): woken from core 0 the executor ran 3.4 ms after the post on
+  average (max 6.2 ms), with the screen on or off; from core 1 0.15 ms.
+  Pinning is an optimization for this producer only; it does not explain
+  the delay, which probably applies to every producer on core 0 posting to
+  the executor. **PENDING** as a separate performance audit (roadmap E5a):
+  method, a JTAG trace (OpenOCD app_trace with SystemView) of the post, the
+  semaphore give, the scheduler's cross-core yield and the executor's run,
+  for a core-0 and a core-1 producer; criterion, the cause identified and
+  the delay below 0.5 ms or explained.
 
-Driver findings (verified on the 1.85B, QMI8658, WHO_AM_I 0x05 at 0x6B):
+Driver (verified on the 1.85B, 0.3.131–0.3.139). The chip reads WHO_AM_I
+0x05 and REVISION_ID 0x7C: the QMI8658**A** (datasheet rev A, QST 2022).
+The C datasheet (rev 0.9, REVISION_ID 0x79) differs in timings and the
+locking procedure; an earlier review used it and was corrected.
 
-- The reading is one 19-byte block from STATUS0 and is valid only with the
-  data-available bit (aDA; gDA for the gyroscope) set, so a read between two
-  outputs is not reported as new. Samples equal on all six axes to the one
-  before were counted before and after this change (10–12 and 4–17 of 121
-  per run): the flag did not reduce them. Hypothesis: at rest, new outputs
-  that quantize to the same mg and 0.1 dps values; not verified.
-- The first new output after a start had full-scale or fixed values (z
-  −8000, +7999 or −2777 mg) at 20–24 ms, and once after boot later than
-  40 ms. The driver reads nothing for 40 ms after a start and drops the first
-  new output. Result over 5 runs on 0.3.127: no full-scale sample, z
-  1033–1038 mg at rest (previously |g| 897–1163 mg in the run means).
-- Gravity at rest, flat, screen up: x 51, y 16, z 1036 mg (|g| 1037 mg);
-  gyroscope bias x −15, y −31, z −2 (0.1 dps). Bias and offset are not
-  calibrated.
+- Reset and configuration: soft reset at board start, then nothing for the
+  system turn-on time (15 ms, tables 7–8); the sampler task, not the boot,
+  configures (register 0x4D checked for 0x80, auto-increment, CTRL8 bit 7
+  for the CTRL9 handshake in STATUSINT, power-down). Without CTRL8 bit 7
+  every CTRL9 command timed out (0.3.131–0.3.132); with the chip in
+  power-down too (0.3.132: the oscillator is off), so a start leaves
+  power-down and waits 15 ms before a command.
+- Idle: power-down (CTRL1 SensorDisable), typical 6 µA against 15 µA with
+  the sensors merely off (table 31); before, idle was the latter. Not
+  measured on the board (no current measurement here).
+- Settle: accelerometer 3 ms + 3/ODR, gyroscope 150 ms + 3/ODR at the
+  gyroscope's rate (tables 7–8); replaces 40 ms and a dropped first output.
+- Locking (section 13): AHB clock gating off while running (CTRL9 0x12 with
+  CAL1_L 1, back on at stop), `syncSmpl` in CTRL7, one 20-byte burst from
+  STATUSINT to GZ_H. Reading STATUSINT with Avail set locks the sample;
+  reading GZ_H releases it. The data bytes follow STATUSINT by 7 bytes on
+  the bus (630 µs at 100 kHz), longer than the 12–48 µs lock delay at these
+  rates (tables 40–41). Mixed (torn) samples are thereby excluded by the
+  datasheet's mechanism; no torn sample was ever identified, so the gain is
+  not measured.
+- Fresh against re-read: valid only with STATUSINT Avail, STATUS0 aDA (gDA
+  for the gyroscope) and a sample time stamp (24-bit output counter, 0x30)
+  that moved since the last valid read. Per run the driver logs reads,
+  fresh, without aDA, same stamp, the counter advance, recoveries and
+  backward stamps. 0.3.139, three full runs: every read fresh, 0 same stamp,
+  0 backward; the counter advanced 2.22 outputs per read at 20 ms
+  (56.05 Hz, expected 1.12 × 2) and 2.65 at 100 ms (28.0 Hz). Six-axis
+  repeats of the previous sample (3–14 per run) are thus fresh outputs that
+  quantize alike at rest, confirming the earlier hypothesis.
+- **First start after the chip's reset** (reproduced on every boot,
+  0.3.133–0.3.138): the first output is not a sample (z 188 mg, stamp
+  197379 each time) and the outputs then stop (STATUSINT 0x03, the stamp
+  frozen for 1000 reads). The section 13.5 release (syncSmpl off, 1 ms,
+  read GZ_H) did not restart them (498 attempts); a stop and a start did,
+  every time. The sampler therefore runs the accelerometer once at its first
+  stop after boot (start, settle, one read, stop: about 35 ms, off the boot
+  path), and a read that sees the stamp twice unchanged does a stop and a
+  start (counted as recoveries; 0 in 0.3.139's three runs). Cause unknown;
+  the earlier note "once after boot later than 40 ms" was this effect.
+- The same chip's datasheet: FIFO is **not available with `syncSmpl`**
+  (section 6.1); CTRL7 0x82 runs the gyroscope alone (the driver keeps the
+  accelerometer on, the service masks it).
+
+FIFO and batching (analysis, datasheet A sections 6.2 and 8; not
+implemented). The FIFO (1536 B; 16–128 samples per sensor; 12 bytes per
+6DOF sample; FIFO, stream or bypass mode; watermark and count readable
+over I²C, so no INT pin is needed) works only without `syncSmpl`, where each
+FIFO entry is one sample by construction (assumption: the datasheet does not
+state it). Compared at 20 ms with both sensors, ODR 56.05 Hz:
+
+| | now (one locked read per sample) | FIFO, read every 16 samples |
+|---|---|---|
+| Bytes on the bus | 50 × 20 B = 1000 B/s | 56 × 12 B = 673 B/s (+ 3 header reads) |
+| Bus time at 100 kHz | 11 % (2.2–2.3 ms per read) | about 7.5 %, in 18 ms bursts |
+| Sampler wake-ups | 50/s | 3.5/s |
+| Samples kept | the latest | every output |
+
+Batching pays only where the consumer takes batches: with the state event
+the executor still wakes per sample. It belongs with `read_batch` (1.1),
+where it also removes most sampler wake-ups (energy, Symbian efficiency).
+The bursts must stay short for the shared bus: a 768-byte read holds it
+70 ms at 100 kHz, longer than a touch read may wait, so reads are split
+(16 samples, 18 ms). **PENDING** (with 1.1): method, FIFO mode at
+56 Hz/16-sample watermark, record bursts, wake-ups, sample loss and touch
+latency; criterion, no lost output, no gap above one burst, touch latency
+unchanged.
+
+I²C at 400 kHz (**PENDING**, not changed). The bus runs at 100 kHz
+(`BOARD_I2C_DEVICE_HZ`). The QMI8658A allows 400 kHz; the other devices'
+limits are to be checked against their datasheets (CST816S, PCF85063,
+BQ27220, ES8311). Electrically the bus has 2.2 kΩ external pull-ups and
+unknown capacitance: fast mode needs rise times of at most 300 ns, that is
+about 160 pF at most with 2.2 kΩ. Method: oscilloscope on SCL/SDA at
+400 kHz with every device attached, then the full regression and an I²C
+error count over an hour. Criterion: rise time ≤ 300 ns, no NACK or
+timeout. Expected gain: an IMU read from 2.3 ms to about 0.6 ms, also for
+the touch, gauge and RTC reads.
+
+Baseline for performance regression (1.85B, `run_rep4_diag.py --only motion
+--cycles 3`, three runs each; reports kept outside the repository). "Before":
+0.3.130 (40 ms settle, STATUS0 reads, no locking); "after": 0.3.139.
+
+| Measurement | before | after |
+|---|---|---|
+| Subscribe to first sample, accelerometer, 20 ms | 67–81 ms | 79–82 ms |
+| Subscribe to first sample, both, 100 ms | 302 ms | 342 ms |
+| Subscribe to first sample, gyroscope only, 100 ms | 300 ms | 410 ms |
+| Subscribe to first sample, both, 20 ms (load) | 162 ms | 222 ms |
+| Resume to first sample (`gap_us`) | 82 ms | 82 ms |
+| Sample to callback, mean / max, 1000 samples at 20 ms | 131–132 / 233–237 µs | 131–132 / 227–238 µs |
+| Interval max at 20 ms; late (> 1.5 periods) | 26.2 ms; 0 | 20.4–26.2 ms; 0 |
+| z at rest, min–max | 1034–1039 mg | 1034–1038 mg |
+| RTC read (I²C contender) median / max, idle | 1687 / 1722–1728 µs | 1700–1701 / 1726–1728 µs |
+| RTC read median / p90 / max, both sensors at 20 ms | 1689 / 1693 / 1695–1722 µs | 1701 / 1706–1739 / 1720–1743 µs |
+| GUI frame mean / max, idle | 40.0 / 41.1–41.7 ms | 40.0 / 41.1–41.2 ms |
+| GUI frame mean / max, both at 20 ms | 40.0 / 41.1 ms | 40.0 / 41.1 ms |
+| Load, application | 9.96–10.04 ms | 9.76–9.92 ms (19.1 on the first after boot) |
+
+The later first samples are the datasheet's gyroscope turn-on (150 ms
+against the 40 ms used before); before, outputs inside it were reported. The
+RTC read is 13 µs slower in both columns of "after", so not because of the
+sampler (another firmware build; not investigated). Under the sampler at its
+maximum rate the RTC read's p90 grows by 5–38 µs and its maximum by 0–21 µs:
+consistent with an occasional wait behind a 2.3 ms IMU read but far rarer
+than 11 % bus use predicts. Hypothesis: the console request and the sampler
+tick are phase-locked, so this probe underestimates contention. Touch reads
+were not measured (they need a touch); by construction they can wait one
+IMU read, at most 2.3 ms. **PENDING:** touch latency under the sampler, with
+an injected or physical touch.
 
 Tests:
 
 - Host: `tests/test_rep4_motion.c` (configure, admission and clamping,
   BUSY and reclaim, demand, pause and GAP, sample masking, negative time,
-  conversion with the STATUS0 bits, the axis maps of both boards, full scale,
-  output-rate boundaries); `tests/test_elf.c` mode 9 through the manager
+  conversion with the STATUSINT and STATUS0 bits, the axis maps of both
+  boards, full scale, output-rate boundaries, settle times, the time stamp); `tests/test_elf.c` mode 9 through the manager
   (no subscriber, the first sample masked, an invalid reading, coalescing,
   suspend to demand 0, resume, GAP, close and resubscribe, STOP). T1–T3 cover
   `rep4_motion.h`.
@@ -1433,7 +1556,10 @@ Tests:
   38 killed, 3 equivalent: the paused flag cleared on hold (a hold always
   follows a release, which clears it), the instance test in `latest` (one
   instance in the MVP; the open-subscription test covers it), saturation in
-  the conversion (±8 g and ±512 dps stay inside `int16_t`).
+  the conversion (±8 g and ±512 dps stay inside `int16_t`). Datasheet-A
+  change: 8 more mutants of `qmi8658.c` (Avail ignored, the gyroscope and
+  accelerometer turn-on, the 6DOF rate table, 3/ODR, the stamp and status
+  offsets, the unknown rate code), all killed.
 - Board (1.85B): application `rep4_motion` (`examples/rep4_diag_elf/motion.c`,
   public SDK only) and `run_rep4_diag.py --only motion`; the result comes from
   `motion.txt`, read with `RE1 APPDATA`. Per run 531 checks: describe and
@@ -1446,17 +1572,20 @@ Tests:
 - Measured (1.85B, 0.3.123–0.3.129): intervals 19.9–20.0 ms and 100.0 ms;
   sample to callback 118–121 µs mean, max 233 µs; `latest()` 8.5 µs; the
   first sample after resume 22–82 ms (sensor start plus settling); a read
-  holds the 100 kHz shared I²C bus 2.2 ms (max 2.22 ms), 11 % of the bus at
-  the 20 ms minimum; sampler stack 1300 B used of 2560. Executor flood and
+  holds the 100 kHz shared I²C bus 2.2 ms (max 2.22 ms; 19 bytes then, 20
+  since 0.3.131, about 0.09 ms more, computed), 11 % of the bus at the 20 ms
+  minimum; sampler stack 1300 B used of 2560. Executor flood and
   timers unchanged (flood 40.06 ms, timer at most 74 µs). Internal heap free
   before launch 106815 B against 109999 B on 0.3.115 (−3184 B: sampler task
   and stack, service table, driver); the largest block 32768 B against 36864.
 
 **PENDING:** six orientations (axis signs; the 1.85B map is the identity, an
-assumption checked only screen-up); current draw with the sensor running and
-stopped (battery-only run); touch and audio during sampling; 1.75C
-**BLOCKED** (no board; its rotated map is an assumption from the earlier
-port).
+assumption checked only screen-up); current draw with the sensor running, in
+power-down and merely off (battery-only run); touch and audio during
+sampling; I²C at 400 kHz; FIFO with `read_batch` (1.1); the cause of the
+stopped outputs after the chip's reset. 1.75C **BLOCKED** (no board; its
+rotated map is an assumption from the earlier port, and its chip variant,
+A or C, and the first-start behaviour are unknown).
 
 ### 12.10 `power`
 

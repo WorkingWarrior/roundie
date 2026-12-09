@@ -154,11 +154,22 @@ python3 tools/hardware_validation/run_rep4_diag.py --port /tmp/roundie.tty --log
   with the board at rest. It checks describe and the arguments, samples the
   accelerometer at the minimum period (gravity, no full-scale reading, z
   spread, sequence, intervals, latency), closes the subscription and expects
-  no event, then samples both sensors at 100 ms. After the log line "ready
-  for suspend" (timing only) the runner suspends the application for 1 s and
-  resumes it; the application checks `F_GAP`, a fresh sample and no event
-  while suspended, and writes `motion.txt`, which the runner reads with
-  `RE1 APPDATA`, followed by the reclaim checks after STOP + UNLOAD.
+  no event, then samples both sensors at 100 ms and, with a gyroscope, the
+  gyroscope alone (no acceleration flag, at rest below 10 dps). After the
+  log line "ready for suspend" (timing only) the runner suspends the
+  application for 1 s and resumes it; the application checks `F_GAP`, a
+  fresh sample and no event while suspended. It then holds no subscription
+  for 12 s ("ready for idle load") and takes 1000 samples of both sensors at
+  the minimum period ("ready for load"); in each the runner measures RTC
+  reads (another I²C client) and GUI frames on the same screen. The
+  application records subscribe-to-first-sample times and the loaded
+  latency and intervals, and writes `motion.txt` and `motion2.txt` (one file
+  exceeds the 640-byte `RE1 APPDATA` reply). The runner reads them only after
+  the log line "report written" of this instance (instance numbers restart
+  after a reboot, so a file from an earlier boot can carry the same one;
+  display and audio_out wait the same way), then does the reclaim checks
+  after STOP + UNLOAD. The numbers form the performance baseline of
+  device-services.md §12.9.
 - `audio_out`: the audio output service (docs/device-services.md §12.6),
   application `rep4_audio_out` (`examples/rep4_diag_elf/audio_out.c`), run
   `--cycles` times; it plays quiet tones on the speaker. It checks describe

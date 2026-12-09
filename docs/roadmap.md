@@ -165,6 +165,18 @@ Kontrakt ABI 4 ([device-services.md](device-services.md) §12.6–12.7) zmienia 
 
 **Stan (2026-12-09).** Usługa `motion` 1.0 w ABI 4 i sterownik QMI8658 (polling) są zaimplementowane i sprawdzone na 1.85B: aplikacja diagnostyczna `rep4_motion` używa wyłącznie publicznego SDK, a wynik pochodzi z jej pliku, nie z logu. Zamiast `rep_sensor` jest osobna usługa `motion` ([device-services.md §12.9](device-services.md)). Na płytce znaleziono i naprawiono stare próbki (brak flagi STATUS0) oraz błędną pierwszą próbkę po starcie. **PENDING:** sześć orientacji, pomiar prądu, dotyk i audio podczas odczytów, aplikacja poziomicy. 1.75C: **BLOCKED** (brak płytki).
 
+**Stan (2026-12-09, 0.3.139).** Na 1.85B jest QMI8658**A** (REVISION_ID 0x7C), więc sterownik poprawiono według dokumentacji wariantu A: czasy rozruchu (system 15 ms, żyroskop 150 ms + 3/ODR), uścisk CTRL9 przez STATUSINT (CTRL8 bit 7), blokada próbki (`syncSmpl`, bramkowanie zegara AHB, odczyt od STATUSINT do GZ_H), power-down w spoczynku, świeżość próbki po liczniku wyjść. Pierwszy start po resecie układu zatrzymuje wyjścia; sampler raz uruchamia akcelerometr po starcie systemu, a zatrzymane wyjścia przywraca stopem i startem. Przyczyna nieznana. Baseline wydajności przed i po zmianie, analiza FIFO i odstępstwa od katalogu z oceną skutków są w [device-services.md §12.9](device-services.md). **PENDING:** I²C 400 kHz (pomiar czasu narastania oscyloskopem, limity pozostałych układów), `read_batch` z FIFO w 1.1, opóźnienie dotyku przy pracy samplera.
+
+## E5a — audyt opóźnienia między rdzeniami
+
+**Fakt.** Producent na rdzeniu 0 budzi Application Executor (rdzeń 1) średnio po 3,4 ms (maks. 6,2 ms), a producent na rdzeniu 1 po 0,15 ms. Zmierzono to tymczasowymi sondami na 1.85B. Przypięcie samplera IMU do rdzenia executora jest optymalizacją tego jednego producenta, nie wyjaśnieniem przyczyny.
+
+**Zakres.** Śledzenie przez JTAG (OpenOCD, app_trace z SystemView) zdarzeń: post, oddanie semafora, przełączenie między rdzeniami, start executora. Dotyczy producentów na rdzeniu 0 i 1. Bez zmian w ABI.
+
+**Bramka.** Przyczyna zidentyfikowana i opóźnienie poniżej 0,5 ms albo uzasadnione pomiarem.
+
+**Zależności i nakład.** Komponent `espressif/esp_sysview` (pobranie wymaga zgody), **S–M**.
+
 ## Decyzja po E5
 
 Porównać wartość grafiki, sieci i radia z wynikami obu płytek. Użyć delty E0, największych wolnych bloków, zapasów stosów, dokładności alarmów i budżetu energetycznego. Można zakończyć na funkcjach offline, wykonać samą grafikę albo przejść do sieci. E7 nie potrzebuje E6. Zgoda na dalszy etap nie zastępuje jego bramki sprzętowej.
