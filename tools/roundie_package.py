@@ -138,6 +138,9 @@ def parse_reply(line, request_id):
                 raise ValueError("app record")
             valid_id(app[0])
             seen.add(app[0])
+        # Bit i: apps[i]'s image is blocked after an application fault.
+        if type(status["blocked"]) is not int or not 0 <= status["blocked"] < (1 << len(status["apps"])):
+            raise ValueError("blocked")
         if (not isinstance(status["name"], str) or len(status["name"].encode("utf-8")) > 63 or
                 not isinstance(status["error"], str) or len(status["error"]) >= 80 or
                 not isinstance(status["sha256"], str) or
@@ -215,7 +218,7 @@ def main(argv=None):
             command.add_argument("--install", action="store_true")
         else:
             command.add_argument("--target", choices=roundie_elf.TARGETS, default="esp32s3.rep1")
-    for name in ("info", "launch", "remove"):
+    for name in ("info", "launch", "remove", "unblock"):
         sub.add_parser(name).add_argument("id")
     sub.add_parser("status")
     sub.add_parser("list")
@@ -230,7 +233,7 @@ def main(argv=None):
         else:
             if args.port is None:
                 parser.error("--port required for device operations")
-            if args.command in ("info", "launch", "remove"):
+            if args.command in ("info", "launch", "remove", "unblock"):
                 valid_id(args.id)
             if args.command == "install" and HEX64.fullmatch(args.sha256) is None:
                 raise DeviceError("invalid package digest")
@@ -245,7 +248,7 @@ def main(argv=None):
                         result = request(port, f"INSTALL {artifact['sha256']}")
                         result["host_upload_seconds"] = duration
                     result["artifact"] = artifact
-                elif args.command in ("info", "launch", "remove"):
+                elif args.command in ("info", "launch", "remove", "unblock"):
                     result = request(port, f"{args.command.upper()} {args.id}")
                 elif args.command == "install":
                     result = request(port, f"INSTALL {args.sha256}")

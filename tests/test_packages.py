@@ -93,7 +93,7 @@ class PackageTests(unittest.TestCase):
     def test_bounded_host_reply_validation(self):
         response = dict(format=1, allowed=1, busy=0, phase=0, session="00000000",
                         received=0, total=0, count=1, orphans=0, capacity=[1, 9240576, 24576],
-                        us=[0] * 7, error="", apps=[["org.roundie.hello", "1.0.0", 1, 0]],
+                        us=[0] * 7, error="", apps=[["org.roundie.hello", "1.0.0", 1, 0]], blocked=1,
                         name='Próba "UTF-8"', sha256="", elf_size=1692)
         def frame(value, code=0):
             return f"!RP1 12345678 {code} {json.dumps(value)}\n".encode()
@@ -102,7 +102,8 @@ class PackageTests(unittest.TestCase):
         for key, value in (("phase", 6), ("total", roundie_package.MAX_FILE + 1),
                            ("session", "oops"), ("count", 9), ("us", [0]),
                            ("apps", [["../bad", "1.0.0", 1, 0]]),
-                           ("apps", response["apps"] * 2), ("sha256", "bad")):
+                           ("apps", response["apps"] * 2), ("sha256", "bad"),
+                           ("blocked", 2), ("blocked", -1), ("blocked", True)):
             with self.subTest(key=key, value=value):
                 changed = dict(response, **{key: value})
                 with self.assertRaises(roundie_package.TransportError):

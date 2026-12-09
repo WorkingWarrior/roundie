@@ -388,6 +388,16 @@ static void application_faults(void)
     roundie_boot_app_loaded("org.roundie.fault", faulty);
     start_with(ROUNDIE_RESET_PANIC, NULL);
     assert(status().safe && status().reason == ROUNDIE_SAFE_CORE && !status().app_blocked && block_writes == 0);
+    /* The stored cause explains the latch that holds; once cleared it is
+     * history (RS1 CAUSE "active"). */
+    assert(roundie_boot_persistence_sync());
+    /* Every variant writes the same latches; only an intact cause shows. */
+    bool intact = CAUSE_FAULT == 0;
+    assert(command("CAUSE", false));
+    assert(!intact || strstr(response, "{\"cause\":{\"valid\":1,\"active\":1,\"latch\":5,") != NULL);
+    assert(roundie_boot_clear() && roundie_boot_persistence_sync());
+    assert(command("CAUSE", false));
+    assert(!intact || strstr(response, "{\"cause\":{\"valid\":1,\"active\":0,\"latch\":5,") != NULL);
     fresh();
     stable();
     start_with(ROUNDIE_RESET_PANIC, faulty);

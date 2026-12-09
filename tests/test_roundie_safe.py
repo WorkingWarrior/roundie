@@ -12,7 +12,7 @@ import roundie_safe as tool
 
 def status():
     return dict(safe=1, retained=1, persistence=1, skip_gui=0, trial=0,
-                test_build=0, restart=0, failures=3, fault_remaining=0,
+                test_build=0, restart=0, failures=3, fault_remaining=0, app_blocked=1, app_faults=2,
                 elf="a" * 64, other_elf="b" * 64, running="ota_1", reason="boot_loop")
 
 
@@ -28,6 +28,7 @@ class SafeToolTests(unittest.TestCase):
         self.assertEqual(tool.parse_reply(reply(with_app), "1234abcd"), with_app)
         for bad in (reply()[:-1], b"!RS1 1234abcd 0 {}\n", reply({**status(), "safe": 2}),
                     reply({**status(), "failures": 4}), reply({**status(), "elf": "bad"}),
+                    reply({**status(), "app_faults": 4}), reply({**status(), "app_blocked": 2}),
                     reply({**status(), "fault_app": 'bad"id'})):
             with self.subTest(bad=bad), self.assertRaises(tool.TransportError):
                 tool.parse_reply(bad, "1234abcd")

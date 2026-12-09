@@ -225,15 +225,16 @@ void roundie_package_command(char *line, bool discard)
     bool info = strncmp(operation, "INFO ", 5) == 0;
     bool launch = strncmp(operation, "LAUNCH ", 7) == 0;
     bool remove = strncmp(operation, "REMOVE ", 7) == 0;
+    bool unblock = strncmp(operation, "UNBLOCK ", 8) == 0;
     esp_err_t error;
     roundie_package_record_t record = {0};
-    if (list || info || launch || remove) {
+    if (list || info || launch || remove || unblock) {
         char frame[21];
         memcpy(frame, line, 14);
         memcpy(frame + 14, "STATUS", 7);
         error = roundie_transfer_parse(frame, discard, "!RP1 ", "INSTALL", &command);
         if (error == ESP_OK) {
-            const char *id = operation + (info ? 5 : 7);
+            const char *id = operation + (info ? 5 : (unblock ? 8 : 7));
             if (list || info) {
                 error = roundie_packages_scan();
                 if (error == ESP_OK && info) {
@@ -241,6 +242,8 @@ void roundie_package_command(char *line, bool discard)
                 }
             } else if (launch) {
                 error = roundie_packages_launch(id);
+            } else if (unblock) {
+                error = roundie_packages_release(id);
             } else {
                 error = roundie_packages_remove(id);
             }
@@ -276,6 +279,7 @@ void roundie_package_command(char *line, bool discard)
         status.upload_us, status.validation_us, status.commit_us, status.enumeration_us,
         status.lookup_us, status.launch_us, status.removal_us, status.error);
     unsigned records = error == ESP_OK ? (list ? status.count : (info ? 1 : 0)) : 0;
+    unsigned blocked = 0; /* bit i: apps[i]'s image is blocked after a fault */
     for (unsigned i = 0; i < records; i++) {
         if (list) {
             roundie_packages_get(i, &record);
@@ -287,6 +291,9 @@ void roundie_package_command(char *line, bool discard)
             "%s[\"%s\",\"%u.%u.%u\",%u,%u]", i == 0 ? "" : ",", record.metadata.id,
             record.metadata.version[0], record.metadata.version[1], record.metadata.version[2],
             record.metadata.abi, (unsigned)record.health);
+        if (roundie_packages_record_blocked(&record)) {
+            blocked |= 1U << i;
+        }
         if (added < 0) {
             return;
         }
@@ -302,7 +309,7 @@ void roundie_package_command(char *line, bool discard)
         return;
     }
     int added = snprintf(response + count, sizeof(response) - (size_t)count,
-        "],\"name\":\"%s\",\"sha256\":\"%s\",\"elf_size\":%" PRIu32 "}\n", name, digest,
+        "],\"blocked\":%u,\"name\":\"%s\",\"sha256\":\"%s\",\"elf_size\":%" PRIu32 "}\n", blocked, name, digest,
         info && error == ESP_OK ? record.metadata.elf_size : 0);
     if (added > 0 && (size_t)(count + added) < sizeof(response)) {
         usb_serial_jtag_write_bytes(response, (size_t)(count + added), pdMS_TO_TICKS(100));

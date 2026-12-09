@@ -674,6 +674,22 @@ int main(int argc, char **argv)
     assert(roundie_packages_launch("org.roundie.hello") == ESP_OK && submissions == launches + 1);
     unload();
     group("blocked image: launch refused, another image runs, a new version unblocks it");
+    /* The user's explicit unblock, without reinstalling. */
+    assert(roundie_packages_find("org.roundie.hello", &record) == ESP_OK && !roundie_packages_record_blocked(&record));
+    strcpy(blocked_id, "org.roundie.hello");
+    memcpy(blocked_digest, record.metadata.elf_digest, sizeof(blocked_digest));
+    assert(roundie_packages_record_blocked(&record));
+    unblock_fails = true;
+    assert(roundie_packages_release("org.roundie.hello") == ESP_FAIL && strcmp(status.error, "unblock") == 0);
+    assert(roundie_packages_launch("org.roundie.hello") == ESP_ERR_INVALID_STATE);
+    unblock_fails = false;
+    assert(roundie_packages_release("../bad") == ESP_ERR_INVALID_STATE);
+    assert(roundie_packages_release("org.roundie.hello") == ESP_OK && status.error[0] == '\0');
+    assert(!roundie_packages_record_blocked(&record));
+    launches = submissions;
+    assert(roundie_packages_launch("org.roundie.hello") == ESP_OK && submissions == launches + 1);
+    unload();
+    group("explicit unblock releases the image without reinstalling");
     strcpy(blocked_id, "org.roundie.hello");
     unblock_fails = true;
     assert(roundie_packages_remove("org.roundie.hello") == ESP_FAIL && strcmp(status.error, "remove-unblock") == 0);

@@ -356,16 +356,21 @@ static void cause_reply(const char *id)
     roundie_boot_session_t previous;
     roundie_boot_diag_stored_cause(&cause);
     roundie_boot_diag_previous(&previous);
+    roundie_boot_status_t status;
+    roundie_boot_status(&status);
+    /* The record stays after the latch is cleared: it is history unless it
+     * explains the latch that holds now. */
+    unsigned active = cause.valid && status.latch != ROUNDIE_SAFE_NONE && cause.latch == status.latch;
     char image[17];
     for (unsigned i = 0; i < sizeof(cause.image); i++) {
         snprintf(image + i * 2, 3, "%02x", cause.image[i]);
     }
     char response[1024];
     int length = snprintf(response, sizeof(response),
-        "\n!RS1 %s 0 {\"cause\":{\"valid\":%u,\"latch\":%lu,\"site\":%lu,\"raw_reset\":%lu,"
+        "\n!RS1 %s 0 {\"cause\":{\"valid\":%u,\"active\":%u,\"latch\":%lu,\"site\":%lu,\"raw_reset\":%lu,"
         "\"previous_stage\":%lu,\"failures\":%lu,\"retained_valid\":%u,\"fault_app\":\"%s\","
         "\"image\":\"%s\",\"session\":",
-        id, cause.valid, (unsigned long)cause.latch, (unsigned long)cause.site, (unsigned long)cause.raw_reset,
+        id, cause.valid, active, (unsigned long)cause.latch, (unsigned long)cause.site, (unsigned long)cause.raw_reset,
         (unsigned long)cause.previous_stage, (unsigned long)cause.failures, cause.retained_valid,
         cause.fault_app, image);
     if (length > 0 && (size_t)length < sizeof(response)) {
@@ -570,7 +575,8 @@ void roundie_recovery_command(char *line, bool discard)
         "\"retained\":%u,\"persistence\":%u,\"skip_gui\":%u,\"trial\":%u,\"fault_remaining\":%lu,"
         "\"test_build\":%u,\"version\":\"%s\",\"running\":\"%s\",\"ota_state\":\"%s\",\"elf\":\"%s\","
         "\"other\":\"%s\",\"other_state\":\"%s\",\"other_image\":%u,\"other_compatible\":%u,"
-        "\"other_elf\":\"%s\",\"internal_free\":%zu,\"restart\":%u,\"fault_app\":\"%s\",\"storage\":%u",
+        "\"other_elf\":\"%s\",\"internal_free\":%zu,\"restart\":%u,\"fault_app\":\"%s\",\"app_blocked\":%u,"
+        "\"app_faults\":%lu,\"storage\":%u",
         id, (int)error, status.safe, roundie_boot_reason_name(status.reason),
         (unsigned long)status.latch, (unsigned long)status.failures, (unsigned long)status.reset,
         (int)esp_reset_reason(), (unsigned long)status.stage, (unsigned long)status.previous_stage,
@@ -584,7 +590,8 @@ void roundie_recovery_command(char *line, bool discard)
         version, ota.running.label, roundie_ota_image_state_name(ota.running.state), ota.running.elf,
         ota.other.label, roundie_ota_image_state_name(ota.other.state), ota.other.image_valid,
         ota.other.compatible, ota.other.elf, heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
-        restart || fault || hang, status.fault_app, roundie_storage_mode_active());
+        restart || fault || hang, status.fault_app, status.app_blocked, (unsigned long)status.app_faults,
+        roundie_storage_mode_active());
     if (health) {
         length_out = append_health(response, sizeof(response), length_out);
     }

@@ -113,7 +113,12 @@ stop-and-wait chunks. Replies fit below 1900 bytes. No arbitrary host paths.
 !RP1 <request> INFO <id>
 !RP1 <request> LAUNCH <id>
 !RP1 <request> REMOVE <id>
+!RP1 <request> UNBLOCK <id>
 ```
+
+`UNBLOCK` clears the block BootGuard sets after an application fault
+(docs/safe-mode.md, "Application faults"); every reply carries `blocked`, a
+bit mask over `apps` (bit *i*: `apps[i]`'s image is blocked).
 
 ```sh
 python tools/roundie_package.py --port "$PORT" upload /tmp/hello.rpk --install

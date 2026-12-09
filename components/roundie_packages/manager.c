@@ -570,6 +570,23 @@ esp_err_t roundie_packages_remove(const char *id)
     return roundie_packages_scan();
 }
 
+bool roundie_packages_record_blocked(const roundie_package_record_t *record)
+{
+    return roundie_packages_blocked(record->metadata.id, record->metadata.elf_digest);
+}
+
+esp_err_t roundie_packages_release(const char *id)
+{
+    if (!admitted() || roundie_packages_busy() || !roundie_package_id_valid(id)) {
+        return failed(ESP_ERR_INVALID_STATE, "unblock-admission");
+    }
+    if (!roundie_packages_unblock(id)) {
+        return failed(ESP_FAIL, "unblock");
+    }
+    status.error[0] = '\0';
+    return ESP_OK;
+}
+
 /* App storage file: "RPD1", little-endian length, SHA-256 of the data, data. */
 #define DATA_HEADER 40U
 

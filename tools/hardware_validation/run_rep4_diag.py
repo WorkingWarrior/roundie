@@ -311,22 +311,53 @@ class Runner:
                            latch=safe["latch"], crash_origin=record.get("origin"), crash_fault=record.get("fault"),
                            crash_digest=record.get("digest"), raw_reset=record.get("raw_reset"),
                            cause_latch=cause.get("cause", {}).get("latch"),
+                           cause_active=cause.get("cause", {}).get("active"),
                            panic=[l for l in text.splitlines() if re.search(r"Guru|panic|watchdog|Backtrace|stack", l)][:8])
             # docs/safe-mode.md "Application faults": an app_* origin blocks
-            # the package and the device starts normally; the next launch is
-            # refused. Removing it (below) unblocks: faults 5 and 6 launch
-            # the same id again.
+            # the image and the device starts normally; the next launch is
+            # refused. The third attributed fault with no application session
+            # ending in between (faults 2, 3 and 4 run back to back) enters
+            # Safe Mode (core) instead: clear it and reboot, the image stays
+            # blocked.
+            app_faults = safe.get("app_faults")
+            at_limit = app_faults == 3
+            blocked_log = "is blocked until" in text
+            if at_limit:
+                expected_safe = safe["safe"] == 1 and safe["reason"] == "core"
+                self.tool("roundie_safe.py", "clear", check=False)
+                again = self.log_offset()
+                self.tool("roundie_safe.py", "reboot", check=False)
+                self.wait_log(r"BootGuard reset=\d+", again, 60)
+                time.sleep(5)
+                expected_safe = expected_safe and self.json_tool("roundie_safe.py", "status").get("safe") == 0
+            else:
+                expected_safe = safe["safe"] == 0 and blocked_log
             admitted = self.wait_admitted(30)
             refused = self.tool("roundie_package.py", "launch", FAULT_ID, check=False)
             blocked = refused.returncode != 0 and "launch-blocked-package" in refused.stdout + refused.stderr
-            details.update(admitted=admitted, blocked=blocked, blocked_log="is blocked until" in self.log_since(offset))
+            details.update(app_faults=app_faults, at_limit=at_limit, expected_safe=expected_safe,
+                           admitted=admitted, blocked=blocked, blocked_log=blocked_log)
+            # The list marks the image; an explicit unblock (no reinstall)
+            # clears it. The removal below then needs no unblock.
+            def listed_blocked():
+                listing = self.json_tool("roundie_package.py", "list")
+                ids = [app[0] for app in listing.get("apps", [])]
+                if FAULT_ID not in ids:
+                    return None
+                return bool(listing.get("blocked", 0) >> ids.index(FAULT_ID) & 1)
+            marked = listed_blocked()
+            released = self.tool("roundie_package.py", "unblock", FAULT_ID, check=False).returncode == 0
+            cleared = listed_blocked() is False
+            details.update(listed_blocked=marked, unblocked=released and cleared)
             origin = record.get("origin") or ""
             named = origin.startswith("app_")
-            passed = booted is not None and safe["safe"] == 0 and named and blocked
+            # An application fault sets no latch: a stored cause is history.
+            passed = (booted is not None and expected_safe and named and blocked and marked is True and
+                      released and cleared and (at_limit or details["cause_active"] == 0))
             if number == 2:
                 passed = passed and "watchdog" in text.lower()
             self.record(f"fault{number}", passed, safe_before=safe_before["safe"], **details)
-            if safe["safe"] != 0:
+            if self.json_tool("roundie_safe.py", "status").get("safe") != 0:
                 self.tool("roundie_safe.py", "reboot", check=False)
                 time.sleep(15)
         else:

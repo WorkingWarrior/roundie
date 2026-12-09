@@ -26,10 +26,10 @@ def parse_reply(line, request_id):
         status = json.loads(payload)
         if type(status) is dict and code == 0 and any(key in status for key in DIAGNOSTIC_FRAMES):
             return status
-        for key in ("safe", "retained", "persistence", "skip_gui", "trial", "test_build", "restart"):
+        for key in ("safe", "retained", "persistence", "skip_gui", "trial", "test_build", "restart", "app_blocked"):
             if type(status[key]) is not int or status[key] not in (0, 1):
                 raise ValueError(f"invalid {key}")
-        for key in ("failures", "fault_remaining"):
+        for key in ("failures", "fault_remaining", "app_faults"):
             if type(status[key]) is not int or not 0 <= status[key] <= 3:
                 raise ValueError(f"invalid {key}")
         if re.fullmatch(r"[A-Za-z0-9._-]{0,63}", status.get("fault_app", "")) is None:
