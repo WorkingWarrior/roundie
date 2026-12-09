@@ -95,6 +95,17 @@ typedef struct {
     int64_t due_us;
 } rep4_timer_t;
 
+/* Section 8.2 subscription: a handle of a service with one STATE record that
+ * holds the latest update of one topic (e.g. power: battery). */
+#define REP4_SUB_SLOTS 8U
+typedef struct {
+    bool open;
+    uint16_t service;
+    uint16_t topic;
+    rep_handle_t handle;
+    uint32_t record;      /* STATE record in the event queue */
+} rep4_sub_t;
+
 typedef struct {
     const rep4_service_t *services;
     uint32_t service_count;
@@ -105,6 +116,7 @@ typedef struct {
     rep4_event_queue_t events;
     rep_limits_t limits;
     rep4_timer_t timers[REP4_TIMER_SLOTS];
+    rep4_sub_t subs[REP4_SUB_SLOTS];
     rep4_op_t ops[REP4_OP_SLOTS]; /* across instances: DETACHED ones outlive theirs */
     uint32_t op_serial;
     rep4_released_t released[REP4_OP_SLOTS]; /* finished operations freed, not yet taken */
@@ -215,6 +227,24 @@ uint32_t rep4_core_op_count(const rep4_core_t *core);
  * it. */
 int32_t rep4_core_handle_close(rep4_core_t *core, rep_handle_t handle);
 int32_t rep4_core_handle_status(const rep4_core_t *core, rep_handle_t handle, rep_handle_status_t *out);
+
+/* Opens a subscription of `service` to `topic` for the instance: REP_OK and
+ * *out, REP_ERR_STOPPING from STOPPING on or without an instance,
+ * REP_ERR_LIMIT when no subscription slot, STATE record or handle is free. */
+int32_t rep4_core_sub_open(rep4_core_t *core, uint16_t service, uint16_t topic, rep_handle_t *out);
+
+/* Posts `event` (service, kind, payload; the handle is filled in) as the
+ * latest state of every open subscription of service and topic; an
+ * undelivered update is replaced (F_COALESCED). While SUSPENDED it waits and
+ * is delivered with F_GAP after resume. Returns the subscriptions posted to. */
+uint32_t rep4_core_sub_post(rep4_core_t *core, uint16_t service, uint16_t topic, const rep_event_v4_t *event);
+
+/* As rep4_core_sub_post, to the one open subscription `handle`: REP_OK, or
+ * REP_ERR_STALE when it is not an open subscription of the instance. */
+int32_t rep4_core_sub_post_handle(rep4_core_t *core, rep_handle_t handle, const rep_event_v4_t *event);
+
+/* Open subscriptions of service and topic (any phase but IDLE). */
+uint32_t rep4_core_sub_count(const rep4_core_t *core, uint16_t service, uint16_t topic);
 
 /* Posts due timer ticks; nothing unless ACTIVE. */
 void rep4_core_tick(rep4_core_t *core, int64_t now_us);

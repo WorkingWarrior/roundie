@@ -739,6 +739,145 @@ static void test_churn(void)
     }
 }
 
+static rep_event_v4_t state_event(uint16_t kind, uint32_t value)
+{
+    rep_event_v4_t event;
+    memset(&event, 0, sizeof(event));
+    event.kind = kind;
+    event.payload_length = sizeof(value);
+    memcpy(event.data, &value, sizeof(value));
+    return event;
+}
+
+static uint32_t event_value(const rep_event_v4_t *event)
+{
+    uint32_t value = 0;
+    memcpy(&value, event->data, sizeof(value));
+    return value;
+}
+
+/* Section 8.2 subscriptions: latest value per handle, topic filter, close,
+ * suspend, stop, limits, and no use across instances. */
+static void test_subscriptions(void)
+{
+    boot();
+    roundie_elf_manifest_t manifest = default_manifest();
+    rep_handle_t refused = 7;
+    assert(rep4_core_sub_open(&core, REP_SVC_POWER, 1, &refused) == REP_ERR_STOPPING && refused == 0);
+    rep4_core_begin(&core, 1, &manifest);
+    rep_event_v4_t event = state_event(0x100, 1);
+    assert(rep4_core_sub_post(&core, REP_SVC_POWER, 1, &event) == 0); /* nobody subscribed */
+    rep_handle_t a = 0;
+    rep_handle_t b = 0;
+    rep_handle_t other = 0;
+    assert(rep4_core_sub_open(&core, REP_SVC_POWER, 1, &a) == REP_OK && a != 0);
+    assert(rep4_core_sub_open(&core, REP_SVC_POWER, 1, &b) == REP_OK && b != 0 && b != a);
+    assert(rep4_core_sub_open(&core, REP_SVC_POWER, 2, &other) == REP_OK);
+    assert(rep4_core_sub_count(&core, REP_SVC_POWER, 1) == 2);
+    assert(rep4_core_sub_count(&core, REP_SVC_POWER, 2) == 1);
+    assert(rep4_core_sub_count(&core, REP_SVC_MOTION, 1) == 0);
+    rep_handle_status_t status;
+    assert(rep4_core_handle_status(&core, a, &status) == REP_OK);
+    assert(status.service == REP_SVC_POWER && status.state == REP_HANDLE_OPEN);
+
+    /* Two updates before delivery: one event per handle, the latest, coalesced. */
+    event = state_event(0x100, 1);
+    event.service = REP_SVC_CORE; /* the core sets the service and handle */
+    event.handle = 99;
+    assert(rep4_core_sub_post(&core, REP_SVC_POWER, 1, &event) == 2);
+    event = state_event(0x100, 2);
+    assert(rep4_core_sub_post(&core, REP_SVC_POWER, 1, &event) == 2);
+    rep_event_v4_t got;
+    bool seen_a = false;
+    bool seen_b = false;
+    for (int i = 0; i < 2; i++) {
+        assert(rep4_core_next(&core, &got));
+        assert(got.service == REP_SVC_POWER && got.kind == 0x100 && event_value(&got) == 2);
+        assert((got.flags & REP_EVENT_F_COALESCED) != 0);
+        seen_a = seen_a || got.handle == a;
+        seen_b = seen_b || got.handle == b;
+    }
+    assert(seen_a && seen_b && !rep4_core_next(&core, &got));
+
+    /* post_handle reaches only that subscription; a timer or stale handle is refused. */
+    rep_handle_t timer = 0;
+    assert(rep4_core_timer_start(&core, 0, 50000, 0, &timer) == REP_OK);
+    event = state_event(0x100, 3);
+    assert(rep4_core_sub_post_handle(&core, b, &event) == REP_OK);
+    assert(rep4_core_sub_post_handle(&core, timer, &event) == REP_ERR_STALE);
+    assert(rep4_core_sub_post_handle(&core, 0, &event) == REP_ERR_STALE);
+    assert(rep4_core_next(&core, &got) && got.handle == b && event_value(&got) == 3);
+    assert(!rep4_core_next(&core, &got));
+
+    /* Close: an undelivered update goes with the handle; its record is free. */
+    assert(rep4_core_sub_post(&core, REP_SVC_POWER, 1, &event) == 2);
+    assert(rep4_core_handle_close(&core, a) == REP_OK);
+    assert(rep4_core_sub_count(&core, REP_SVC_POWER, 1) == 1);
+    assert(rep4_core_next(&core, &got) && got.handle == b);
+    assert(!rep4_core_next(&core, &got));
+    assert(rep4_core_sub_post_handle(&core, a, &event) == REP_ERR_STALE);
+    assert(rep4_core_handle_close(&core, a) == REP_OK); /* idempotent */
+
+    /* Suspend: the latest update waits and arrives with F_GAP. */
+    rep4_core_suspend(&core);
+    event = state_event(0x100, 4);
+    assert(rep4_core_sub_post(&core, REP_SVC_POWER, 1, &event) == 1);
+    event = state_event(0x100, 5);
+    assert(rep4_core_sub_post(&core, REP_SVC_POWER, 1, &event) == 1);
+    assert(!rep4_core_next(&core, &got));
+    rep4_core_resume(&core, 0);
+    assert(rep4_core_next(&core, &got) && got.handle == b && event_value(&got) == 5);
+    assert((got.flags & REP_EVENT_F_GAP) != 0);
+    assert(!rep4_core_next(&core, &got));
+
+    /* Limits: slots first; the records are shared with operations and timers. */
+    assert(rep4_core_handle_close(&core, timer) == REP_OK);
+    assert(rep4_core_handle_close(&core, other) == REP_OK);
+    rep_handle_t subs[REP4_SUB_SLOTS];
+    subs[0] = b;
+    for (uint32_t i = 1; i < REP4_SUB_SLOTS; i++) {
+        assert(rep4_core_sub_open(&core, REP_SVC_POWER, 1, &subs[i]) == REP_OK);
+    }
+    assert(rep4_core_sub_open(&core, REP_SVC_POWER, 1, &refused) == REP_ERR_LIMIT && refused == 0);
+    for (uint32_t i = 1; i < REP4_SUB_SLOTS; i++) {
+        assert(rep4_core_handle_close(&core, subs[i]) == REP_OK);
+    }
+    rep_handle_t ops[REP4_OP_SLOTS];
+    uint32_t tokens[REP4_OP_SLOTS];
+    uint32_t taken = 0;
+    while (taken < REP4_OP_SLOTS && rep4_core_op_submit(&core, REP_SVC_STORAGE, &ops[taken], &tokens[taken]) == REP_OK) {
+        taken++;
+    }
+    assert(taken == REP4_EVENT_RECORDS - 1); /* one record is b's */
+    assert(rep4_core_sub_open(&core, REP_SVC_POWER, 1, &refused) == REP_ERR_LIMIT && refused == 0);
+    for (uint32_t i = 0; i < taken; i++) {
+        assert(rep4_core_op_cancel(&core, REP_SVC_STORAGE, ops[i]) == REP_OK);
+        assert(rep4_core_handle_close(&core, ops[i]) == REP_OK);
+    }
+    rep4_released_t released[REP4_OP_SLOTS];
+    (void)rep4_core_take_released(&core, released, REP4_OP_SLOTS);
+
+    /* Stop: closed with STOPPING, nothing posted, nothing opened. */
+    assert(rep4_core_sub_post(&core, REP_SVC_POWER, 1, &event) == 1);
+    assert(rep4_core_stop(&core) >= 1);
+    assert(rep4_core_sub_count(&core, REP_SVC_POWER, 1) == 0);
+    assert(rep4_core_sub_post(&core, REP_SVC_POWER, 1, &event) == 0);
+    assert(rep4_core_sub_open(&core, REP_SVC_POWER, 1, &refused) == REP_ERR_STOPPING);
+    assert(!rep4_core_next(&core, &got));
+    assert(rep4_core_handle_status(&core, b, &status) == REP_OK);
+    assert(status.state == REP_HANDLE_CLOSED && status.final_status == REP_ERR_STOPPING);
+    rep4_core_end(&core);
+
+    /* The next instance starts with none and cannot reach the old handle. */
+    rep4_core_begin(&core, 2, &manifest);
+    assert(rep4_core_sub_count(&core, REP_SVC_POWER, 1) == 0);
+    assert(rep4_core_sub_post_handle(&core, b, &event) == REP_ERR_STALE);
+    rep_handle_t fresh = 0;
+    assert(rep4_core_sub_open(&core, REP_SVC_POWER, 1, &fresh) == REP_OK && fresh != b);
+    assert(rep4_core_handle_close(&core, b) == REP_ERR_STALE);
+    rep4_core_end(&core);
+}
+
 int main(void)
 {
     test_manifest_check();
@@ -757,6 +896,7 @@ int main(void)
     test_operation_suspend();
     test_operation_limits();
     test_until_due();
+    test_subscriptions();
     puts("rep4 core: OK");
     return 0;
 }

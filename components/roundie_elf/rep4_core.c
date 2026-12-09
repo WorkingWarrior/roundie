@@ -119,6 +119,16 @@ static void op_drop_handle(rep4_core_t *core, rep4_op_t *op)
 }
 
 /* Releases a timer whose handle the table has just closed. */
+static rep4_sub_t *sub_of(rep4_core_t *core, rep_handle_t handle)
+{
+    for (uint32_t i = 0; i < REP4_SUB_SLOTS; i++) {
+        if (core->subs[i].open && core->subs[i].handle == handle) {
+            return &core->subs[i];
+        }
+    }
+    return NULL;
+}
+
 static void free_timer(rep4_core_t *core, rep4_timer_t *timer)
 {
     rep4_events_release(&core->events, timer->record);
@@ -180,6 +190,7 @@ void rep4_core_begin(rep4_core_t *core, uint32_t instance, const roundie_elf_man
 {
     rep4_events_reset(&core->events);
     memset(core->timers, 0, sizeof(core->timers));
+    memset(core->subs, 0, sizeof(core->subs));
     core->instance = instance;
     core->manifest = *manifest;
     core->phase = REP4_PHASE_ACTIVE;
@@ -319,10 +330,95 @@ int32_t rep4_core_timer_set(rep4_core_t *core, int64_t now_us, rep_handle_t hand
     return REP_OK;
 }
 
+int32_t rep4_core_sub_open(rep4_core_t *core, uint16_t service, uint16_t topic, rep_handle_t *out)
+{
+    *out = 0;
+    if (core->phase == REP4_PHASE_STOPPING || core->phase == REP4_PHASE_IDLE) {
+        return REP_ERR_STOPPING;
+    }
+    uint32_t index = REP4_SUB_SLOTS;
+    for (uint32_t i = 0; i < REP4_SUB_SLOTS; i++) {
+        if (!core->subs[i].open) {
+            index = i;
+            break;
+        }
+    }
+    if (index == REP4_SUB_SLOTS) {
+        return REP_ERR_LIMIT;
+    }
+    uint32_t record = 0;
+    if (rep4_events_reserve(&core->events, REP4_RECORD_STATE, &record) != REP_OK) {
+        return REP_ERR_LIMIT;
+    }
+    rep_handle_t handle = 0;
+    if (rep4_handles_open(&core->handles, core->instance, REP4_HANDLE_TYPE_SUBSCRIPTION, service, index,
+                          &handle) != REP_OK) {
+        rep4_events_release(&core->events, record);
+        return REP_ERR_LIMIT;
+    }
+    rep4_sub_t *sub = &core->subs[index];
+    sub->open = true;
+    sub->service = service;
+    sub->topic = topic;
+    sub->handle = handle;
+    sub->record = record;
+    *out = handle;
+    return REP_OK;
+}
+
+uint32_t rep4_core_sub_post(rep4_core_t *core, uint16_t service, uint16_t topic, const rep_event_v4_t *event)
+{
+    if (core->phase != REP4_PHASE_ACTIVE && core->phase != REP4_PHASE_SUSPENDED) {
+        return 0;
+    }
+    uint32_t posted = 0;
+    for (uint32_t i = 0; i < REP4_SUB_SLOTS; i++) {
+        rep4_sub_t *sub = &core->subs[i];
+        if (!sub->open || sub->service != service || sub->topic != topic) {
+            continue;
+        }
+        rep_event_v4_t copy = *event;
+        copy.service = service;
+        copy.handle = sub->handle;
+        if (rep4_events_post_state(&core->events, sub->record, &copy) == REP_OK) {
+            posted++;
+        }
+    }
+    return posted;
+}
+
+int32_t rep4_core_sub_post_handle(rep4_core_t *core, rep_handle_t handle, const rep_event_v4_t *event)
+{
+    rep4_sub_t *sub = handle == 0 ? NULL : sub_of(core, handle);
+    if (sub == NULL || (core->phase != REP4_PHASE_ACTIVE && core->phase != REP4_PHASE_SUSPENDED)) {
+        return REP_ERR_STALE;
+    }
+    rep_event_v4_t copy = *event;
+    copy.service = sub->service;
+    copy.handle = sub->handle;
+    return rep4_events_post_state(&core->events, sub->record, &copy);
+}
+
+uint32_t rep4_core_sub_count(const rep4_core_t *core, uint16_t service, uint16_t topic)
+{
+    uint32_t count = 0;
+    if (core->phase == REP4_PHASE_IDLE) {
+        return 0;
+    }
+    for (uint32_t i = 0; i < REP4_SUB_SLOTS; i++) {
+        const rep4_sub_t *sub = &core->subs[i];
+        if (sub->open && sub->service == service && sub->topic == topic) {
+            count++;
+        }
+    }
+    return count;
+}
+
 int32_t rep4_core_handle_close(rep4_core_t *core, rep_handle_t handle)
 {
     rep4_timer_t *timer = timer_of(core, handle);
     rep4_op_t *op = op_by_handle(core, handle);
+    rep4_sub_t *sub = sub_of(core, handle);
     uint32_t resource = 0;
     bool was_live = false;
     int32_t result = rep4_handles_close(&core->handles, core->instance, handle, REP_OK, &resource, &was_live);
@@ -330,6 +426,10 @@ int32_t rep4_core_handle_close(rep4_core_t *core, rep_handle_t handle)
         rep4_events_purge_handle(&core->events, handle);
         if (timer != NULL) {
             free_timer(core, timer);
+        }
+        if (sub != NULL) {
+            rep4_events_release(&core->events, sub->record);
+            memset(sub, 0, sizeof(*sub));
         }
         if (op != NULL) {
             op_drop_handle(core, op);
@@ -676,6 +776,7 @@ uint32_t rep4_core_stop(rep4_core_t *core)
         closed++;
     }
     memset(core->timers, 0, sizeof(core->timers));
+    memset(core->subs, 0, sizeof(core->subs));
     rep4_events_reset(&core->events);
     return closed;
 }
@@ -685,6 +786,7 @@ void rep4_core_end(rep4_core_t *core)
     rep4_core_stop(core);
     rep4_events_reset(&core->events);
     memset(core->timers, 0, sizeof(core->timers));
+    memset(core->subs, 0, sizeof(core->subs));
     memset(&core->manifest, 0, sizeof(core->manifest));
     core->instance = 0;
     core->phase = REP4_PHASE_IDLE;
