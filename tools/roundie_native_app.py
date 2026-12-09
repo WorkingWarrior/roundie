@@ -27,10 +27,11 @@ FLAGS = [
     "-fno-builtin", "-fno-stack-protector", "-fno-asynchronous-unwind-tables",
     "-nostdlib", "-nostartfiles", "-shared",
     "-Wl,--gc-sections", "-Wl,-z,now", "-Wl,-z,noexecstack", "-Wl,--hash-style=gnu",
+    "-Wl,--undefined=rep_abi_metadata",
 ]
-# ABI 1-3 keep rep_abi_metadata; ABI 4 keeps its .rep.abi manifest and links
-# the SDK's freestanding memory functions, as sdk/cmake/Rep4App.cmake does.
-KEEP = {"rep_app_entry_v4": "rep4_manifest"}
+# ABI 4 keeps its .rep.abi manifest instead of rep_abi_metadata and links the
+# SDK's freestanding memory functions, as sdk/cmake/Rep4App.cmake does.
+ABI4_KEEP = "-Wl,--undefined=rep4_manifest"
 ABI4_SOURCES = [ROOT / "sdk/src/rep4_runtime.c"]
 ABI4_FLAGS = ["-fno-tree-loop-distribute-patterns"]
 
@@ -44,9 +45,9 @@ def build(source, output, entry, defines=(), compiler="cc", debug=False, sanitiz
         flags = [flag for flag in flags if flag != "-Os"] + DEBUG_FLAGS
     if sanitize_undefined:
         flags += UNDEFINED_FLAGS
-    flags.append("-Wl,--undefined=" + KEEP.get(entry, "rep_abi_metadata"))
     sources = [str(source)]
     if entry == "rep_app_entry_v4":
+        flags = [ABI4_KEEP if flag == "-Wl,--undefined=rep_abi_metadata" else flag for flag in flags]
         flags += ABI4_FLAGS
         sources += [str(path) for path in ABI4_SOURCES]
     command = [*shlex.split(compiler), *flags, f"-Wl,-e,{entry}", f"-I{ROOT / 'include'}",
