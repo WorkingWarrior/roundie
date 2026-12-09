@@ -45,6 +45,12 @@ class ElfTests(unittest.TestCase):
                             "-I" + str(ROOT / "components/roundie_app_ui/include"),
                             "-I" + str(ROOT / "components/roundie_audio/include"),
                             str(ROOT / "tests/test_elf.c"), str(ROOT / "components/roundie_elf/validate.c"),
+                            str(ROOT / "components/roundie_elf/storage4.c"),
+                            str(ROOT / "components/roundie_storage/bounded_io.c"),
+                            "-I" + str(ROOT / "components/roundie_storage/include"),
+                            # Small quotas so the storage tests reach them.
+                            "-DCONFIG_ROUNDIE_REP4_STORAGE_QUOTA_BYTES=10000",
+                            "-DCONFIG_ROUNDIE_REP4_STORAGE_FILES=4",
                             "-o", executable], check=True)
             subprocess.run([executable, str(Path(example) / "hello.app.elf"), str(Path(event) / "event.app.elf"),
                             str(Path(probe) / "probe.app.elf")], check=True, timeout=20)

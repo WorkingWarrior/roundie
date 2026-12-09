@@ -1,6 +1,7 @@
 #include "app_runtime.h"
 #include "sdkconfig.h"
 #if CONFIG_ROUNDIE_APP_RUNTIME
+#include <stdio.h>
 #include <string.h>
 #include "esp_heap_caps.h"
 #include "esp_ota_ops.h"
@@ -197,6 +198,10 @@ int roundie_packages_execute(const char *id, uint8_t *bytes, size_t size, uint16
         }
         memcpy(storage_owner, id, strlen(id) + 1);
     }
+    /* ABI 4 private files (section 12.12); other ABIs get none. */
+    char directory[sizeof(ROUNDIE_APP_DATA_DIRECTORY) + ROUNDIE_PACKAGE_ID + 1];
+    snprintf(directory, sizeof(directory), "%s/%s", ROUNDIE_APP_DATA_DIRECTORY, id);
+    roundie_elf_storage4_bind(abi == 4 ? directory : NULL);
     roundie_boot_app_loaded(id);
     esp_err_t error = abi == 1 ? roundie_elf_submit(bytes, size) : roundie_elf_start(bytes, size);
     if (error != ESP_OK) {

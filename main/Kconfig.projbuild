@@ -59,6 +59,19 @@ config ROUNDIE_REP4_ACK_TIMEOUT_US
         read application memory before the instance enters UNLOAD_BLOCKED
         and its memory is quarantined.
 
+config ROUNDIE_REP4_STORAGE_QUOTA_BYTES
+    int "Private storage quota per application in bytes"
+    range 4096 16777216
+    default 65536
+    help
+        Section 12.12: the sum of an application's private file sizes. A
+        write that would exceed it completes with REP_ERR_LIMIT.
+
+config ROUNDIE_REP4_STORAGE_FILES
+    int "Private files per application"
+    range 1 256
+    default 16
+
 endmenu
 
 config ROUNDIE_POWER

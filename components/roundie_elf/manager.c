@@ -715,7 +715,9 @@ static bool core4_ready;
 static struct {
     uint16_t service;
     void (*released)(uint32_t token);
-} op_services[CORE4_OP_SERVICES];
+} op_services[CORE4_OP_SERVICES] = {
+    {REP_SVC_STORAGE, roundie_elf_storage4_released}, /* built in: before any executor runs */
+};
 
 /* Executor only, outside the lock: lets services free retired results. */
 static void core4_released(void)
@@ -989,6 +991,20 @@ static int32_t core4_handle_status(uint32_t instance, rep_handle_t handle, rep_h
     return rep4_struct_write(out, sizeof(known), &known, sizeof(known));
 }
 
+bool roundie_elf_app_range(uint32_t instance, const void *pointer, uint32_t bytes, bool writable)
+{
+    if (!core4_caller(instance) || pointer == NULL || bytes == 0) {
+        return false;
+    }
+    if (callback_stack(pointer, bytes)) {
+        return true;
+    }
+    if (writable) {
+        return writable_range(pointer, bytes);
+    }
+    return loaded_range(pointer, bytes, false) || owned_range(pointer, bytes);
+}
+
 int32_t roundie_elf_op_submit(uint32_t instance, uint16_t service, uint32_t *handle, uint32_t *token)
 {
     *handle = 0;
@@ -1122,6 +1138,7 @@ static const rep_core_v1_t core_v1 = {
 /* Contracts this firmware implements for ABI 4 (section 3.3). */
 static const rep4_service_t services4[] = {
     {REP_SVC_CORE, 1, 0, REP_SVC_PRESENT, 0, 0, 0, {0, 0}, &core_v1},
+    {REP_SVC_STORAGE, 1, 0, REP_SVC_PRESENT, 0, 0, 0, {0, 0}, &roundie_elf_storage4_table},
 };
 
 /* Once per boot. The seeds are not secret (section 7.1); they only keep

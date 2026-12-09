@@ -1,4 +1,5 @@
 #include <assert.h>
+#include <dirent.h>
 #include <elf.h>
 #include <pthread.h>
 #include <setjmp.h>
@@ -6,6 +7,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include "rep/rep_app.h"
 /* Compile actual manager, including private ownership checks, with a mocked
  * IDF/loader backend. No Xtensa code is executed on the host. */
@@ -372,11 +375,14 @@ static struct {
     char text[8];
     rep_handle_t ops[8];
     uint32_t tokens[8];
+    uint8_t storage_data[REP_STORAGE_IO_MAX]; /* written from image memory */
+    rep_handle_t storage_ops[24];
 } abi4_data;
 
 /* Mode 4 holds the instance from on_start (section 8.4 step 6); modes 4 and
  * 5 submit operations as a service function would, from the callback. */
 #define ABI4_OPS 8U
+#define ABI4_TEST_SERVICE REP_SVC_HTTP /* a service without a built-in release hook */
 #define ABI4_TOKENS 8192U
 static _Atomic unsigned abi4_released[ABI4_TOKENS];   /* by the release hook */
 static _Atomic unsigned abi4_worker_freed[ABI4_TOKENS]; /* by the worker */
@@ -388,6 +394,211 @@ static void abi4_release_hook(uint32_t token)
 {
     assert(token < ABI4_TOKENS);
     abi4_released[token]++;
+}
+
+
+/* Mode 6: an application of the storage service (section 12.12) that uses
+ * only its table. storage_plan picks what on_start submits; completions are
+ * recorded by handle, and some plans submit the next operation from on_event.
+ * The test thread plays io_worker with roundie_elf_storage4_poll(). */
+enum {
+    STORAGE_BASIC = 1,
+    STORAGE_CANCEL,
+    STORAGE_FILES,
+    STORAGE_BYTES,
+    STORAGE_STOP,
+    STORAGE_UNBOUND,
+    STORAGE_RACE,
+    STORAGE_UNDECLARED,
+};
+static unsigned storage_plan;
+static const rep_storage_service_v1_t *storage_app;
+static int32_t storage_status[24];          /* by submission index; 1 = pending */
+static rep_storage_completion_t storage_done[24];
+static uint32_t storage_count;              /* operations submitted */
+static uint32_t storage_completed;
+static char storage_back[16];               /* what a read returned */
+static uint32_t storage_back_length;
+static const char storage_foreign_name[] = "foreign"; /* not application memory */
+
+static void storage_track(rep_handle_t handle)
+{
+    assert(handle != 0 && storage_count < 24U);
+    abi4_data.storage_ops[storage_count] = handle;
+    storage_status[storage_count] = 1;
+    storage_count++;
+}
+
+/* Writes "<prefix><n>" with length bytes of image memory. */
+static int32_t storage_write_numbered(uint32_t id, char prefix, uint32_t n, uint32_t length)
+{
+    char name[8];
+    snprintf(name, sizeof(name), "%c%u", prefix, (unsigned)n);
+    rep_handle_t handle = 0;
+    int32_t result = storage_app->write(id, name, abi4_data.storage_data, length, &handle);
+    if (result == REP_OK) {
+        storage_track(handle);
+    }
+    return result;
+}
+
+static int32_t storage_start(uint32_t id)
+{
+    const void *table = NULL;
+    if (storage_plan == STORAGE_UNDECLARED) {
+        assert(abi4_core->service_get(id, REP_SVC_STORAGE, 1, 0, &table) == REP_ERR_DENIED && table == NULL);
+        return REP_OK;
+    }
+    assert(abi4_core->service_get(id, REP_SVC_STORAGE, 1, 0, &table) == REP_OK && table != NULL);
+    storage_app = table;
+    const rep_storage_service_v1_t *s = storage_app;
+    rep_handle_t handle = 1;
+    char text[8] = "hello";
+    char a_txt[8] = "a.txt"; /* names on the callback stack */
+    if (storage_plan == STORAGE_UNBOUND) {
+        assert(s->read(id, a_txt, 0, 4, &handle) == REP_ERR_UNAVAILABLE && handle == 0);
+        return REP_OK;
+    }
+    if (storage_plan == STORAGE_BASIC) {
+        /* Refused at the call; nothing is submitted. */
+        char bad[REP_STORAGE_NAME_MAX + 1];
+        memset(bad, 'a', sizeof(bad) - 1);
+        bad[sizeof(bad) - 1] = '\0';
+        assert(s->write(id, bad, text, 5, &handle) == REP_ERR_INVALID && handle == 0); /* no NUL in 32 */
+        bad[REP_STORAGE_NAME_MAX - 1] = '\0';
+        assert(s->write(id, bad, text, 5, &handle) == REP_OK); /* 31 bytes: the longest */
+        storage_track(handle);
+        assert(s->remove(id, bad, &handle) == REP_OK);
+        storage_track(handle);
+        char empty[1] = "";
+        char dot[4] = ".a";
+        char slash[4] = "a/b";
+        char up[4] = "..";
+        char space[4] = "a b";
+        assert(s->write(id, empty, text, 5, &handle) == REP_ERR_INVALID);
+        assert(s->write(id, dot, text, 5, &handle) == REP_ERR_INVALID);
+        assert(s->write(id, slash, text, 5, &handle) == REP_ERR_INVALID);
+        assert(s->write(id, up, text, 5, &handle) == REP_ERR_INVALID);
+        assert(s->write(id, space, text, 5, &handle) == REP_ERR_INVALID);
+        assert(s->write(id, NULL, text, 5, &handle) == REP_ERR_INVALID);
+        assert(s->write(id, storage_foreign_name, text, 5, &handle) == REP_ERR_INVALID);
+        assert(s->write(id, a_txt, text, 5, NULL) == REP_ERR_INVALID);
+        assert(s->write(id + 1U, a_txt, text, 5, &handle) == REP_ERR_INVALID);
+        assert(s->write(id, a_txt, NULL, 5, &handle) == REP_ERR_INVALID);
+        assert(s->write(id, a_txt, text, REP_STORAGE_IO_MAX + 1U, &handle) == REP_ERR_INVALID);
+        assert(s->read(id, a_txt, 0, 0, &handle) == REP_ERR_INVALID);
+        assert(s->read(id, a_txt, 0, REP_STORAGE_IO_MAX + 1U, &handle) == REP_ERR_INVALID);
+        assert(handle == 0);
+        return REP_OK; /* the rest from on_event, once the queue has room */
+    }
+    if (storage_plan == STORAGE_CANCEL) {
+        assert(s->write(id, a_txt, text, 5, &handle) == REP_OK);
+        storage_track(handle);
+        memcpy(text, "XXXX", 5); /* the call copied the data: nothing changes */
+        assert(s->write(id, a_txt, text, 4, &handle) == REP_OK);
+        storage_track(handle);
+        assert(s->cancel(id, handle) == REP_OK);
+        assert(s->cancel(id, handle) == REP_OK); /* a request: idempotent */
+        assert(s->cancel(id, handle + 1U) == REP_ERR_STALE);
+        assert(s->read(id, a_txt, 0, 16, &handle) == REP_OK);
+        storage_track(handle);
+        uint32_t length = 9;
+        char back[4];
+        assert(s->result(id, handle, 0, back, sizeof(back), &length) == REP_ERR_BUSY && length == 0);
+        return REP_OK;
+    }
+    if (storage_plan == STORAGE_FILES || storage_plan == STORAGE_BYTES) {
+        assert(storage_write_numbered(id, 'f', 0, storage_plan == STORAGE_FILES ? 1U : REP_STORAGE_IO_MAX) ==
+               REP_OK);
+        return REP_OK;
+    }
+    if (storage_plan == STORAGE_RACE) {
+        /* Jobs of the previous instance may still wait for the worker thread:
+         * the queue is shared, so BUSY is a valid answer here. */
+        uint32_t i = 0;
+        int32_t result = REP_OK;
+        while (i < ROUNDIE_ELF_STORAGE4_JOBS && result == REP_OK) {
+            result = storage_write_numbered(id, 'q', i, 64);
+            i++;
+        }
+        assert(result == REP_OK || result == REP_ERR_BUSY);
+        return REP_OK;
+    }
+    /* STORAGE_STOP: fill the queue; the fifth is refused. */
+    for (uint32_t i = 0; i < ROUNDIE_ELF_STORAGE4_JOBS; i++) {
+        assert(storage_write_numbered(id, 'q', i, 64) == REP_OK);
+    }
+    assert(storage_write_numbered(id, 'q', 9, 64) == REP_ERR_BUSY);
+    return REP_OK;
+}
+
+static int32_t storage_event(uint32_t id, const rep_event_v4_t *event)
+{
+    assert(event->kind == REP_EVENT_COMPLETED && event->service == REP_SVC_STORAGE);
+    assert(event->payload_length == sizeof(rep_storage_completion_t));
+    uint32_t index = 0;
+    while (index < storage_count && abi4_data.storage_ops[index] != event->handle) {
+        index++;
+    }
+    assert(index < storage_count && storage_status[index] == 1);
+    storage_status[index] = event->status;
+    memcpy(&storage_done[index], event->data, sizeof(storage_done[index]));
+    storage_completed++;
+    const rep_storage_service_v1_t *s = storage_app;
+    rep_handle_t handle = 0;
+    uint32_t length = 0;
+    char back[16];
+    char a_txt[8] = "a.txt";
+    char missing[8] = "missing";
+    char gone[8] = "gone";
+    if (storage_plan == STORAGE_BASIC && storage_completed == 2U) {
+        /* The queue is empty again: write, read it back, the absent cases. */
+        char text[8] = "hello";
+        assert(s->write(id, a_txt, text, 5, &handle) == REP_OK);
+        storage_track(handle);
+        assert(s->read(id, a_txt, 1, 16, &handle) == REP_OK);
+        storage_track(handle);
+        assert(s->read(id, missing, 0, 4, &handle) == REP_OK);
+        storage_track(handle);
+        assert(s->remove(id, gone, &handle) == REP_OK);
+        storage_track(handle);
+        assert(s->read(id, a_txt, 0, 4, &handle) == REP_ERR_BUSY); /* four jobs at most */
+        assert(handle == 0);
+    }
+    if ((storage_plan == STORAGE_BASIC || storage_plan == STORAGE_CANCEL) && event->status == REP_OK &&
+        storage_done[index].bytes != 0 && s->result(id, event->handle, 0, back, 0, &length) == REP_OK) {
+        /* A read: copy out in two parts, into the callback's stack. */
+        assert(length == 0);
+        assert(s->result(id, event->handle, 0, back, 2, &length) == REP_OK && length == 2);
+        assert(s->result(id, event->handle, 2, back + 2, sizeof(back) - 2, &length) == REP_OK);
+        storage_back_length = length + 2U;
+        assert(storage_back_length == storage_done[index].bytes && storage_back_length < sizeof(storage_back));
+        memcpy(storage_back, back, storage_back_length);
+        assert(s->result(id, event->handle, storage_back_length, back, 1, &length) == REP_OK && length == 0);
+        assert(s->result(id, event->handle, storage_back_length + 1U, back, 1, &length) == REP_ERR_INVALID);
+        assert(s->result(id, event->handle, 0, NULL, 4, &length) == REP_ERR_INVALID);
+    } else if (storage_plan == STORAGE_BASIC || storage_plan == STORAGE_CANCEL) {
+        /* No data: a write, a remove or a failed read. */
+        assert(s->result(id, event->handle, 0, back, sizeof(back), &length) == REP_ERR_INVALID);
+    }
+    if (storage_plan == STORAGE_FILES && storage_count < CONFIG_ROUNDIE_REP4_STORAGE_FILES + 1U) {
+        assert(storage_write_numbered(id, 'f', storage_count, 1) == REP_OK);
+    }
+    if (storage_plan == STORAGE_BYTES && storage_count < 4U) {
+        /* f1 fits, f2 would exceed the quota, then f1 is replaced in place. */
+        uint32_t n = storage_count == 3U ? 1U : storage_count;
+        assert(storage_write_numbered(id, 'f', n, REP_STORAGE_IO_MAX) == REP_OK);
+    } else if (storage_plan == STORAGE_BYTES && storage_count == 4U) {
+        /* Exactly the rest of the quota still fits. */
+        uint32_t rest = CONFIG_ROUNDIE_REP4_STORAGE_QUOTA_BYTES - 2U * REP_STORAGE_IO_MAX;
+        assert(storage_write_numbered(id, 'f', 2, rest) == REP_OK);
+    }
+    /* Close every handle but the last; the system closes that one at stop. */
+    if (storage_completed != storage_count || storage_plan == STORAGE_RACE) {
+        assert(abi4_core->handle_close(id, event->handle) == REP_OK);
+        assert(s->result(id, event->handle, 0, back, sizeof(back), &length) == REP_ERR_STALE);
+    }
+    return REP_OK;
 }
 
 static int32_t abi4_init(const rep_context_v4_t *context)
@@ -480,9 +691,12 @@ static int32_t abi4_start(const rep_context_v4_t *context)
     rep_handle_t *timers = abi4_data.timers;
     abi4_calls[1]++;
     const uint32_t min_period = abi4_data.limits.timer_min_period_us;
+    if (abi4_mode == 6) {
+        return storage_start(id);
+    }
     if (abi4_mode == 4 || abi4_mode == 5) {
         for (uint32_t i = 0; i < ABI4_OPS; i++) {
-            assert(roundie_elf_op_submit(id, REP_SVC_STORAGE, &abi4_data.ops[i], &abi4_data.tokens[i]) == REP_OK);
+            assert(roundie_elf_op_submit(id, ABI4_TEST_SERVICE, &abi4_data.ops[i], &abi4_data.tokens[i]) == REP_OK);
             assert(abi4_data.tokens[i] < ABI4_TOKENS);
         }
         if (abi4_mode == 4) {
@@ -531,11 +745,14 @@ static int32_t abi4_start(const rep_context_v4_t *context)
 static int32_t abi4_event(const rep_context_v4_t *context, const rep_event_v4_t *event)
 {
     abi4_calls[2]++;
+    if (abi4_mode == 6) {
+        return storage_event(context->instance, event);
+    }
     if (abi4_mode == 4 || abi4_mode == 5) {
-        assert(event->kind == REP_EVENT_COMPLETED && event->service == REP_SVC_STORAGE);
+        assert(event->kind == REP_EVENT_COMPLETED && event->service == ABI4_TEST_SERVICE);
         uint32_t token = 0;
         bool finished = false;
-        assert(roundie_elf_op_find(context->instance, REP_SVC_STORAGE, event->handle, &token, &finished) == REP_OK);
+        assert(roundie_elf_op_find(context->instance, ABI4_TEST_SERVICE, event->handle, &token, &finished) == REP_OK);
         assert(finished && token != 0);
         mock_clock += abi4_event_cost_us;
         if (abi4_control_in_event) {
@@ -588,10 +805,13 @@ static int32_t abi4_stop(const rep_context_v4_t *context)
     const rep_core_v1_t *core = abi4_core;
     uint32_t id = context->instance;
     abi4_calls[5]++;
+    if (abi4_mode == 6) {
+        return REP_OK;
+    }
     if (abi4_mode == 4 || abi4_mode == 5) {
         rep_handle_t refused = 1;
         uint32_t token = 1;
-        assert(roundie_elf_op_submit(id, REP_SVC_STORAGE, &refused, &token) == REP_ERR_STOPPING);
+        assert(roundie_elf_op_submit(id, ABI4_TEST_SERVICE, &refused, &token) == REP_ERR_STOPPING);
         assert(refused == 0 && token == 0 && !roundie_elf_hold_acquire(id));
         return REP_OK;
     }
@@ -1581,13 +1801,13 @@ static void *abi4_race_worker(void *argument)
 
 static void abi4_operation_tests(void)
 {
-    assert(roundie_elf_op_register(REP_SVC_STORAGE, abi4_release_hook));
-    assert(!roundie_elf_op_register(REP_SVC_STORAGE, abi4_release_hook));
+    assert(roundie_elf_op_register(ABI4_TEST_SERVICE, abi4_release_hook));
+    assert(!roundie_elf_op_register(ABI4_TEST_SERVICE, abi4_release_hook));
     assert(!roundie_elf_op_register(REP_SVC_HTTP, NULL));
     /* Outside a callback of the instance, nothing is admitted. */
     rep_handle_t handle = 1;
     uint32_t token = 1;
-    assert(roundie_elf_op_submit(status.instance, REP_SVC_STORAGE, &handle, &token) == REP_ERR_INVALID);
+    assert(roundie_elf_op_submit(status.instance, ABI4_TEST_SERVICE, &handle, &token) == REP_ERR_INVALID);
     assert(handle == 0 && token == 0);
 
     /* Deterministic: one per path, then STOP with a hold outstanding. */
@@ -1733,6 +1953,235 @@ static void abi4_operation_tests(void)
     puts("ABI4 executor: batching within budget, cut by budget and control, wake hints PASS; host only");
 }
 
+/* ---- section 12.12: the storage service with its worker ---- */
+
+static void storage_reset(unsigned plan)
+{
+    storage_plan = plan;
+    storage_count = 0;
+    storage_completed = 0;
+    storage_back_length = 0;
+    memset(storage_status, 0, sizeof(storage_status));
+    memset(storage_done, 0, sizeof(storage_done));
+    memset(storage_back, 0, sizeof(storage_back));
+}
+
+/* The executor and io_worker in turn until nothing is left to do. */
+static void storage_drive(void)
+{
+    for (unsigned round = 0; round < 32; round++) {
+        while (roundie_elf_storage4_poll()) {
+        }
+        roundie_elf_step(esp_timer_get_time());
+    }
+}
+
+/* Contents of a file in directory, or -1 when it is absent. */
+static long storage_file(const char *directory, const char *name, char *out, size_t capacity)
+{
+    char path[256];
+    snprintf(path, sizeof(path), "%s/%s", directory, name);
+    FILE *file = fopen(path, "rb");
+    if (file == NULL) {
+        return -1;
+    }
+    size_t length = fread(out, 1, capacity, file);
+    fclose(file);
+    return (long)length;
+}
+
+static unsigned storage_entries(const char *directory)
+{
+    DIR *listing = opendir(directory);
+    if (listing == NULL) {
+        return 0;
+    }
+    unsigned count = 0;
+    struct dirent *entry;
+    while ((entry = readdir(listing)) != NULL) {
+        if (strcmp(entry->d_name, ".") != 0 && strcmp(entry->d_name, "..") != 0) {
+            count++;
+        }
+    }
+    closedir(listing);
+    return count;
+}
+
+/* Unloads, then lets io_worker drain what the stop left queued: each such
+ * job is refused by op_begin and freed. Returns how many there were. */
+static unsigned storage_unload(uint32_t generation)
+{
+    control_step(ROUNDIE_ELF_UNLOAD);
+    abi4_unloaded(generation);
+    unsigned drained = 0;
+    while (roundie_elf_storage4_poll()) {
+        drained++;
+    }
+    return drained;
+}
+
+typedef struct {
+    atomic_bool stop;
+    unsigned ran;
+} storage_worker_t;
+
+static void *storage_worker(void *argument)
+{
+    storage_worker_t *worker = argument;
+    while (!atomic_load(&worker->stop)) {
+        if (roundie_elf_storage4_poll()) {
+            worker->ran++;
+        }
+    }
+    return NULL;
+}
+
+static void abi4_storage_tests(void)
+{
+    char root[] = "/tmp/roundie-storage4-XXXXXX";
+    assert(mkdtemp(root) != NULL);
+    char directory[128];
+    snprintf(directory, sizeof(directory), "%s/app-data/basic", root);
+    char contents[REP_STORAGE_IO_MAX];
+    assert(!roundie_elf_op_register(REP_SVC_STORAGE, abi4_release_hook)); /* built in */
+    /* The fixture declares USE(TIME 1.0); this copy declares USE(STORAGE 1.0). */
+    unsigned char *declared = malloc(fixture_size);
+    assert(declared != NULL);
+    memcpy(declared, fixture, fixture_size);
+    roundie_elf_info_t info;
+    char error[ROUNDIE_ELF_ERROR_SIZE];
+    assert(roundie_elf_validate(declared, fixture_size, &info, error));
+    size_t offset = info.manifest_offset + sizeof(rep4_manifest_header_t) + sizeof(rep4_service_decl_t);
+    rep4_service_decl_t declaration;
+    memcpy(&declaration, declared + offset, sizeof(declaration));
+    assert(declaration.service == REP_SVC_TIME && declaration.flags == 0);
+    declaration.service = REP_SVC_STORAGE;
+    memcpy(declared + offset, &declaration, sizeof(declaration));
+
+    /* Undeclared: the table is refused. */
+    storage_reset(STORAGE_UNDECLARED);
+    abi4_load(6, fixture, fixture_size);
+    uint32_t generation = status.instance;
+    assert(status.state == ROUNDIE_ELF_RUNNING && abi4_calls[1] == 1);
+    assert(storage_unload(generation) == 0);
+
+    /* Argument checks, the longest name, write and read back through the
+     * callback stack, absent files; parent directories are created. */
+    storage_reset(STORAGE_BASIC);
+    roundie_elf_storage4_bind(directory);
+    abi4_load(6, declared, fixture_size);
+    generation = status.instance;
+    storage_drive();
+    assert(storage_count == 6 && storage_completed == 6);
+    assert(storage_status[0] == REP_OK && storage_status[1] == REP_OK);    /* 31-byte name */
+    assert(storage_status[2] == REP_OK && storage_done[2].bytes == 5 && storage_done[2].file_size == 5);
+    assert(storage_status[3] == REP_OK && storage_done[3].bytes == 4 && storage_done[3].file_size == 5);
+    assert(storage_back_length == 4 && memcmp(storage_back, "ello", 4) == 0);
+    assert(storage_status[4] == REP_ERR_UNAVAILABLE && storage_done[4].bytes == 0);
+    assert(storage_status[5] == REP_ERR_UNAVAILABLE);
+    assert(storage_file(directory, "a.txt", contents, sizeof(contents)) == 5 && memcmp(contents, "hello", 5) == 0);
+    assert(storage_entries(directory) == 1); /* no temporary file left */
+    assert(storage_unload(generation) == 0);
+
+    /* Copy-in, cancellation before the worker started, FIFO order. */
+    storage_reset(STORAGE_CANCEL);
+    abi4_load(6, declared, fixture_size);
+    generation = status.instance;
+    storage_drive();
+    assert(storage_completed == 3);
+    assert(storage_status[0] == REP_OK && storage_status[1] == REP_ERR_CANCELLED && storage_status[2] == REP_OK);
+    assert(storage_back_length == 5 && memcmp(storage_back, "hello", 5) == 0);
+    assert(storage_file(directory, "a.txt", contents, sizeof(contents)) == 5 && memcmp(contents, "hello", 5) == 0);
+    assert(storage_unload(generation) == 0); /* the last read's result is released at stop */
+
+    /* Quotas (built with 4 files and 10000 bytes): refused writes change nothing. */
+    snprintf(directory, sizeof(directory), "%s/app-data/files", root);
+    roundie_elf_storage4_bind(directory);
+    storage_reset(STORAGE_FILES);
+    abi4_load(6, declared, fixture_size);
+    generation = status.instance;
+    storage_drive();
+    assert(storage_count == CONFIG_ROUNDIE_REP4_STORAGE_FILES + 1U && storage_completed == storage_count);
+    for (uint32_t i = 0; i < CONFIG_ROUNDIE_REP4_STORAGE_FILES; i++) {
+        assert(storage_status[i] == REP_OK);
+    }
+    assert(storage_status[CONFIG_ROUNDIE_REP4_STORAGE_FILES] == REP_ERR_LIMIT);
+    assert(storage_entries(directory) == CONFIG_ROUNDIE_REP4_STORAGE_FILES);
+    assert(storage_unload(generation) == 0);
+    snprintf(directory, sizeof(directory), "%s/app-data/bytes", root);
+    roundie_elf_storage4_bind(directory);
+    storage_reset(STORAGE_BYTES);
+    memset(abi4_data.storage_data, 0x5a, sizeof(abi4_data.storage_data));
+    abi4_load(6, declared, fixture_size);
+    generation = status.instance;
+    memset(abi4_data.storage_data, 0x5a, sizeof(abi4_data.storage_data)); /* abi4_load cleared it */
+    storage_drive();
+    assert(storage_completed == 5);
+    assert(storage_status[0] == REP_OK && storage_status[1] == REP_OK);
+    assert(storage_status[2] == REP_ERR_LIMIT && storage_status[3] == REP_OK && storage_status[4] == REP_OK);
+    assert(storage_file(directory, "f2", contents, sizeof(contents)) ==
+           (long)(CONFIG_ROUNDIE_REP4_STORAGE_QUOTA_BYTES - 2U * REP_STORAGE_IO_MAX));
+    assert(storage_file(directory, "f1", contents, sizeof(contents)) == REP_STORAGE_IO_MAX);
+    assert(storage_unload(generation) == 0);
+
+    /* STOP with the queue full: no job runs, every slot and copy is freed
+     * (LeakSanitizer checks the copies at exit). */
+    snprintf(directory, sizeof(directory), "%s/app-data/stop", root);
+    roundie_elf_storage4_bind(directory);
+    storage_reset(STORAGE_STOP);
+    abi4_load(6, declared, fixture_size);
+    generation = status.instance;
+    assert(storage_count == ROUNDIE_ELF_STORAGE4_JOBS);
+    assert(storage_unload(generation) == ROUNDIE_ELF_STORAGE4_JOBS);
+    assert(storage_entries(directory) == 0 && storage_completed == 0);
+
+    /* No private storage bound: refused at the call. */
+    roundie_elf_storage4_bind(NULL);
+    storage_reset(STORAGE_UNBOUND);
+    abi4_load(6, declared, fixture_size);
+    generation = status.instance;
+    assert(storage_unload(generation) == 0);
+
+    /* io_worker on its own thread, racing completion, delivery and stop. */
+    snprintf(directory, sizeof(directory), "%s/app-data/race", root);
+    roundie_elf_storage4_bind(directory);
+    storage_worker_t worker = {false, 0};
+    pthread_t thread;
+    assert(pthread_create(&thread, NULL, storage_worker, &worker) == 0);
+    unsigned seed = 12345U;
+    for (unsigned run = 0; run < 200; run++) {
+        storage_reset(STORAGE_RACE);
+        abi4_load(6, declared, fixture_size);
+        generation = status.instance;
+        seed = seed * 1103515245U + 12345U;
+        unsigned steps = (seed >> 16) % 6U;
+        for (unsigned i = 0; i < steps; i++) {
+            sched_yield();
+            roundie_elf_step(esp_timer_get_time());
+        }
+        control_step(ROUNDIE_ELF_UNLOAD);
+        abi4_unloaded(generation);
+        for (uint32_t i = 0; i < storage_count; i++) {
+            assert(storage_status[i] == 1 || storage_status[i] == REP_OK); /* delivered at most once */
+        }
+    }
+    atomic_store(&worker.stop, true);
+    assert(pthread_join(thread, NULL) == 0);
+    /* The last instance's detached jobs: refused by op_begin and freed. */
+    unsigned drained = 0;
+    while (roundie_elf_storage4_poll()) {
+        drained++;
+    }
+    assert(drained <= ROUNDIE_ELF_STORAGE4_JOBS);
+    roundie_elf_storage4_bind(NULL);
+    char command[160];
+    free(declared);
+    snprintf(command, sizeof(command), "rm -rf '%s'", root);
+    assert(system(command) == 0);
+    printf("ABI4 storage: argument checks, copy-in, cancel, quotas, stop with queued jobs, 200 stop races "
+           "(%u jobs on a worker thread) PASS; host only\n", worker.ran);
+}
+
 static void abi4_runtime_tests(const char *path)
 {
     FILE *source = fopen(path, "rb");
@@ -1851,6 +2300,7 @@ static void abi4_runtime_tests(const char *path)
     abi4_unloaded(generation);
     free(patched);
     abi4_operation_tests();
+    abi4_storage_tests();
     puts("ABI4 core v1 lifecycle/timers/suspend/stop order/stale handles/launch check PASS; host only");
 }
 

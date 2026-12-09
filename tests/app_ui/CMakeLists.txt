@@ -42,9 +42,13 @@ add_executable(ui_tests ../test_app_ui.c
     "${ROOT}/components/roundie_launcher/render.c"
     "${ROOT}/components/roundie_packages/format.c"
     "${ROOT}/components/roundie_elf/validate.c"
+    "${ROOT}/components/roundie_elf/storage4.c"
     "${ROOT}/examples/ui_elf/ui.c")
 target_compile_options(ui_tests PRIVATE -Wall -Wextra -Werror)
-target_include_directories(ui_tests PRIVATE ../elf_mocks "${ROOT}/components/roundie_platform/include" "${ROOT}/components/roundie_platform/idf" "${ROOT}/include"
+# As tests/test_elf.py: small storage quotas, so the ELF regression reaches them.
+target_compile_definitions(ui_tests PRIVATE CONFIG_ROUNDIE_REP4_STORAGE_QUOTA_BYTES=10000
+    CONFIG_ROUNDIE_REP4_STORAGE_FILES=4)
+target_include_directories(ui_tests PRIVATE ../elf_mocks "${ROOT}/components/roundie_storage/include" "${ROOT}/components/roundie_platform/include" "${ROOT}/components/roundie_platform/idf" "${ROOT}/include"
     "${ROOT}/components/roundie_fonts/include"
     "${ROOT}/components/roundie_launcher/include" "${ROOT}/components/roundie_packages/include"
     "${ROOT}/components/roundie_app_ui/include" "${ROOT}/components/roundie_elf/include"
@@ -54,6 +58,8 @@ add_executable(round_tests ../test_app_round.c
     "${ROOT}/components/roundie_app_ui/bridge.c"
     "${ROOT}/components/roundie_app_ui/render.c"
     "${ROOT}/components/roundie_elf/validate.c"
+    "${ROOT}/components/roundie_elf/storage4.c"
+    "${ROOT}/components/roundie_storage/bounded_io.c"
     "${ROOT}/examples/round_elf/round.c"
     "${ROOT}/examples/watch_elf/watch.c"
     "${ROOT}/examples/stopwatch_elf/stopwatch.c"
@@ -66,7 +72,7 @@ set_source_files_properties("${ROOT}/examples/stopwatch_elf/stopwatch.c" PROPERT
 set_source_files_properties("${ROOT}/examples/sound_elf/sound.c" PROPERTIES COMPILE_DEFINITIONS
     "rep_app_entry_v3=sound_app_entry_v3;rep_abi_metadata=sound_abi_metadata")
 target_compile_options(round_tests PRIVATE -Wall -Wextra -Werror)
-target_include_directories(round_tests PRIVATE ../elf_mocks "${ROOT}/components/roundie_platform/include" "${ROOT}/components/roundie_platform/idf" "${ROOT}/include"
+target_include_directories(round_tests PRIVATE ../elf_mocks "${ROOT}/components/roundie_storage/include" "${ROOT}/components/roundie_platform/include" "${ROOT}/components/roundie_platform/idf" "${ROOT}/include"
     "${ROOT}/components/roundie_fonts/include" "${ROOT}/components/roundie_app_ui/include" "${ROOT}/components/roundie_elf/include"
     "${ROOT}/components/roundie_audio/include")
 target_link_libraries(round_tests PRIVATE roundie_fonts lvgl m pthread)

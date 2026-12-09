@@ -81,6 +81,11 @@ esp_err_t roundie_elf_submit(uint8_t *bytes, size_t size)
     heap_caps_free(bytes);
     return ESP_OK;
 }
+static char storage4_directory[128];
+void roundie_elf_storage4_bind(const char *directory)
+{
+    snprintf(storage4_directory, sizeof(storage4_directory), "%s", directory != NULL ? directory : "");
+}
 esp_err_t roundie_elf_start(uint8_t *bytes, size_t size)
 {
     return roundie_elf_submit(bytes, size);

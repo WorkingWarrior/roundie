@@ -113,6 +113,23 @@ int32_t roundie_elf_op_finish(uint32_t token, int32_t result, uint32_t revision,
  * outside the runtime lock, when a finished operation is freed. */
 bool roundie_elf_op_register(uint16_t service, void (*released)(uint32_t token));
 
+/* Section 10.1 for a service function: true when instance is the ABI 4
+ * instance in its callback and [pointer, pointer + bytes) is memory it lent
+ * for this call (image data, its allocations or its callback stack); with
+ * writable, memory the service may also write. bytes > 0. */
+bool roundie_elf_app_range(uint32_t instance, const void *pointer, uint32_t bytes, bool writable);
+
+/* ABI 4 storage service (section 12.12). bind: by the owner of /storage
+ * before an application starts, the directory of its private files, or NULL
+ * or "" for none (calls then fail with REP_ERR_UNAVAILABLE). poll: by that
+ * owner, runs at most one queued operation with bounded VFS calls; true when
+ * it ran one (poll again soon). */
+void roundie_elf_storage4_bind(const char *directory);
+#ifndef ROUNDIE_APP_DATA_DIRECTORY
+#define ROUNDIE_APP_DATA_DIRECTORY "/storage/app-data" /* one directory per application id */
+#endif
+bool roundie_elf_storage4_poll(void);
+
 /* Section 8.4 step 6: an owner that may read application-visible memory
  * (a lent buffer, a session) holds the instance from any task. Unload waits
  * up to CONFIG_ROUNDIE_REP4_ACK_TIMEOUT_US for the holds, then enters

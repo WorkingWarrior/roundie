@@ -1092,6 +1092,55 @@ traffic is never starved. Volumes: `PRIVATE` (baseline), `REMOVABLE`
 exists). Card removal makes the volume UNAVAILABLE and fails its open files with
 `REP_ERR_UNAVAILABLE`. USB storage mode unloads applications first (existing).
 
+**Storage v1.0 (IMPLEMENTED, EXPERIMENTAL; verified on host only).** The first
+real ABI 4 service and the first worker outside the executor
+(`include/rep/rep4_storage.h`, `components/roundie_elf/storage4.c`). It is a
+subset of the above, chosen to prove the §8.2 contracts before the full file API:
+
+- Calls: `read(name, offset, length)`, `write(name, data, length)`
+  (whole-file replace), `remove(name)`, `cancel(operation)` and, after a
+  read's completion, `result(operation, offset, buffer, capacity)`. Names are
+  flat, 1-31 bytes of `[A-Za-z0-9._-]`, not starting with `.`; at most 4096
+  bytes per read or write. `open`/`close`/`list`, directories and the
+  `REMOVABLE` volume are later minors.
+- Contracts: every argument is checked at the call (`REP_ERR_INVALID`, nothing
+  submitted); the name and the written bytes are copied, so the buffers may be
+  callback locals (§10.1, checked with `roundie_elf_app_range`). One operation
+  per call; its completion carries `rep_storage_completion_t {bytes,
+  file_size}`. A read's data stays with the service until the handle is closed
+  or the instance stops (the release hook); write and remove keep nothing.
+- Queue: 4 job slots of the service (`ROUNDIE_ELF_STORAGE4_JOBS`), separate
+  from io_worker's USB line queue; a full queue answers `REP_ERR_BUSY`.
+  io_worker runs one job per loop pass, back to back while jobs are queued,
+  with `roundie_io_*` VFS calls of at most 4 KiB (so a park for light sleep
+  waits for at most one call). The desktop runs them on its frame thread.
+- Files: `/storage/app-data/<package id>/<name>` (`dev-elf` for development
+  ELF runs). A write goes to `.t.<name>`, is fsynced and renamed over the old
+  file; a cancellation is honoured up to that point. Quota per application:
+  `CONFIG_ROUNDIE_REP4_STORAGE_QUOTA_BYTES` (placeholder 64 KiB) and
+  `CONFIG_ROUNDIE_REP4_STORAGE_FILES` (placeholder 16); a write that would
+  exceed either completes with `REP_ERR_LIMIT` and changes nothing.
+- Stop: queued jobs are detached with their handles; io_worker's `op_begin`
+  refuses them and frees their copies. Running jobs finish into a detached
+  operation and are freed the same way. No job reads application memory, so
+  the service never holds an instance (§8.4 step 6).
+- Verified on host (`tests/test_elf.c`, real files in a temporary directory):
+  argument and pointer checks, the undeclared service refused, copy-in,
+  write/read back in two parts into the callback stack, absent files, FIFO
+  order, cancellation before the worker started, the file and byte quotas
+  (built with 4 files and 10000 bytes), STOP with a full queue (nothing
+  written, every copy freed under LeakSanitizer), no storage bound, and 200
+  stop races against a worker thread under ASan. Mutation-checked.
+- Pending: power-loss atomicity and the 4 KiB call latency on LittleFS on both
+  boards (§12.12 experiment below), card removal, `open`/`list`, RPK2
+  permissions (F6).
+- Pending experiment: on both boards, write 4 KiB files in a loop while
+  cutting power at random points (20 cuts); accept when every file reads back
+  as the old or the new contents and no `.t.` file survives the next write.
+  Measure the time from submission to completion and io_worker's park latency
+  while a 4 KiB write runs; accept when the park stays within
+  `ROUNDIE_IO_PARK_TIMEOUT_US`.
+
 ### 12.13 `settings`, `random`
 
 `settings`: read-only domain written by Manager (E3), state with change events.
@@ -1206,7 +1255,7 @@ app + EXIT during a request (detached), storage write + USB storage mode
 | T4 | Struct extension: smaller, larger (zero tail), larger (non-zero tail), non-zero reserved, unknown input flags | host unit test | **VERIFIED** for the size rules (`tests/test_rep4_struct.c`, `rep4_struct.c`); reserved fields and input flags are per-call checks, with the core v1 runtime |
 | T5 | Loader: ABI 4 ELF with any undefined symbol refused; ABI 4 metadata refused by firmware without ABI 4 (not routed to v3); v1–v3 example apps unchanged | host + target | **VERIFIED on host and by target compilation** (`tests/test_abi4_loader.py`, `tests/test_rep4_manifest.c`): `examples/rep4_probe_elf` built with Xtensa GCC 15.2.0 is accepted with 0 imports and `__udivdi3` linked in; variants with a firmware import, an ABI 3 table import, ABI 5 metadata and a manifest without core are refused, by the Xtensa and the x86-64 validator; the validator of `dce62ad` refuses the probe (`ABI-metadata`); v1–v3 host suites unchanged. The manager now loads ABI 4 through the core v1 runtime (`tests/test_elf.c`, `abi4_runtime_tests`, with the probe's real manifest and a patched REQUIRED declaration). Running v1–v3 examples on the board: PENDING (F7) |
 | T6 | Handles: stale after close, after revoke, after instance restart; forged values; idempotent release; generation retirement | host unit test | **VERIFIED** for the handle table (`tests/test_rep4_handles.c`: every single-bit forgery, 2·10⁶ random values, a full 2²⁰-generation cycle without a repeat, then retirement) |
-| T7 | Teardown order and linearization: completion vs STOP race, cancel vs complete, revoke during a callback, detached write finishing after unload | host (fake workers) + target | PARTIAL: the §8.4 order for core resources is VERIFIED on host (`tests/test_elf.c`: handles closed with `REP_ERR_STOPPING` before `on_stop`, no new resource in `on_stop`, `on_destroy` after a failed `init`, SDK memory reclaimed, the table refusing the unloaded instance, mutation-checked). Operations (§8.2.1) and step 6 VERIFIED on host with fake workers (`tests/test_rep4_core.c`: cancel vs complete, close vs complete, completion before and after STOP, detached completion after the next instance began, suspend holding a completion, admission limits; `tests/test_elf.c`: results freed exactly once by the worker or the release hook, T_ack wait, UNLOAD_BLOCKED quarantine and late release, 300 rounds of a worker thread against delivery, STOP and unload; mutation-checked). Pending: a real service worker (storage), revoke during a callback, target runs |
+| T7 | Teardown order and linearization: completion vs STOP race, cancel vs complete, revoke during a callback, detached write finishing after unload | host (fake workers) + target | PARTIAL: the §8.4 order for core resources is VERIFIED on host (`tests/test_elf.c`: handles closed with `REP_ERR_STOPPING` before `on_stop`, no new resource in `on_stop`, `on_destroy` after a failed `init`, SDK memory reclaimed, the table refusing the unloaded instance, mutation-checked). Operations (§8.2.1) and step 6 VERIFIED on host with fake workers (`tests/test_rep4_core.c`: cancel vs complete, close vs complete, completion before and after STOP, detached completion after the next instance began, suspend holding a completion, admission limits; `tests/test_elf.c`: results freed exactly once by the worker or the release hook, T_ack wait, UNLOAD_BLOCKED quarantine and late release, 300 rounds of a worker thread against delivery, STOP and unload; mutation-checked). The storage service (§12.12) adds a real worker on its own thread: copies freed exactly once, detached jobs refused and freed after STOP, 200 stop races (host). Pending: revoke during a callback, target runs |
 | T8 | Event classes: FIFO overflow drops only stream events; completions and terminal notices exactly once; order by sequence | host | VERIFIED on host (`tests/test_rep4_events.c`, c11 and c2x, ASan/UBSan, mutation-checked); wired for core timers and verified through the manager on host (delivery, `F_GAP` after resume, events cleared at STOP) |
 | T9 | No foreign access: workers and GUI never dereference application ranges (instrumented build asserting addresses) | target | SPECIFIED |
 | T10 | Lease caps, expiry, user override, low battery | host + device | SPECIFIED / PENDING thresholds |
@@ -1219,7 +1268,7 @@ app + EXIT during a request (detached), storage write + USB storage mode
 | F1 | Foundation types (§4, §9.1, `core` v1) reviewed and published as headers passing T1–T3 | **MET** (`include/rep/rep4.h`, `dce62ad`; T1–T3 verified) |
 | F2 | Loader dispatch table, zero-import validator for ABI 4, negative tests T5 | **MET on host and in target compilation** (T5); board part in F7 |
 | F3 | Handle scheme, tombstones and idempotent release (T6) implemented in the runtime | **MET on host**: the manager's core v1 uses the table for timers; stale handles across instances and idempotent close verified through the manager (`tests/test_elf.c`) |
-| F4 | Teardown aligned with §8.4, including UNLOAD_BLOCKED and detached operations (T7) | PARTIAL: the §8.4 order, the operation table with cancel/detach/retire and step 6 (holds, T_ack, UNLOAD_BLOCKED quarantine) are implemented and verified on host (T7). Pending: restart scheduling from UNLOAD_BLOCKED, T_ack measured on the board, the first real service on it, target runs |
+| F4 | Teardown aligned with §8.4, including UNLOAD_BLOCKED and detached operations (T7) | PARTIAL: the §8.4 order, the operation table with cancel/detach/retire and step 6 (holds, T_ack, UNLOAD_BLOCKED quarantine) are implemented and verified on host (T7). The storage service v1 (§12.12) is the first real service on it, verified on host. Pending: restart scheduling from UNLOAD_BLOCKED, T_ack measured on the board, target runs |
 | F5 | Event classes and dispatcher (T8) implemented: reserved terminal records outside the FIFO, wake-on-post, revoked-not-stale handles; suspend no longer discards completions or terminal notices | PARTIAL: dispatcher implemented and T8 verified on host; revoked-not-stale in the handle table (T6); wired into the manager for core timers and operations; wake-on-post and budgeted batching implemented and verified on host (`tests/test_elf.c`: wakes on completion and control, one step delivering every ready event, batches cut by the budget and by a control request, the executor waiting on the wake signal; `tests/test_rep4_core.c`: timer wait hint; mutation-checked). Pending: throughput, latency and starvation measured on both boards (§9.4), batch budget chosen from them |
 | F6 | RPK2 `requires`/`uses`/`permissions` fields and checks at install and launch | PARTIAL: the launch check of the ELF manifest (REQUIRED services, majors, minors, features, install-time permissions) is implemented and verified on host; the RPK2 install-time fields and checks are not implemented |
 | F7 | One device run of the EABI gate on both boards with an ABI 4 stopwatch and sound app | PENDING |

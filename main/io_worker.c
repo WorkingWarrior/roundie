@@ -21,6 +21,7 @@
 #include "roundie_boot_guard.h"
 #include "roundie_bounded_io.h"
 #include "roundie_launcher.h"
+#include "roundie_elf.h"
 #include "roundie_storage_io.h"
 #include "storage_import.h"
 #include "time_protocol.h"
@@ -167,6 +168,7 @@ static void io_worker(void *argument)
     roundie_app_runtime_faces_init(boot_status.trial);
     roundie_launcher_set_home_face(!boot_status.trial);
     static roundie_io_line_t item;
+    bool storage_more = false;
     for (;;) {
         if (watchdog_error == ESP_OK) {
             watchdog_feed();
@@ -174,7 +176,9 @@ static void io_worker(void *argument)
 #if CONFIG_ROUNDIE_DEV_ELF
         stall_point();
 #endif
-        bool received = xQueueReceive(queue, &item, pdMS_TO_TICKS(10)) == pdTRUE;
+        /* Queued ABI 4 storage operations run back to back (section 12.12). */
+        TickType_t wait = storage_more ? 0 : pdMS_TO_TICKS(10);
+        bool received = xQueueReceive(queue, &item, wait) == pdTRUE;
         park_point();
         roundie_storage_claim_io_enter();
         if (received) {
@@ -183,6 +187,7 @@ static void io_worker(void *argument)
         roundie_app_runtime_poll(esp_timer_get_time());
         roundie_storage_import_poll(esp_timer_get_time());
         roundie_launcher_poll(roundie_app_runtime_allowed(), roundie_app_runtime_upload_busy());
+        storage_more = roundie_elf_storage4_poll();
         roundie_storage_claim_io_leave();
     }
 }
