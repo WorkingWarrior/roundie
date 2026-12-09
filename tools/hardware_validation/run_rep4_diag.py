@@ -72,6 +72,7 @@ POWER_ID = "org.roundie.rep4power"
 DISPLAY_ID = "org.roundie.rep4display"
 MOTION_ID = "org.roundie.rep4motion"
 AUDIO_OUT_ID = "org.roundie.rep4audioout"
+BENCH_ID = "org.roundie.rep4bench"
 
 
 class Runner:
@@ -549,6 +550,26 @@ class Runner:
                     account["acquired"] == account["released"] + account["reclaimed"],
                     stop_unload_s=round(took, 3), stopped=STATES[stopped["state"]], **account)
 
+    def bench(self, seconds):
+        """Dispatch benchmark (docs/performance-tracing.md): rep4_bench's
+        empty callback for `seconds`, its timer and motion events. The
+        runtime's counters are recorded; a trace taken meanwhile carries the
+        timings."""
+        install_s = self.install(self.elf_dir / "rep4_bench.app.elf", BENCH_ID, "REP4 bench")
+        self.record("bench install", True, install_s=round(install_s, 2))
+        try:
+            offset, running = self.launch(BENCH_ID)
+            instance = running["instance"]
+            started = time.monotonic()
+            time.sleep(seconds)
+            stopped, unloaded, took = self.stop_unload(instance)
+            account = self.accounting(unloaded)
+            self.record("bench run", STATES[running["state"]] == "RUNNING" and account["state"] == "UNLOADED" and
+                        account["error"] == "" and account["alloc"] == 0 and account["outstanding"] == 0,
+                        seconds=round(time.monotonic() - started, 2), **account)
+        finally:
+            self.remove(BENCH_ID)
+
     def audio_out(self, cycles):
         install_s = self.install(self.elf_dir / "rep4_audio_out.app.elf", AUDIO_OUT_ID, "REP4 audio out")
         self.record("audio_out install", True, install_s=round(install_s, 2))
@@ -713,6 +734,7 @@ def main():
     parser.add_argument("--holds", default="20,100,180,250,1000,3000")
     parser.add_argument("--faults", default="1,2,3,4,5,6")
     parser.add_argument("--seed", type=int, default=4)
+    parser.add_argument("--bench-seconds", type=float, default=20.0)
     args = parser.parse_args()
     runner = Runner(args)
     only = set(args.only.split(","))
@@ -732,6 +754,8 @@ def main():
             runner.motion(args.cycles)
         if "audio_out" in only:
             runner.audio_out(args.cycles)
+        if "bench" in only:
+            runner.bench(args.bench_seconds)
         if "fault" in only:
             for number in (int(n) for n in args.faults.split(",")):
                 runner.fault(number)
