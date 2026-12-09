@@ -1315,9 +1315,10 @@ static const rep_core_v1_t core_v1 = {
 /* Contracts this firmware implements for ABI 4 (section 3.3). Entries after
  * SERVICES4_FIXED are configured once at boot, before any application, by
  * the board-specific code (roundie_elf_power4_configure,
- * roundie_elf_display4_configure); until then they are left out. */
+ * roundie_elf_display4_configure, roundie_elf_motion4_configure); until then
+ * they are left out. */
 #define SERVICES4_FIXED 2U
-#define SERVICES4_MAX 4U
+#define SERVICES4_MAX 17U /* one per catalog ID, 0x01..0x11 (section 12) */
 static rep4_service_t services4[SERVICES4_MAX] = {
     {REP_SVC_CORE, 1, 0, REP_SVC_PRESENT, 0, 0, 0, {0, 0}, &core_v1},
     {REP_SVC_STORAGE, 1, 0, REP_SVC_PRESENT, 0, 0, 0, {0, 0}, &roundie_elf_storage4_table},
@@ -1963,6 +1964,7 @@ uint32_t roundie_elf_step(int64_t now_us)
         if (status.abi_version == REP4_ABI) {
             /* Leases end (section 11.2): their completions wait like any. */
             roundie_elf_power4_end(REP_POWER_LEASE_SUSPENDED);
+            roundie_elf_motion4_pause(true);
             /* Stream events are dropped; completions and state are held. */
             roundie_lock(&lock);
             rep4_core_suspend(&core4);
@@ -1979,6 +1981,7 @@ uint32_t roundie_elf_step(int64_t now_us)
             roundie_lock(&lock);
             rep4_core_resume(&core4, now_us);
             roundie_unlock(&lock);
+            roundie_elf_motion4_pause(false);
             result = invoke4(lifecycle4.resume);
         } else {
             result = invoke(lifecycle.resume);

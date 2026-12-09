@@ -35,6 +35,9 @@
 #include "recovery_diagnostics.h"
 #include "app_runtime.h"
 #include "roundie_elf_power.h"
+#include "roundie_elf_motion.h"
+#include "roundie_platform.h"
+#include "rep/rep4_motion.h"
 #include "rep/rep4_power.h"
 #include "elf_diagnostics.h"
 #include "package_diagnostics.h"
@@ -182,6 +185,97 @@ static uint32_t power4_features(void)
     features |= REP_POWER_F_LEASE_KEEP_SCREEN_ON | REP_POWER_F_LEASE_BRIGHTNESS;
 #endif
     return features;
+}
+
+/* ABI 4 motion service (section 12.9): the sampler runs the IMU only while
+ * an application's subscription asks for it, and waits without a timeout
+ * otherwise (no wake-up, sensor disabled). */
+static TaskHandle_t motion_task;
+
+static void motion_demand_changed(void)
+{
+    if (motion_task != NULL) {
+        xTaskNotifyGive(motion_task);
+    }
+}
+
+static void motion_sampler(void *argument)
+{
+    roundie_board_t *board = argument;
+    uint32_t run_sensors = 0;
+    uint32_t run_period_us = 0;
+    bool running = false;
+    bool read_failed = false;
+    TickType_t wake = xTaskGetTickCount();
+    for (;;) {
+        uint32_t period_us = 0;
+        uint32_t sensors = roundie_elf_motion4_demand(&period_us);
+        if (sensors != run_sensors || period_us != run_period_us) {
+            esp_err_t error = ESP_OK;
+            if (sensors == 0) {
+                error = roundie_board_motion_stop(board);
+                running = false;
+            } else {
+                error = roundie_board_motion_start(board, (sensors & REP_MOTION_SENSOR_GYRO) != 0, period_us);
+                running = error == ESP_OK;
+            }
+            if (error != ESP_OK) {
+                ESP_LOGE(TAG, "Motion %s: %s", sensors == 0 ? "stop" : "start", esp_err_to_name(error));
+            }
+            run_sensors = sensors;
+            run_period_us = period_us;
+            read_failed = false;
+            wake = xTaskGetTickCount();
+        }
+        if (!running) {
+            (void)ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+            continue;
+        }
+        roundie_motion_reading_t reading;
+        esp_err_t error = roundie_board_motion_read(board, &reading);
+        if (error == ESP_OK) {
+            roundie_elf_motion_sample_t sample = {
+                .accel_valid = reading.accel_valid,
+                .gyro_valid = reading.gyro_valid,
+                .sampled_us = roundie_time_us(),
+            };
+            memcpy(sample.accel_mg, reading.accel_mg, sizeof(sample.accel_mg));
+            memcpy(sample.gyro_ddps, reading.gyro_ddps, sizeof(sample.gyro_ddps));
+            roundie_elf_motion4_update(&sample);
+        } else if (!read_failed) {
+            /* Logged once per run: a sample is simply missed. */
+            ESP_LOGW(TAG, "Motion read: %s", esp_err_to_name(error));
+            read_failed = true;
+        }
+        TickType_t ticks = pdMS_TO_TICKS(run_period_us / 1000U);
+        xTaskDelayUntil(&wake, ticks > 0 ? ticks : 1);
+    }
+}
+
+static void motion4_start(roundie_board_t *board)
+{
+    roundie_motion_limits_t limits;
+    if ((ROUNDIE_BOARD_CAPABILITIES & ROUNDIE_BOARD_CAP_MOTION) == 0 || !roundie_board_motion_limits(board, &limits)) {
+        return;
+    }
+    /* On the executor's core (1, EXECUTOR_CORE in roundie_elf
+     * idf/executor_stack.c): woken from the other core, the executor ran
+     * 3.4 ms (mean) after the post; from this core 0.15 ms (1.85B,
+     * docs/device-services.md section 12.9). The stack used 1328 bytes
+     * with a log call. */
+    if (xTaskCreatePinnedToCore(motion_sampler, "motion", 2560, board, 4, &motion_task, 1) != pdPASS) {
+        ESP_LOGE(TAG, "Motion sampler creation failed; the motion service stays absent");
+        return;
+    }
+    const roundie_elf_motion_config_t config = {
+        .sensors = REP_MOTION_SENSOR_ACCEL | (limits.gyro ? REP_MOTION_SENSOR_GYRO : 0U),
+        .period_min_us = limits.period_min_us,
+        .period_max_us = limits.period_max_us,
+        .accel_range_mg = limits.accel_range_mg,
+        .gyro_range_dps = limits.gyro_range_dps,
+        .demand_changed = motion_demand_changed,
+    };
+    roundie_elf_motion4_configure(&config);
 }
 
 static void power4_publish(const roundie_battery_sample_t *battery)
@@ -1363,6 +1457,9 @@ void app_main(void)
     };
     roundie_elf_display4_configure(&display4);
 #endif
+    if (!roundie_recovery_active() && !storage_mode) {
+        motion4_start(board);
+    }
     ESP_LOGI(TAG, "RTC startup: %s, OS=%u, error=%s",
              sensor_state_name(initial_rtc.state), initial_rtc.oscillator_stopped,
              esp_err_to_name(initial_rtc.error));

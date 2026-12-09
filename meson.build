@@ -70,6 +70,8 @@ core_sources = files(
   'components/roundie_elf/power4_lease.c',
   'components/roundie_elf/display4.c',
   'components/roundie_elf/display4_state.c',
+  'components/roundie_elf/motion4.c',
+  'components/roundie_elf/motion4_state.c',
   'components/roundie_elf/rep4_events.c',
   'components/roundie_elf/rep4_handles.c',
   'components/roundie_elf/rep4_struct.c',

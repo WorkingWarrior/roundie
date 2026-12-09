@@ -54,6 +54,11 @@ void roundie_elf_power4_end(uint16_t reason);
 /* ABI 4 display service v1 (display4.c). */
 #include "rep/rep4_display.h"
 extern const rep_display_service_v1_t roundie_elf_display4_table;
+/* ABI 4 motion service v1 (motion4.c). pause: true after on_suspend,
+ * false before on_resume; the sensor stops while paused. */
+#include "rep/rep4_motion.h"
+extern const rep_motion_service_v1_t roundie_elf_motion4_table;
+void roundie_elf_motion4_pause(bool paused);
 /* Once at boot, before any application: a configured service (power,
  * display) joins the contracts this firmware offers. False when the table is
  * full, the service is already there, or an application has run. */
