@@ -1,4 +1,5 @@
 #include "manager_private.h"
+#include "roundie_trace.h"
 #include "idf/executor_stack.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -22,6 +23,9 @@ static QueueHandle_t requests;
 static _Atomic(SemaphoreHandle_t) wake;
 static TaskHandle_t task;
 static atomic_bool input_owned;
+/* Ends the executor's timed waits while an application is loaded (see
+ * wait_for); NULL when it could not be created, then ticks time them. */
+static esp_timer_handle_t wait_timer;
 
 /* Executor stack guard (M9.1): fail closed when it cannot be armed. A light
  * sleep (M8-B) raises guard_epoch; the executor rechecks and re-arms the guard
@@ -86,6 +90,42 @@ static TickType_t wait_ticks(uint32_t wait_us)
     return (TickType_t)((wait_us + tick_us - 1U) / tick_us);
 }
 
+static void wait_expired(void *unused)
+{
+    (void)unused;
+    roundie_elf_wake();
+}
+
+/* Waits for a wake or `wait_us`.
+ *
+ * The executor is pinned to core 1, but only core 0 counts ticks: a tick
+ * timeout makes it ready on core 0 without an inter-processor interrupt, and
+ * core 1 runs it at its own next tick, half a period later (FreeRTOS tasks.c
+ * xTaskIncrementTick, port_systick.c; measured: ready to running median
+ * 4991 us at 100 Hz, docs/performance-tracing.md). A deadline of an
+ * application (a timer, a budget) shorter than the idle hint is therefore
+ * timed by a one-shot esp_timer to the microsecond: its give reaches a
+ * blocked executor, and a give to a task blocked on another core interrupts
+ * that core (measured: 27 us). Every other wait keeps the tick timeout,
+ * rounded up to whole ticks (a WAIT_SHORT hint still waits a tick, never
+ * spins): arming and stopping the timer around each wait added 30 us to
+ * every motion event (0.3.146 vs 0.3.148, docs/performance-tracing.md).
+ *
+ * A wake that comes first leaves the timer to be stopped; a timer that fired
+ * meanwhile leaves the semaphore given, and the next wait returns at once:
+ * one extra pass of the loop, which tolerates spurious wakes anyway. */
+static void wait_for(uint32_t wait_us, bool loaded)
+{
+    SemaphoreHandle_t signal = atomic_load(&wake);
+    bool deadline = loaded && wait_us > ROUNDIE_ELF_WAIT_SHORT_US && wait_us < ROUNDIE_ELF_WAIT_IDLE_US;
+    if (deadline && wait_timer != NULL && esp_timer_start_once(wait_timer, wait_us) == ESP_OK) {
+        (void)xSemaphoreTake(signal, portMAX_DELAY);
+        (void)esp_timer_stop(wait_timer);
+        return;
+    }
+    (void)xSemaphoreTake(signal, wait_ticks(wait_us));
+}
+
 bool roundie_elf_input_busy(void)
 {
     return atomic_load(&input_owned);
@@ -121,11 +161,14 @@ static void execute(void *unused)
     }
     uint8_t *retained = NULL;
     uint32_t wait_us = ROUNDIE_ELF_WAIT_IDLE_US;
+    bool stepped_last = false; /* the hint came from roundie_elf_step() */
     loop_stats_t stats = {0};
     const int64_t tick_us = (int64_t)portTICK_PERIOD_MS * 1000;
     for (;;) {
         if (wait_us == 0) {
-            /* A batch used its budget: lower priorities run for a tick. */
+            /* A batch used its budget: lower priorities run for a tick. A
+             * semaphore wait could end early on a post, so this stays a
+             * delay; like a tick timeout, it ends at core 1's next tick. */
             int64_t yielded = esp_timer_get_time();
             TickType_t ticked = xTaskGetTickCount();
             vTaskDelay(1);
@@ -140,9 +183,10 @@ static void execute(void *unused)
                 stats.late++;
             }
         } else {
-            (void)xSemaphoreTake(atomic_load(&wake), wait_ticks(wait_us));
+            wait_for(wait_us, stepped_last);
         }
         wait_us = ROUNDIE_ELF_WAIT_IDLE_US;
+        stepped_last = false;
         request_t request;
         if (xQueueReceive(requests, &request, 0) == pdTRUE) {
             /* Idle task is unsubscribed. A non-returning native callback trips
@@ -169,7 +213,10 @@ static void execute(void *unused)
         if ((current.state != ROUNDIE_ELF_UNLOADED ||
              current.control_submitted != current.control_completed) && esp_task_wdt_add(NULL) == ESP_OK) {
             int64_t stepped = esp_timer_get_time();
+            ROUNDIE_TRACE_BEGIN(ROUNDIE_TRACE_STEP);
             wait_us = roundie_elf_step(stepped);
+            ROUNDIE_TRACE_END(ROUNDIE_TRACE_STEP);
+            stepped_last = true;
             stepped = esp_timer_get_time() - stepped;
             stats.steps++;
             stats.step_us += stepped;
@@ -228,6 +275,17 @@ static esp_err_t submit(uint8_t *bytes, size_t size, uint32_t abi_version)
     }
     if (atomic_load(&wake) == NULL) {
         atomic_store(&wake, xSemaphoreCreateBinary());
+    }
+    if (wait_timer == NULL && task == NULL) { /* before the executor reads it */
+        const esp_timer_create_args_t args = {
+            .callback = wait_expired,
+            .dispatch_method = ESP_TIMER_TASK,
+            .name = "elf_wait",
+        };
+        if (esp_timer_create(&args, &wait_timer) != ESP_OK) {
+            wait_timer = NULL;
+            ESP_LOGW("elf", "Executor wait timer unavailable; waits end at ticks");
+        }
     }
     if (requests == NULL || atomic_load(&wake) == NULL) {
         roundie_elf_cancel_prepare();

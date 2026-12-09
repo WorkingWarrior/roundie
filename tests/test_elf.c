@@ -1779,6 +1779,40 @@ int xSemaphoreTake(SemaphoreHandle_t semaphore, TickType_t ticks)
     wake_last_ticks = ticks;
     return 1;
 }
+/* The executor's wait timer (executor.c wait_for). */
+struct esp_timer {
+    bool active;
+};
+static struct esp_timer wait_timer_fake;
+static unsigned wait_timer_starts;
+static uint64_t wait_timer_last_us;
+esp_err_t esp_timer_create(const esp_timer_create_args_t *arguments, esp_timer_handle_t *out)
+{
+    assert(arguments->callback != NULL && arguments->dispatch_method == ESP_TIMER_TASK);
+    *out = &wait_timer_fake;
+    return ESP_OK;
+}
+static bool wait_timer_fails;
+esp_err_t esp_timer_start_once(esp_timer_handle_t timer, uint64_t timeout_us)
+{
+    assert(timer == &wait_timer_fake && !timer->active && mock_critical_depth == 0);
+    if (wait_timer_fails) {
+        return ESP_ERR_NO_MEM;
+    }
+    timer->active = true;
+    wait_timer_starts++;
+    wait_timer_last_us = timeout_us;
+    return ESP_OK;
+}
+esp_err_t esp_timer_stop(esp_timer_handle_t timer)
+{
+    assert(timer == &wait_timer_fake);
+    if (!timer->active) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    timer->active = false;
+    return ESP_OK;
+}
 #ifndef ROUNDIE_UI_INTEGRATION /* the UI tests pump the GUI in their own */
 void vTaskDelay(TickType_t ticks)
 {
@@ -1839,6 +1873,58 @@ int esp_task_wdt_delete(void *task) { (void)task; return 0; }
 
 static unsigned char fixture[ROUNDIE_ELF_MAX_FILE];
 static size_t fixture_size;
+
+/* E5a (docs/performance-tracing.md): a loaded application's waits end by
+ * the wait timer, rounded up to whole ticks as before; unloaded, without a
+ * timer or when it cannot start, a tick timeout ends them. */
+static void wait_tests(void)
+{
+    esp_timer_handle_t created = wait_timer;
+    if (atomic_load(&wake) == NULL) {
+        atomic_store(&wake, xSemaphoreCreateBinary());
+    }
+    /* A deadline shorter than the idle hint, while loaded: the timer, to
+     * the microsecond. Every other wait: whole ticks, never the timer. */
+    static const struct {
+        uint32_t wait_us;
+        bool timed;
+        TickType_t ticks;
+    } waits[] = {
+        {ROUNDIE_ELF_WAIT_SHORT_US, false, 1U}, /* a tick, never a spin */
+        {ROUNDIE_ELF_WAIT_SHORT_US + 1U, true, 1U},
+        {2500U, true, 1U},
+        {ROUNDIE_ELF_WAIT_IDLE_US - 1U, true, 1U},
+        {ROUNDIE_ELF_WAIT_IDLE_US, false, 1U},
+        {25000U, false, 3U},
+    };
+    for (size_t i = 0; i < sizeof(waits) / sizeof(waits[0]); i++) {
+        wait_timer = &wait_timer_fake;
+        unsigned starts = wait_timer_starts;
+        wait_for(waits[i].wait_us, true);
+        if (waits[i].timed) {
+            assert(wait_timer_starts == starts + 1U && wait_timer_last_us == waits[i].wait_us);
+            assert(wake_last_ticks == portMAX_DELAY && !wait_timer_fake.active);
+            starts++;
+        } else {
+            assert(wait_timer_starts == starts && wake_last_ticks == waits[i].ticks);
+        }
+        wait_for(waits[i].wait_us, false);
+        assert(wait_timer_starts == starts && wake_last_ticks == waits[i].ticks);
+        wait_timer_fails = true;
+        wait_for(waits[i].wait_us, true);
+        wait_timer_fails = false;
+        assert(wait_timer_starts == starts && wake_last_ticks == waits[i].ticks);
+        wait_timer = NULL;
+        wait_for(waits[i].wait_us, true);
+        assert(wake_last_ticks == waits[i].ticks);
+    }
+    /* A wake first: the timer is stopped. A timer already fired: stop is
+     * refused and the wait is over all the same. */
+    wait_timer = &wait_timer_fake;
+    wait_for(2500U, true);
+    assert(!wait_timer_fake.active);
+    wait_timer = created;
+}
 
 /* One request through execute(), the guard check included: with the guard
  * unarmed the request is cancelled and never loaded. */
@@ -4118,6 +4204,7 @@ int main(int argc, char **argv)
     atomic_store(&guard_state, GUARD_PENDING);
     executor_once(false);
     executor_once(true);
+    wait_tests();
     {
         /* Without a sleep there is no recheck. */
         unsigned before = rechecks;
