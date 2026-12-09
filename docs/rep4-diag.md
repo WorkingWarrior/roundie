@@ -329,6 +329,30 @@ Safe Mode after a `LoadProhibited` at address 0x1C (NULL + 28), PC
 symbolized and the cause is unknown. The panic did not recur during this run.
 Keep the `build-*` ELF of every image installed on a board for long runs.
 
+### Detached save at stop (0.3.109–0.3.110, 2026-12-09)
+
+The diagnostic application writes a counter to `saved.bin` in `on_stop` and
+reads it back at the next start (docs/device-services.md §8.3). Runner
+`--only diag --cycles 3` and `--only fault --faults 5`, 1.85B:
+
+- every `on_stop` write returned `REP_OK` with handle 0, and
+  `storage4: Detached write /storage/app-data/org.roundie.rep4diag/saved.bin: 0`
+  followed the unload; STATUS `detached` was `[1, 0]` (one submitted, none
+  pending) afterwards;
+- the next launch read the previous value: 3→4→5→6 and 6→7→8→9 across two
+  runs, also across the 0.3.109 → 0.3.110 OTA (the file stays in app-data);
+- faults 2–4 (0.3.109) restarted with no `DIAG stop` line; fault 5 (failed
+  start, 0.3.110) ran `on_stop` (`DIAG stop`) and unloaded with nothing left;
+- 34 checks passed in every cycle; reclaim and memory snapshots as before.
+
+Found on the way: the start burst overflows the application log ring
+(`rep_app: N log lines dropped`), so the `saved-previous` line was missing in
+some cycles; the runner then takes the saved value (previous + 1, set only
+after a successful read) as the evidence. The 0.3.109 runner also expected
+the reclaim write to be detached; it completes long before STOP, so only
+`saved.bin` is checked. 0.3.110 additionally logs a write that was detached
+while it ran (found by the review, not seen on the board).
+
 ## Results on the Waveshare ESP32-S3-Touch-AMOLED-1.75C
 
 BLOCKED: no 1.75C board is available. Nothing was run and nothing is

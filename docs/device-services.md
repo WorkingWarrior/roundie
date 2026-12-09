@@ -313,6 +313,14 @@ until then one package targets one binary target.
      and stores the number of bytes written in `struct_size`;
    - members are only appended; the tail padding of an older version is never
      reused.
+   - The application descriptor (`rep_descriptor_v4_t`) is input under this
+     rule: `struct_size` at least the first version's, a multiple of 4, at
+     most 256 bytes and inside the loaded image, and every byte beyond the
+     firmware's size zero, else the launch fails with
+     `application-descriptor`. A callback appended within ABI 4 is therefore
+     optional: zero means absent, and an application that sets it runs only on
+     firmware that knows it. (Decision 2026-12-09, closing the review item of
+     F1; `manager.c` `descriptor4_valid`, host-tested.)
 5. Tables start with `rep_table_header_t {service, major, minor, struct_size,
    reserved}`; members are only appended within a major (§3.3 `REP_HAS`).
 6. The event record (§9.1) is fixed at 64 B for the whole ABI 4 generation; it
@@ -539,7 +547,7 @@ touches a bus on the executor. Allowed in every state, including `on_stop`.
 | RUNNING, CANCEL_REQUESTED | worker ends | READY(COMPLETED, FAILED, CANCELLED) | terminal compare-and-set; the first terminal state wins |
 | READY | delivered | RETIRED | exactly one `COMPLETED` event, `status` = final status |
 | READY | STOPPING | RETIRED | not delivered |
-| PENDING, RUNNING, CANCEL_REQUESTED | STOPPING | DETACHED | worker finishes or cancels on its own buffers (§10) and frees them; no delivery |
+| PENDING, RUNNING, CANCEL_REQUESTED | STOPPING or handle closed | DETACHED | the worker still runs it on the system's copies (§10) unless cancellation was requested before; it frees them; no delivery |
 
 `cancel` after READY returns `REP_OK` and the completion is still delivered
 once. A completion is delivered exactly once while the instance is RUNNING;
@@ -580,6 +588,18 @@ lock.
 - Closing the handle of an unfinished operation, or stopping the instance,
   DETACHES it: its record is released, nothing is delivered, and the slot stays
   occupied (bounding the next instance's quota) until the worker finishes.
+  A detached operation keeps whether cancellation was requested before: if
+  not, `op_begin` admits it once (`REP_OK` with `detached` true) and
+  `should_stop` stays false, so work accepted before STOP is completed; if
+  so, `op_begin` answers `REP_ERR_CANCELLED` and `should_stop` true. `finish`
+  frees its slot and answers `REP_ERR_STOPPING`, so the worker frees the
+  results. A service may skip work whose only product is a result for the
+  application (storage reads).
+- `roundie_elf_op_submit_detached` admits an operation without a handle or a
+  TERMINAL record, only from the instance's own `on_stop` or `on_destroy`
+  (state STOPPING or UNLOADING, core phase STOPPING), within the same 32
+  slots. It is how a service accepts work submitted during teardown (§8.3);
+  `status.detached_submitted` counts them.
 - Inputs are copied at submission, so a worker never reads application memory
   and operations never delay unload.
 - Decision (reversible, recorded here): the table is shared by all
@@ -610,11 +630,42 @@ required for the freeze.
 
 **Calls in `on_stop` and `on_destroy`.** Allowed: state reads, blob read and
 write (as today, `manager.c:486, 849`), closing or releasing the instance's
-own handles, leases and memory, `log`, and private-file write submissions
-whose data is copied at submission (§10.1); those run DETACHED after the
-instance ends, bounded by the operation quota, and their result is not
-delivered. Refused with `REP_ERR_STOPPING`: new sessions, subscriptions, leases,
-timers, reads and UI changes.
+own handles, leases and memory, `log`, and private-file write and remove
+submissions whose data is copied at submission (§10.1); those run DETACHED
+after the instance ends, bounded by the operation table and the service's
+queue (a full queue answers `REP_ERR_BUSY`), and their result is not
+delivered: the call returns `REP_OK` with the operation handle 0. Refused with
+`REP_ERR_STOPPING`: new sessions, subscriptions, leases, timers, reads and UI
+changes.
+
+**Work accepted before STOP (IMPLEMENTED, 2026-12-09).** An operation the
+application submitted before STOP and did not cancel is not dropped at STOP:
+it becomes DETACHED and still runs (§8.2.1). Only cancellation requested
+before STOP, or a service that has nothing left to deliver (a read), ends it
+without effect.
+
+**Ownership, durability, races (IMPLEMENTED, 2026-12-09).**
+- The system owns everything a detached operation needs (its copied name,
+  data and directory) from the call on; it never refers to application memory,
+  so it neither delays UNLOAD nor needs a hold (step 6), and it reaches no
+  callback of an ended instance (no record, no handle).
+- Durability: a detached write is durable only once the worker completes it.
+  A reset, power loss or fault before that leaves the old file (temporary
+  file, fsync, rename; §12.12); its result, including a failure (quota,
+  I/O), is logged (`storage4: Detached write <dir>/<name>: <status>`),
+  whether it was detached before it began or while it ran, and not reported.
+- Closing the handle of an unfinished write is no longer "never mind": the
+  write still runs. An application that wants it not to happen cancels it
+  first.
+- Restart, OTA, USB storage mode, sleep and the recovery restarts wait while
+  any storage job is pending (except the deferred Safe Mode restart, which
+  waits at most 3 s, against at most 4 jobs): `roundie_app_runtime_busy()` includes
+  `roundie_elf_storage4_pending()` (busy reason `storage`). A relaunch is not
+  delayed: the storage queue is FIFO across instances, so the next instance's
+  first read sees the previous instance's detached writes.
+- Package update and removal do not touch `/storage/app-data/<id>`, so a
+  detached write that lands after them is the same as one before. (Removal
+  leaving app-data behind is pre-existing behaviour, not decided here.)
 
 ### 8.4 Teardown order (SPECIFIED)
 
@@ -657,6 +708,17 @@ acquire new holds, and `status.unload_blocked` counts the event. A late
 release completes the unload. Scheduling a restart from UNLOAD_BLOCKED is not
 wired yet (PENDING: needs the main integration and a Flash-idle signal).
 
+Assessment of the hold (review 2026-12-09). No production component acquires
+a hold: storage copies its input and needs none, and so will every service
+that follows §10.1. The holders step 6 is written for are owners that read
+memory the application can still change: the GUI drawing from application
+buffers and zero-copy audio or display paths (§10.2, §10.3). The mechanism is
+kept because it is small, host-tested and measured on the 1.85B through
+`RE1 HOLD`, and removing it would leave those designs without the bound
+§8.4 requires. It is not extended (no restart scheduling) until a real holder
+exists. Before the freeze: if no service of the first hardware stage needs a
+hold, remove it, or record why it stays.
+
 ### 8.5 Faults (SPECIFIED, from V8)
 
 - An exception or stack-guard fault in application code restarts the device; a
@@ -669,6 +731,13 @@ wired yet (PENDING: needs the main integration and a Flash-idle signal).
   for the executor with a 2 s limit; criterion: EXIT on a looping application
   ends in a crash record and restart within 3 s, no false trigger in the E0
   stopwatch scenarios).
+- `on_stop` and `on_destroy` never run after a fault: every fault restarts
+  the device, so no application code runs again in that boot, and data the
+  application had not yet handed to a service is lost. A failed `start` or a
+  refused policy is a result, not a fault: `on_stop` then cleans up the
+  partial start (`callback-start-or-policy`, docs/app-lifecycle.md). Checked
+  on the 1.85B by the fault runner (faults 2–4: no `DIAG stop`; fault 5: it
+  runs).
 - System state that must survive a fault (deadlines, §12.11) is kept outside
   the instance (RTC no-init memory with CRC or NVS).
 - **Architectural decision (2026-12-09, by the project owner):** a fault the
@@ -1160,17 +1229,23 @@ subset of the above, chosen to prove the §8.2 contracts before the full file AP
   `CONFIG_ROUNDIE_REP4_STORAGE_QUOTA_BYTES` (placeholder 64 KiB) and
   `CONFIG_ROUNDIE_REP4_STORAGE_FILES` (placeholder 16); a write that would
   exceed either completes with `REP_ERR_LIMIT` and changes nothing.
-- Stop: queued jobs are detached with their handles; io_worker's `op_begin`
-  refuses them and frees their copies. Running jobs finish into a detached
-  operation and are freed the same way. No job reads application memory, so
-  the service never holds an instance (§8.4 step 6).
+- Stop (§8.3): queued and running writes and removes not cancelled before
+  STOP still run on their copies after the instance ended; reads are dropped;
+  a job cancelled before STOP stays cancelled. `write` and `remove` called in
+  `on_stop` or `on_destroy` are accepted detached (handle 0, `REP_OK`; reads
+  `REP_ERR_STOPPING`). The worker frees every copy; nothing is delivered. No
+  job reads application memory, so the service never holds an instance (§8.4
+  step 6). Pending jobs keep the runtime busy (`storage`).
 - Verified on host (`tests/test_elf.c`, real files in a temporary directory):
   argument and pointer checks, the undeclared service refused, copy-in,
   write/read back in two parts into the callback stack, absent files, FIFO
   order, cancellation before the worker started, the file and byte quotas
-  (built with 4 files and 10000 bytes), STOP with a full queue (nothing
-  written, every copy freed under LeakSanitizer), no storage bound, and 200
-  stop races against a worker thread under ASan. Mutation-checked.
+  (built with 4 files and 10000 bytes), STOP with a full queue (the writes
+  accepted before STOP written, the cancelled one not, the read dropped, every
+  copy freed under LeakSanitizer), writes and a remove from `on_stop` and
+  `on_destroy` run after unload and read back by the next instance queued
+  behind them, no storage bound, and 200 stop races against a worker thread
+  under ASan. Mutation-checked.
 - Pending: power-loss atomicity and the 4 KiB call latency on LittleFS on both
   boards (§12.12 experiment below), card removal, `open`/`list`, RPK2
   permissions (F6).
@@ -1289,13 +1364,13 @@ app + EXIT during a request (detached), storage write + USB storage mode
 
 | # | Test | Kind | Status |
 |---|---|---|---|
-| T1 | Layout of every data struct identical on xtensa-esp32s3 (gcc), riscv32 ilp32 and ilp32f (gcc), x86-64 and i386 (gcc), AArch64, Armv7E-M and RV32 (clang); native tables match per pointer width | compile-only, `tests/abi4/check_abi4_layout.py` | **VERIFIED** for `include/rep/rep4.h` (8/8 targets; a mutation with a misplaced `uint64_t` fails on all targets) |
-| T2 | Header matrix C11/C17/C23, C++17/C++20 with gcc, clang, g++, clang++, `-Wall -Wextra -pedantic -Werror` | compile-only, same script | **VERIFIED** for `include/rep/rep4.h` (10/10); `REP4_MANIFEST` emits byte-identical `.rep.abi` from C11/C23 and C++17/C++20 on Xtensa and host compilers; a C++ application built with `sdk/cmake/Rep4App.cmake` is accepted as ABI 4 with 0 imports (`sdk_cpp_app`, which caught the hidden entry point fixed in `fcea665`) |
-| T3 | Every public ABI 4 header added to T1/T2, with a golden layout manifest diffed in CI | compile-only | PARTIAL: **VERIFIED** for `include/rep/rep4.h` (golden `EXPECTED_DATA` in `check_abi4_layout.py`, run by `tests/test_abi4_layout.py`); `include/rep/rep4_storage.h` (storage service v1 table and completion) has only in-header assertions and is not yet in the 8-target matrix or the golden manifest (review 2026-12-09) |
+| T1 | Layout of every data struct identical on xtensa-esp32s3 (gcc), riscv32 ilp32 and ilp32f (gcc), x86-64 and i386 (gcc), AArch64, Armv7E-M and RV32 (clang); native tables match per pointer width | compile-only, `tests/abi4/check_abi4_layout.py` | **VERIFIED** for `include/rep/rep4.h` and `include/rep/rep4_storage.h` (8/8 targets; a mutation with a misplaced `uint64_t` fails on all targets; a wrong golden offset of the storage table fails on all 8) |
+| T2 | Header matrix C11/C17/C23, C++17/C++20 with gcc, clang, g++, clang++, `-Wall -Wextra -pedantic -Werror` | compile-only, same script | **VERIFIED** for `include/rep/rep4.h` and `rep4_storage.h` (10/10; the storage header included first, so it compiles on its own); `REP4_MANIFEST` emits byte-identical `.rep.abi` from C11/C23 and C++17/C++20 on Xtensa and host compilers; a C++ application built with `sdk/cmake/Rep4App.cmake` is accepted as ABI 4 with 0 imports (`sdk_cpp_app`, which caught the hidden entry point fixed in `fcea665`) |
+| T3 | Every public ABI 4 header added to T1/T2, with a golden layout manifest diffed in CI | compile-only | **VERIFIED** for the two public ABI 4 headers, `rep4.h` and `rep4_storage.h` (golden `EXPECTED_DATA` and pointer-width table offsets in `check_abi4_layout.py`, run by `tests/test_abi4_layout.py`; the storage completion and table were added 2026-12-09). A later service header joins the probe and the golden manifest in the commit that adds it |
 | T4 | Struct extension: smaller, larger (zero tail), larger (non-zero tail), non-zero reserved, unknown input flags | host unit test | **VERIFIED** for the size rules (`tests/test_rep4_struct.c`, `rep4_struct.c`); reserved fields and input flags are per-call checks, with the core v1 runtime |
 | T5 | Loader: ABI 4 ELF with any undefined symbol refused; ABI 4 metadata refused by firmware without ABI 4 (not routed to v3); v1–v3 example apps unchanged | host + target | **VERIFIED on host and by target compilation** (`tests/test_abi4_loader.py`, `tests/test_rep4_manifest.c`): `examples/rep4_probe_elf` built with Xtensa GCC 15.2.0 is accepted with 0 imports and `__udivdi3` linked in; variants with a firmware import, an ABI 3 table import, ABI 5 metadata and a manifest without core are refused, by the Xtensa and the x86-64 validator; the validator of `dce62ad` refuses the probe (`ABI-metadata`); v1–v3 host suites unchanged. The manager now loads ABI 4 through the core v1 runtime (`tests/test_elf.c`, `abi4_runtime_tests`, with the probe's real manifest and a patched REQUIRED declaration). The diagnostic application `examples/rep4_diag_elf` (public SDK only, docs/rep4-diag.md) builds for Xtensa with 0 imports (7 ELFs) and passes all 33 checks on the desktop (`test_rep4_diagnostics_pass_and_reclaim`, ASan/UBSan) and on the 1.85B (10 of 10 launches on 0.3.104, 2026-12-09, docs/rep4-diag.md). 1.75C: BLOCKED, no board. Running v1–v3 examples on the boards: PENDING (F7) |
 | T6 | Handles: stale after close, after revoke, after instance restart; forged values; idempotent release; generation retirement | host unit test | **VERIFIED** for the handle table (`tests/test_rep4_handles.c`: every single-bit forgery, 2·10⁶ random values, a full 2²⁰-generation cycle without a repeat, then retirement) |
-| T7 | Teardown order and linearization: completion vs STOP race, cancel vs complete, revoke during a callback, detached write finishing after unload | host (fake workers) + target | PARTIAL: the §8.4 order for core resources is VERIFIED on host (`tests/test_elf.c`: handles closed with `REP_ERR_STOPPING` before `on_stop`, no new resource in `on_stop`, `on_destroy` after a failed `init`, SDK memory reclaimed, the table refusing the unloaded instance, mutation-checked). Operations (§8.2.1) and step 6 VERIFIED on host with fake workers (`tests/test_rep4_core.c`: cancel vs complete, close vs complete, completion before and after STOP, detached completion after the next instance began, suspend holding a completion, admission limits; `tests/test_elf.c`: results freed exactly once by the worker or the release hook, T_ack wait, UNLOAD_BLOCKED quarantine and late release, 300 rounds of a worker thread against delivery, STOP and unload; mutation-checked). The storage service (§12.12) adds a real worker on its own thread: copies freed exactly once, detached jobs refused and freed after STOP, 200 stop races (host); a read is DONE before its completion is published, so result() and a close right after delivery neither fail nor leak the job slot (deterministic interleaving in `tests/test_elf.c`, fails on the previous order; `c4ab620`). End to end on the desktop: the diagnostic application leaves allocations, timers and a storage write open; after 5 SUSPEND/RESUME cycles, STOP and UNLOAD, acquired = released + reclaimed, no allocation remains and RESOURCES equals the pre-START report. On the 1.85B (2026-12-09): 10 launches with 5 SUSPEND/RESUME cycles each and 51 STOP/UNLOAD at random times, many with 5–7 storage operations open; every time acquired = released + reclaimed, `alloc=0` and the memory snapshots after unload identical. Pending: revoke during a callback; 1.75C BLOCKED (no board). **Contradiction found (review 2026-12-09):** §8.3 and §8.4 step 5 allow private-file writes submitted in `on_stop` to run DETACHED; the runtime refuses every submission from STOPPING (`REP_ERR_STOPPING`) and §12.12 says queued jobs are detached and refused by `op_begin`, which the host tests assert. An application cannot save state at stop, and a write queued shortly before STOP is dropped without a completion. Open decision: amend §8.3/§8.4 or implement detached writes |
+| T7 | Teardown order and linearization: completion vs STOP race, cancel vs complete, revoke during a callback, detached write finishing after unload | host (fake workers) + target | PARTIAL: the §8.4 order for core resources is VERIFIED on host (`tests/test_elf.c`: handles closed with `REP_ERR_STOPPING` before `on_stop`, no new resource in `on_stop`, `on_destroy` after a failed `init`, SDK memory reclaimed, the table refusing the unloaded instance, mutation-checked). Operations (§8.2.1) and step 6 VERIFIED on host with fake workers (`tests/test_rep4_core.c`: cancel vs complete, close vs complete, completion before and after STOP, detached completion after the next instance began, suspend holding a completion, admission limits; `tests/test_elf.c`: results freed exactly once by the worker or the release hook, T_ack wait, UNLOAD_BLOCKED quarantine and late release, 300 rounds of a worker thread against delivery, STOP and unload; mutation-checked). The storage service (§12.12) adds a real worker on its own thread: copies freed exactly once, detached jobs refused and freed after STOP, 200 stop races (host); a read is DONE before its completion is published, so result() and a close right after delivery neither fail nor leak the job slot (deterministic interleaving in `tests/test_elf.c`, fails on the previous order; `c4ab620`). End to end on the desktop: the diagnostic application leaves allocations, timers and a storage write open; after 5 SUSPEND/RESUME cycles, STOP and UNLOAD, acquired = released + reclaimed, no allocation remains and RESOURCES equals the pre-START report. On the 1.85B (2026-12-09): 10 launches with 5 SUSPEND/RESUME cycles each and 51 STOP/UNLOAD at random times, many with 5–7 storage operations open; every time acquired = released + reclaimed, `alloc=0` and the memory snapshots after unload identical. Pending: revoke during a callback; 1.75C BLOCKED (no board). Detached operations (§8.3, 2026-12-09): the contradiction found in the review is resolved by implementing them. Host: writes accepted before STOP run after it, a write cancelled before STOP does not, a queued read is dropped; `write`/`remove` from `on_stop` and `on_destroy` run after unload from the system's copies and the next instance, queued behind them, reads the saved state; `op_begin`/`should_stop` for detached, cancelled-then-detached and begun ops; pending storage jobs keep the runtime busy (`tests/test_rep4_core.c`, `tests/test_elf.c`, `tests/test_elf_development.c`; 10 mutants, 8 killed, the manager's STOPPING/UNLOADING guard surviving because the core's phase check also refuses, and the detached-read skip surviving because a skipped read has no observable effect but the saved I/O). On the 1.85B (0.3.109–0.3.110): the diagnostic application's `on_stop` write returns handle 0, is logged `Detached write …/saved.bin: 0` after the unload, and the next launch reads back the previous value (6 cycles, values chained 3→9); faults 2–4 restart without `on_stop`, and a failed start (fault 5) runs it |
 | T8 | Event classes: FIFO overflow drops only stream events; completions and terminal notices exactly once; order by sequence | host | VERIFIED on host (`tests/test_rep4_events.c`, c11 and c2x, ASan/UBSan, mutation-checked); wired for core timers and verified through the manager on host (delivery, `F_GAP` after resume, events cleared at STOP). State-record starvation under overload found by the diagnostic flood (78 of ~120 periods) and fixed with a bounded wait (§9.3, `9af66f3`, `101cbf2`); aged records take at most every second delivery, so 12 sources updating continuously no longer hold back a terminal notice or a stream event (`bf33907`); 10/10 mutants of the aging code killed; on the 1.85B the flood counts every period exactly per timer and no timer starves (10 of 10 runs, 2026-12-09) |
 | T9 | No foreign access: workers and GUI never dereference application ranges (instrumented build asserting addresses) | target | SPECIFIED |
 | T10 | Lease caps, expiry, user override, low battery | host + device | SPECIFIED / PENDING thresholds |
@@ -1305,14 +1380,14 @@ app + EXIT during a request (detached), storage write + USB storage mode
 
 | # | Condition | Status |
 |---|---|---|
-| F1 | Foundation types (§4, §9.1, `core` v1) reviewed and published as headers passing T1–T3 | **MET** for the foundation header (`include/rep/rep4.h`, `dce62ad`; T1–T3 verified). Open before the freeze (review 2026-12-09): the native application descriptor is accepted only with `struct_size == sizeof` (`manager.c`), and §4.3 gives no extension rule for it, so a later callback would need a new descriptor type; decide the rule |
+| F1 | Foundation types (§4, §9.1, `core` v1) reviewed and published as headers passing T1–T3 | **MET** for the foundation header (`include/rep/rep4.h`, `dce62ad`; T1–T3 verified). The descriptor extension rule found open in the review (2026-12-09) is closed: the descriptor is input under §4.3 (larger accepted with a zero tail, appended callbacks optional), host-tested and mutation-checked |
 | F2 | Loader dispatch table, zero-import validator for ABI 4, negative tests T5 | **MET on host and in target compilation** (T5); board part in F7 |
 | F3 | Handle scheme, tombstones and idempotent release (T6) implemented in the runtime | **MET on host**: the manager's core v1 uses the table for timers; stale handles across instances and idempotent close verified through the manager (`tests/test_elf.c`) |
-| F4 | Teardown aligned with §8.4, including UNLOAD_BLOCKED and detached operations (T7) | PARTIAL: the §8.4 order, the operation table with cancel/detach/retire and step 6 (holds, T_ack, UNLOAD_BLOCKED quarantine) are implemented and verified on host (T7). The storage service v1 (§12.12) is the first real service on it, verified on host, including the completion-publication race (`c4ab620`); end to end on the desktop through the diagnostic application and on the 1.85B (2026-12-09). T_ack measured on the 1.85B with the development command `RE1 HOLD`: holds released 70 and 150 ms after the unload began delay it by that time (±0.02 ms); holds outliving T_ack = 200 ms end in UNLOAD_BLOCKED and the unload completes on the late release (220, 970, 2970 ms). No production component acquires a hold yet: T_ack is exercised only through `RE1 HOLD`. Pending: the stop-time write contradiction (T7), restart scheduling from UNLOAD_BLOCKED; 1.75C BLOCKED (no board) |
+| F4 | Teardown aligned with §8.4, including UNLOAD_BLOCKED and detached operations (T7) | PARTIAL: the §8.4 order, the operation table with cancel/detach/retire and step 6 (holds, T_ack, UNLOAD_BLOCKED quarantine) are implemented and verified on host (T7). The storage service v1 (§12.12) is the first real service on it, verified on host, including the completion-publication race (`c4ab620`); end to end on the desktop through the diagnostic application and on the 1.85B (2026-12-09). T_ack measured on the 1.85B with the development command `RE1 HOLD`: holds released 70 and 150 ms after the unload began delay it by that time (±0.02 ms); holds outliving T_ack = 200 ms end in UNLOAD_BLOCKED and the unload completes on the late release (220, 970, 2970 ms). No production component acquires a hold yet: T_ack is exercised only through `RE1 HOLD`. Detached operations implemented and verified on host and on the 1.85B (T7, 2026-12-09). The hold is kept unextended with no production user (§8.4, assessment). Pending: restart scheduling from UNLOAD_BLOCKED; 1.75C BLOCKED (no board) |
 | F5 | Event classes and dispatcher (T8) implemented: reserved terminal records outside the FIFO, wake-on-post, revoked-not-stale handles; suspend no longer discards completions or terminal notices | PARTIAL: dispatcher implemented and T8 verified on host; revoked-not-stale in the handle table (T6); wired into the manager for core timers and operations; wake-on-post and budgeted batching implemented and verified on host (`tests/test_elf.c`: wakes on completion and control, one step delivering every ready event, batches cut by the budget and by a control request, the executor waiting on the wake signal; `tests/test_rep4_core.c`: timer wait hint; mutation-checked). On the desktop the diagnostic flood (3 timers at the minimum period, 25 % of the callback budget busy) counts every period (118 of ~120, 39 coalesced, 0 dropped) after the starvation fix `9af66f3`; ABI 4 queue counters reported in status (`46f45c6`). On the 1.85B (2026-12-09, 10 runs) every period is counted exactly per timer and no timer starves (`flood-no-starvation`): 49 events with 109 expirations, 13 coalesced, 0 dropped, 24 events/s, latency ≤ 40 ms; idle timer latency 71–73 µs. Cause of the board's 24 events/s measured (0.3.106–0.3.108, docs/rep4-diag.md): each budget-exhausting batch is followed by a `vTaskDelay(1)` yield of 14.8 ms (one tick, 37 % of the flood); why one tick lasts 14.8 ms on core 1 is a pending experiment. Pending: 1.75C (BLOCKED, no board); the batch budget and the yield are not yet chosen |
 | F6 | RPK2 `requires`/`uses`/`permissions` fields and checks at install and launch | PARTIAL: RPK2 (docs/package-format.md) carries the `.rep.abi` record; staging, installation and launch check it against the ELF and the firmware's services with the same function as the runtime's load check, and the registry lists a package with unmet requirements as INCOMPATIBLE (`ae247dd`) (host: `tests/test_packages.py`, `tests/test_elf.c`; Manager parses RPK2 and refuses ELF sizes the device refuses). Pending: Manager's pre-transfer requirement check (protocol), user consent for runtime permissions (§7.3). On the 1.85B (2026-12-09) RPK2 packages of the diagnostic and fault builds install and launch (3.6–4.0 s per install); 1.75C BLOCKED (no board) |
 | F7 | One device run of the EABI gate on both boards with an ABI 4 stopwatch and sound app | PARTIAL: the diagnostic application ran the full procedure on the 1.85B (2026-12-09, docs/rep4-diag.md): checks, lifecycle cycles, reclaim, T_ack and faults 1–6. Faults 2–4 restart and name the application; on 0.3.104 BootGuard then started Safe Mode (`core`). After the decision of §8.5 (block the application), 0.3.105 passed faults 1–6: faults 2–4 start normally, the package is blocked and its launch refused, and removal unblocks it. 0.3.106 and 0.3.108 (block by package id and ELF digest, single-use crash record, RP1 `UNBLOCK`) passed faults 1–6 again: the blocked bit, `UNBLOCK` without reinstallation, CAUSE `active` 0 for the old latch, and the third application fault in a row entering Safe Mode `core` (`app_faults` limit); the boot-time attribution decision is host-tested and mutation-checked (`6a9665e`). 1.75C: BLOCKED, no board. Stopwatch and sound wait for their ABI 4 services |
-| F8 | Measured values for §9.5 limits on both boards | PARTIAL: measured on the 1.85B (2026-12-09, docs/rep4-diag.md) with the current defaults (queue 8, 32 operations, 32 handles, 100 ms budget, 50 ms timer minimum, 4 timers, 4 KiB heap; the budget `limits()` reports is `CONFIG_ROUNDIE_REP4_CALLBACK_BUDGET_US`, but `over_budget` and the log use the fixed `ROUNDIE_ELF_CALLBACK_BUDGET_US`, equal only by default, to be unified before a value is chosen): no limit was exceeded by the diagnostic application, flood latency ≤ 40 ms, T_ack 200 ms bounded the wait as specified. Storage round trips up to 330–420 ms are the quota-step write with 11–14 files in the directory (usage scan about 9.3 ms per file plus slower directory operations; not queueing; docs/rep4-diag.md), which bears on the 16-file limit and the per-write scan. No value is chosen yet; 1.75C BLOCKED (no board). Values may change later; only the fields freeze |
+| F8 | Measured values for §9.5 limits on both boards | PARTIAL: measured on the 1.85B (2026-12-09, docs/rep4-diag.md) with the current defaults (queue 8, 32 operations, 32 handles, 100 ms budget, 50 ms timer minimum, 4 timers, 4 KiB heap; since 2026-12-09 one budget, `CONFIG_ROUNDIE_REP4_CALLBACK_BUDGET_US`, is reported by `limits()`, counted in `over_budget` and the buckets (near = 80 %) and printed in the warning, for every ABI): no limit was exceeded by the diagnostic application, flood latency ≤ 40 ms, T_ack 200 ms bounded the wait as specified. Storage round trips up to 330–420 ms are the quota-step write with 11–14 files in the directory (usage scan about 9.3 ms per file plus slower directory operations; not queueing; docs/rep4-diag.md), which bears on the 16-file limit and the per-write scan. No value is chosen yet; 1.75C BLOCKED (no board). Values may change later; only the fields freeze |
 
 Items F1–F6 change public contracts or the loader, so the freeze waits for them.
 Per-service contracts (§12) do **not** need to be final for the freeze: each
