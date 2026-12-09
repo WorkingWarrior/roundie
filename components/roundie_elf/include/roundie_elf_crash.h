@@ -17,6 +17,7 @@
 
 #define ROUNDIE_ELF_CRASH_SECTIONS 5U /* loader order: text, bss, data, rodata, drlro */
 #define ROUNDIE_ELF_CRASH_FRAMES 8U
+#define ROUNDIE_ELF_CRASH_FIRMWARE 8U
 
 typedef struct {
     uint32_t vaddr; /* address in the ELF file's address space */
@@ -85,6 +86,12 @@ typedef struct {
     uint32_t monitor_pc; /* PC the stack-pointer monitor latched; 0 if it did not fire */
     uint32_t frame;      /* address of the exception frame; 0 when not read */
     roundie_elf_crash_stack_t stack;
+    /* First bytes of the SHA-256 of the firmware ELF that panicked
+     * (esp_app_desc_t.app_elf_sha256), stamped by roundie_elf_crash_fault:
+     * after a rollback or an OTA the next boot runs another image, so this,
+     * not the running image, finds the ELF to symbolize firmware addresses
+     * (tools/roundie_build_archive.py). Zero when not set this boot. */
+    uint8_t firmware[ROUNDIE_ELF_CRASH_FIRMWARE];
 } roundie_elf_crash_fault_t;
 
 typedef struct {
@@ -97,6 +104,8 @@ typedef struct {
 /* Once at boot, before any application load: keep a copy of the retained
  * record for roundie_elf_crash_last(). */
 void roundie_elf_crash_boot(void);
+/* Once at boot: the running firmware's ELF SHA-256, for faults of this boot. */
+void roundie_elf_crash_firmware(const uint8_t elf_sha256[32]);
 /* Executor: the image is relocated / about to be released. */
 void roundie_elf_crash_loaded(const roundie_elf_crash_context_t *context);
 void roundie_elf_crash_unloaded(void);

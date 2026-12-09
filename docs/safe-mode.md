@@ -197,7 +197,7 @@ that the sequence of latch records written is identical to the fault-free run.
     previous session.
 - **Crash copy** (NVS `boot_guard`/`crash`): after a panic or watchdog reset
   with a native crash record (`RS1 CRASH`), the record is copied once with the
-  raw reset and image prefix. The copy is 224 B (hard limit
+  raw reset and image prefix. The copy is 232 B (hard limit
   `ROUNDIE_BOOT_DIAG_BLOB_MAX` = 256 B, a compile-time assertion), 9 NVS
   entries. It is rewritten only when the copy differs.
 - **Bounded store:** both blobs go through `roundie_boot_diag_store()`.
@@ -211,7 +211,7 @@ that the sequence of latch records written is identical to the fault-free run.
 
 ```text
 !RS1 <id> 0 {"cause":{"valid":1,"latch":N,"site":N,"raw_reset":N,"previous_stage":N,"failures":N,"retained_valid":N,"fault_app":"...","image":"<16 hex>","session":{...}},"previous":{...}}
-!RS1 <id> 0 {"crash":{"stored":1,"store":S,"limit":256,"size":224,"nvs":[valid,used,available,total],"raw_reset":N,"image":"<16 hex>", <RS1 CRASH fields>}}
+!RS1 <id> 0 {"crash":{"stored":1,"store":S,"limit":256,"size":232,"nvs":[valid,used,available,total],"raw_reset":N,"image":"<16 hex>", <RS1 CRASH fields>}}
 ```
 
 - Session object:

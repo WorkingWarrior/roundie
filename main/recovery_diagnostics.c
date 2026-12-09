@@ -217,6 +217,10 @@ static void crash_reply(const char *id, const roundie_elf_crash_report_t *found,
         for (unsigned i = 0; i < 32; i++) {
             snprintf(digest + i * 2, 3, "%02x", context->digest[i]);
         }
+        char firmware[ROUNDIE_ELF_CRASH_FIRMWARE * 2U + 1U];
+        for (unsigned i = 0; i < ROUNDIE_ELF_CRASH_FIRMWARE; i++) {
+            snprintf(firmware + i * 2, 3, "%02x", fault->firmware[i]);
+        }
         length = snprintf(response, sizeof(response),
             "\n!RS1 %s 0 {\"crash\":{%s\"valid\":1,\"loaded\":%u,\"fault\":%u,\"instance\":%lu,"
             "\"digest\":\"%s\",\"text_exec\":%lu,\"sections\":[",
@@ -242,12 +246,12 @@ static void crash_reply(const char *id, const roundie_elf_crash_report_t *found,
             const roundie_elf_crash_stack_t *stack = &fault->stack;
             length += snprintf(response + length, sizeof(response) - (size_t)length,
                 "],\"frame\":%lu,\"phase\":\"%s\",\"trigger\":%lu,\"monitor_pc\":%lu,"
-                "\"stack\":[%lu,%lu,%lu,%lu,%lu],\"origin\":\"%s\"}}\n",
+                "\"stack\":[%lu,%lu,%lu,%lu,%lu],\"origin\":\"%s\",\"firmware\":\"%s\"}}\n",
                 (unsigned long)fault->frame, roundie_elf_crash_phase_name(fault->phase),
                 (unsigned long)fault->trigger, (unsigned long)fault->monitor_pc,
                 (unsigned long)stack->guard_low, (unsigned long)stack->stack_low, (unsigned long)stack->limit,
                 (unsigned long)stack->stack_high, (unsigned long)stack->armed,
-                roundie_elf_crash_origin_name(roundie_elf_crash_classify(&report)));
+                roundie_elf_crash_origin_name(roundie_elf_crash_classify(&report)), firmware);
         }
     }
     if (length > 0 && (size_t)length < sizeof(response)) {
@@ -257,12 +261,12 @@ static void crash_reply(const char *id, const roundie_elf_crash_report_t *found,
 
 /* E0 1.85B report §9.4 item 3: the retained crash record lives in RTC RAM
  * and is lost on power loss. After a panic or watchdog reset it is copied once
- * to NVS ("crash" in the boot_guard namespace, 224 B on Xtensa and the host, at most
+ * to NVS ("crash" in the boot_guard namespace, 232 B on Xtensa and the host, at most
  * ROUNDIE_BOOT_DIAG_BLOB_MAX) through the bounded diagnostic store, which
  * skips the copy rather than cut into the reserve kept for settings. Data
  * only: no Safe Mode or boot guard decision reads it. */
 #define STORED_CRASH_MAGIC UINT32_C(0x52434331)
-#define STORED_CRASH_VERSION 1U
+#define STORED_CRASH_VERSION 2U /* 2: report.details.firmware */
 typedef struct {
     uint32_t magic;
     uint32_t version;

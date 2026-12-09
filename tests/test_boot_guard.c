@@ -645,6 +645,9 @@ int main(void)
                                          .sections = {{0, 0x3c000000, 0x100}}};
     memset(crash.digest, 0xab, sizeof(crash.digest));
     roundie_elf_crash_loaded(&crash);
+    uint8_t panicked_image[32];
+    memset(panicked_image, 0x5c, sizeof(panicked_image));
+    roundie_elf_crash_firmware(panicked_image);
     roundie_elf_crash_fault(&(roundie_elf_crash_fault_t){.pc = 0x42000010, .exccause = 28, .excvaddr = 4,
         .sp = 0x3fc90000, .exception = 4, .depth = 2, .frames = {0x42000010, 0x40380000}});
     roundie_elf_crash_boot(); /* the restart after the panic */
@@ -653,12 +656,13 @@ int main(void)
     assert(strstr(response, "\"text_exec\":1107296256,\"sections\":[[0,1006632960,256],[0,0,0],[0,0,0],[0,0,0],[0,0,0]],"
                   "\"pc\":1107296272,\"cause\":28,\"vaddr\":4,\"sp\":1070137344,\"exception\":4,\"core\":0,"
                   "\"frames\":[1107296272,1077411840],\"frame\":0,\"phase\":\"idle\",\"trigger\":0,"
-                  "\"monitor_pc\":0,\"stack\":[0,0,0,0,0],\"origin\":\"app_code\"}}\n") != NULL);
+                  "\"monitor_pc\":0,\"stack\":[0,0,0,0,0],\"origin\":\"app_code\","
+                  "\"firmware\":\"5c5c5c5c5c5c5c5c\"}}\n") != NULL);
     assert(!command("CRASH extra", false));
     /* NVS copy of the crash record (E0 §9.4 item 3): bounded, own commit,
      * yields to the reserve kept for settings, touches no other key. */
     assert(command("CRASH STORED", false));
-    assert(strstr(response, "{\"crash\":{\"stored\":1,\"store\":-1,\"limit\":256,\"size\":224,"
+    assert(strstr(response, "{\"crash\":{\"stored\":1,\"store\":-1,\"limit\":256,\"size\":232,"
                   "\"nvs\":[1,0,378,504],\"raw_reset\":0,\"image\":\"\",\"valid\":0}}\n") != NULL);
     roundie_recovery_store_crash(ESP_RST_SW, image); /* not a fault reset: nothing to copy */
     assert(crash_writes == 0);
@@ -666,12 +670,12 @@ int main(void)
     unsigned latch_commits = commits;
     uint8_t latch_before[sizeof(blob)];
     memcpy(latch_before, blob, sizeof(blob));
-    nvs_available = roundie_boot_diag_entries(224) + ROUNDIE_BOOT_DIAG_RESERVE_ENTRIES - 1; /* full */
+    nvs_available = roundie_boot_diag_entries(232) + ROUNDIE_BOOT_DIAG_RESERVE_ENTRIES - 1; /* full */
     roundie_recovery_store_crash(ESP_RST_PANIC, image);
     assert(crash_writes == 0 && crash_commits == 0);
     assert(command("CRASH STORED", false) && strstr(response, "\"store\":3,") != NULL);
     assert(strstr(response, "\"valid\":0}}") != NULL);
-    nvs_available = roundie_boot_diag_entries(224) + ROUNDIE_BOOT_DIAG_RESERVE_ENTRIES;
+    nvs_available = roundie_boot_diag_entries(232) + ROUNDIE_BOOT_DIAG_RESERVE_ENTRIES;
     roundie_recovery_store_crash(ESP_RST_PANIC, image);
     assert(crash_writes == 1 && crash_commits == 1);
     assert(command("CRASH STORED", false) && strstr(response, "\"store\":0,") != NULL);
@@ -679,7 +683,8 @@ int main(void)
     snprintf(expected_image, sizeof(expected_image), "\"raw_reset\":4,\"image\":\"%02x00000000000000\",", image[0]);
     assert(strstr(response, expected_image) != NULL);
     assert(strstr(response, "\",\"valid\":1,\"loaded\":1,\"fault\":1,\"instance\":7,\"digest\":\"abababab") != NULL);
-    assert(strstr(response, "\"origin\":\"app_code\"}}\n") != NULL);
+    /* The copy names the image that panicked, not the one that stored it. */
+    assert(strstr(response, "\"origin\":\"app_code\",\"firmware\":\"5c5c5c5c5c5c5c5c\"}}\n") != NULL);
     roundie_recovery_store_crash(ESP_RST_TASK_WDT, image); /* identical apart from the reset */
     assert(crash_writes == 2);
     roundie_recovery_store_crash(ESP_RST_TASK_WDT, image); /* identical copy: no write */

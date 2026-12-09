@@ -1538,8 +1538,16 @@ static void crash_classify_tests(void)
     assert(roundie_elf_crash_monitor_spurious_count() == spurious + 1U);
     assert(crash_trigger_now == ROUNDIE_ELF_TRIGGER_EXCEPTION && crash_monitor_pc == 0);
     roundie_elf_crash_monitor(0x42010020, true);
+    /* The panicking image's identity is stamped by the fault itself, not
+     * taken from the hook's argument or the next boot's image. */
+    uint8_t firmware_sha[32];
+    for (unsigned i = 0; i < sizeof(firmware_sha); i++) {
+        firmware_sha[i] = (uint8_t)(0xa0U + i);
+    }
+    roundie_elf_crash_firmware(firmware_sha);
     roundie_elf_crash_fault_t fault = {.pc = 0x40380000, .sp = 0x3fcb0000, .phase = 3, .trigger = 0};
     roundie_elf_crash_fault(&fault);
+    assert(memcmp(crash_retained.details.firmware, firmware_sha, ROUNDIE_ELF_CRASH_FIRMWARE) == 0);
     assert(crash_valid() && crash_retained.details.phase == ROUNDIE_ELF_PHASE_CALLBACK &&
            crash_retained.details.trigger == ROUNDIE_ELF_TRIGGER_MONITOR &&
            crash_retained.details.monitor_pc == 0x42010020 && crash_retained.details.stack.limit == 0x3c21a000);

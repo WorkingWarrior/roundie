@@ -1164,6 +1164,7 @@ void app_main(void)
 {
     const esp_app_desc_t *description = esp_app_get_description();
     roundie_elf_crash_boot();
+    roundie_elf_crash_firmware(description->app_elf_sha256);
     roundie_elf_crash_report_t crash;
     const bool crash_recorded = roundie_elf_crash_last(&crash) && crash.fault;
     /* A panic or watchdog reset whose own crash record (fresh: no earlier

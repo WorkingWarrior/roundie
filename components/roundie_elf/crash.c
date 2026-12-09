@@ -10,7 +10,7 @@
 #endif
 
 #define CRASH_MAGIC UINT32_C(0x52435231) /* "RCR1" */
-#define CRASH_VERSION 3U /* 2: phase, trigger, monitor PC and executor stack (M9.1); 3: seen */
+#define CRASH_VERSION 4U /* 2: phase, trigger, monitor PC and executor stack (M9.1); 3: seen; 4: firmware */
 
 /* Private, same-image RTC record; separate from the Boot Guard record. */
 typedef struct {
@@ -37,6 +37,7 @@ static volatile uint32_t crash_trigger_now;
 static volatile uint32_t crash_monitor_pc;
 static volatile uint32_t crash_monitor_spurious;
 static roundie_elf_crash_stack_t crash_stack_now;
+static uint8_t crash_firmware_now[ROUNDIE_ELF_CRASH_FIRMWARE];
 
 /* Byte loops instead of libc: the panic path may run with Flash cache off. */
 static CRASH_IRAM uint32_t crash_checksum(const crash_record_t *record)
@@ -95,6 +96,11 @@ void roundie_elf_crash_boot(void)
     } else {
         crash_reset();
     }
+}
+
+void roundie_elf_crash_firmware(const uint8_t elf_sha256[32])
+{
+    crash_copy(crash_firmware_now, elf_sha256, sizeof(crash_firmware_now));
 }
 
 void roundie_elf_crash_loaded(const roundie_elf_crash_context_t *context)
@@ -174,6 +180,7 @@ void CRASH_IRAM roundie_elf_crash_fault(const roundie_elf_crash_fault_t *fault)
                                                                                       : ROUNDIE_ELF_TRIGGER_EXCEPTION;
     crash_retained.details.monitor_pc = crash_monitor_pc;
     crash_copy(&crash_retained.details.stack, &crash_stack_now, sizeof(crash_retained.details.stack));
+    crash_copy(crash_retained.details.firmware, crash_firmware_now, sizeof(crash_retained.details.firmware));
     crash_retained.fault = 1U;
     crash_retained.seen = 0U;
     crash_retained.crc = crash_checksum(&crash_retained);
