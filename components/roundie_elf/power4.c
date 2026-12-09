@@ -32,30 +32,39 @@ static uint32_t battery_flags_locked(void)
 /* Under power_lock (lock order: power_lock, then the runtime lock): delivers
  * the end of each lease in `ends` and frees its slot. A lease the instance
  * already released (closed: DETACHED) or lost at stop is freed by the same
- * finish, without an event. */
-static void end_leases_locked(const rep4_lease_end_t *ends, uint32_t count)
+ * finish, without an event. Returns whether the executor needs a wake, which
+ * the caller gives after its unlock (roundie_elf_op_finish_deferred). */
+static bool end_leases_locked(const rep4_lease_end_t *ends, uint32_t count)
 {
+    bool wake = false;
     for (uint32_t i = 0; i < count; i++) {
         rep_power_lease_end_t payload;
         rep4_lease_end_payload(ends[i].index, ends[i].reason, &payload);
         uint32_t token = leases.leases[ends[i].index].token;
-        (void)roundie_elf_op_finish(token, ends[i].status, 0, &payload, sizeof(payload));
+        if (roundie_elf_op_finish_deferred(token, ends[i].status, 0, &payload, sizeof(payload)) == REP_OK) {
+            wake = true;
+        }
         rep4_lease_clear(&leases, ends[i].index);
     }
+    return wake;
 }
 
 /* Under power_lock: frees the leases whose handle the application closed
  * (the operation is no longer RUNNING), so a renewal of a closed handle is
  * stale and a new acquisition is not refused as BUSY. */
-static void reap_released_locked(void)
+static bool reap_released_locked(void)
 {
+    bool wake = false;
     for (uint32_t i = 0; i < REP4_LEASE_KINDS; i++) {
         uint32_t token = leases.leases[i].token;
         if (token != 0 && !roundie_elf_op_running(token)) {
             rep4_lease_end_t released = {i, REP_ERR_CANCELLED, REP_POWER_LEASE_STOPPED};
-            end_leases_locked(&released, 1);
+            if (end_leases_locked(&released, 1)) {
+                wake = true;
+            }
         }
     }
+    return wake;
 }
 
 void roundie_elf_power4_begin(uint32_t instance)
@@ -71,8 +80,11 @@ void roundie_elf_power4_end(uint16_t reason)
     int32_t status = reason == REP_POWER_LEASE_STOPPED ? REP_ERR_STOPPING : REP_ERR_UNAVAILABLE;
     roundie_lock(&power_lock);
     uint32_t count = rep4_lease_all(&leases, status, reason, ends);
-    end_leases_locked(ends, count);
+    bool wake = end_leases_locked(ends, count);
     roundie_unlock(&power_lock);
+    if (wake) {
+        roundie_elf_wake();
+    }
 }
 
 void roundie_elf_power4_poll(int64_t now_us, uint8_t user_brightness, roundie_elf_power_effects_t *out)
@@ -80,14 +92,21 @@ void roundie_elf_power4_poll(int64_t now_us, uint8_t user_brightness, roundie_el
     rep4_lease_end_t ends[REP4_LEASE_KINDS];
     roundie_lock(&power_lock);
     uint32_t count = rep4_lease_user_brightness(&leases, user_brightness, ends);
-    end_leases_locked(ends, count);
-    reap_released_locked();
+    bool wake = end_leases_locked(ends, count);
+    if (reap_released_locked()) {
+        wake = true;
+    }
     uint32_t flags = battery_flags_locked();
     count = rep4_lease_due(&leases, now_us, flags, ends);
-    end_leases_locked(ends, count);
+    if (end_leases_locked(ends, count)) {
+        wake = true;
+    }
     rep4_lease_effects_t effects;
     rep4_lease_effects(&leases, flags, user_brightness, &effects);
     roundie_unlock(&power_lock);
+    if (wake) {
+        roundie_elf_wake();
+    }
     out->keep_on = effects.keep_on;
     out->brightness_set = effects.brightness_set;
     out->brightness = effects.brightness;
@@ -102,23 +121,30 @@ void roundie_elf_power4_user(int64_t now_us, uint32_t actions)
     if ((actions & ROUNDIE_ELF_USER_SCREEN_OFF) != 0) {
         count = rep4_lease_user(&leases, 1U << REP_POWER_LEASE_KEEP_SCREEN_ON, ends);
     }
-    end_leases_locked(ends, count);
+    bool wake = end_leases_locked(ends, count);
     roundie_unlock(&power_lock);
+    if (wake) {
+        roundie_elf_wake();
+    }
 }
 
 void roundie_elf_power4_update(const roundie_elf_power_sample_t *sample)
 {
     /* Posted under power_lock, so a subscription's first event (posted under
      * it too) can never overwrite a newer state. Lock order: power_lock, then
-     * the runtime lock. */
+     * the runtime lock. The wake follows the unlock. */
+    bool wake = false;
     roundie_lock(&power_lock);
     bool changed = rep4_power_update(&power_state, sample);
     if (changed && power_state.available) {
         rep_event_v4_t event;
         rep4_power_event(&power_state.reported, (uint64_t)roundie_time_us(), &event);
-        roundie_elf_sub_post(REP_SVC_POWER, REP_POWER_TOPIC_BATTERY, &event);
+        wake = roundie_elf_sub_post_deferred(REP_SVC_POWER, REP_POWER_TOPIC_BATTERY, &event);
     }
     roundie_unlock(&power_lock);
+    if (wake) {
+        roundie_elf_wake();
+    }
 }
 
 static int32_t power_battery(uint32_t instance, rep_power_battery_t *out)
@@ -152,15 +178,19 @@ static int32_t power_subscribe(uint32_t instance, uint32_t topic, uint32_t flags
         return REP_ERR_INVALID;
     }
     rep_handle_t handle = 0;
+    bool wake = false;
     roundie_lock(&power_lock);
     int32_t result = roundie_elf_sub_open(instance, REP_SVC_POWER, (uint16_t)topic, &handle);
     if (result == REP_OK && power_state.available) {
         /* The current state follows at once (header: first event). */
         rep_event_v4_t event;
         rep4_power_event(&power_state.reported, (uint64_t)roundie_time_us(), &event);
-        roundie_elf_sub_post_handle(handle, &event);
+        wake = roundie_elf_sub_post_handle_deferred(handle, &event);
     }
     roundie_unlock(&power_lock);
+    if (wake) {
+        roundie_elf_wake();
+    }
     *out = handle;
     return result;
 }
@@ -176,7 +206,7 @@ static int32_t power_acquire_lease(uint32_t instance, uint32_t kind, uint32_t va
         return result;
     }
     roundie_lock(&power_lock);
-    reap_released_locked();
+    bool wake = reap_released_locked();
     result = rep4_lease_admit(&leases, instance, kind, value, power_features, battery_flags_locked());
     rep_handle_t handle = 0;
     uint32_t token = 0;
@@ -190,11 +220,16 @@ static int32_t power_acquire_lease(uint32_t instance, uint32_t kind, uint32_t va
         if (result == REP_OK) {
             rep4_lease_grant(&leases, instance, kind, value, token, handle, roundie_time_us());
         } else {
-            (void)roundie_elf_op_finish(token, REP_ERR_CANCELLED, 0, NULL, 0);
+            if (roundie_elf_op_finish_deferred(token, REP_ERR_CANCELLED, 0, NULL, 0) == REP_OK) {
+                wake = true;
+            }
             handle = 0;
         }
     }
     roundie_unlock(&power_lock);
+    if (wake) {
+        roundie_elf_wake();
+    }
     *out = handle;
     return result;
 }

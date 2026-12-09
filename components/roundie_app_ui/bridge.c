@@ -712,9 +712,11 @@ void roundie_ui_delivered(uint32_t generation, uint32_t latency_us)
 
 void roundie_ui_gui_bind(void)
 {
+    /* A FreeRTOS call: never inside the critical section. */
+    roundie_thread_t self = roundie_thread_self();
     roundie_lock(&lock);
     if (gui == ROUNDIE_THREAD_NONE) {
-        gui = roundie_thread_self();
+        gui = self;
     }
     roundie_unlock(&lock);
 }

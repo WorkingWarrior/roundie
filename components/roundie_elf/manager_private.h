@@ -84,6 +84,17 @@ int32_t roundie_elf_caller_check(uint32_t instance);
 int32_t roundie_elf_sub_open(uint32_t instance, uint16_t service, uint16_t topic, rep_handle_t *out);
 void roundie_elf_sub_post(uint16_t service, uint16_t topic, const rep_event_v4_t *event);
 void roundie_elf_sub_post_handle(rep_handle_t handle, const rep_event_v4_t *event);
+/* The same posts and roundie_elf_op_finish() without waking the executor,
+ * for a caller inside its own critical section: a FreeRTOS call (the wake is
+ * a semaphore give) must not be made in one (ESP-IDF freertos_idf.rst). Each
+ * returns whether the executor needs a wake (true; for finish, REP_OK); the
+ * caller then calls roundie_elf_wake() after its unlock. Posting under the
+ * caller's lock keeps its ordering (lock order: the service's lock, then the
+ * runtime lock). */
+bool roundie_elf_sub_post_deferred(uint16_t service, uint16_t topic, const rep_event_v4_t *event);
+bool roundie_elf_sub_post_handle_deferred(rep_handle_t handle, const rep_event_v4_t *event);
+int32_t roundie_elf_op_finish_deferred(uint32_t token, int32_t result, uint32_t revision, const void *payload,
+                                       uint32_t length);
 /* Open subscriptions of service and topic (any task). */
 uint32_t roundie_elf_sub_count(uint16_t service, uint16_t topic);
 /* An output struct of the calling instance: aligned, writable, its first word

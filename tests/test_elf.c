@@ -1057,6 +1057,7 @@ static uint32_t motion_demand_calls;
 
 static void motion_demand_changed(void)
 {
+    assert(mock_critical_depth == 0); /* it notifies the sampler task */
     motion_demand_calls++;
 }
 
@@ -1767,6 +1768,7 @@ SemaphoreHandle_t xSemaphoreCreateBinary(void) { return (void *)5; }
 int xSemaphoreGive(SemaphoreHandle_t semaphore)
 {
     assert(semaphore == (void *)5);
+    assert(mock_critical_depth == 0); /* never from inside a critical section */
     wake_gives++;
     return 1;
 }

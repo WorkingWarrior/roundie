@@ -8,5 +8,9 @@
 typedef pthread_mutex_t portMUX_TYPE;
 typedef unsigned TickType_t;
 #define portMUX_INITIALIZER_UNLOCKED PTHREAD_MUTEX_INITIALIZER
-#define portENTER_CRITICAL(lock) pthread_mutex_lock(lock)
-#define portEXIT_CRITICAL(lock) pthread_mutex_unlock(lock)
+/* Critical sections held by this thread: no FreeRTOS call may be made in one
+ * (ESP-IDF freertos_idf.rst), and the mocks of such calls assert it is zero.
+ * Weak, so every translation unit shares the one counter. */
+__attribute__((weak)) _Thread_local unsigned mock_critical_depth;
+#define portENTER_CRITICAL(lock) (pthread_mutex_lock(lock), mock_critical_depth++)
+#define portEXIT_CRITICAL(lock) (mock_critical_depth--, pthread_mutex_unlock(lock))

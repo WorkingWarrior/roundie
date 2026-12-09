@@ -368,8 +368,10 @@ void roundie_launcher_poll(bool allowed, bool transfer_busy)
     roundie_ui_status(&ui);
     bool busy = roundie_elf_busy();
     int64_t now = roundie_time_us();
+    /* A FreeRTOS call (it scans the stack): never inside the critical section. */
+    uint32_t stack_min = roundie_thread_stack_unused();
     roundie_lock(&lock);
-    status.stack_min = roundie_thread_stack_unused();
+    status.stack_min = stack_min;
     bool ready = gui_ready;
     bool refresh = refresh_pending || status.state == ROUNDIE_NAV_WAITING;
     bool home_scan = face_home && home_scan_due && !snapshot_valid && status.state == ROUNDIE_NAV_HOME;

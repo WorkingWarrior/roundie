@@ -18,6 +18,7 @@
 #include "rep/rep4.h"
 #include "rep4_core.h"
 #include "rep4_struct.h"
+#include "roundie_trace.h"
 #include "log_ring.h"
 #include "roundie_elf_manifest.h"
 
@@ -1126,22 +1127,32 @@ int32_t roundie_elf_sub_open(uint32_t instance, uint16_t service, uint16_t topic
     return result;
 }
 
-void roundie_elf_sub_post(uint16_t service, uint16_t topic, const rep_event_v4_t *event)
+bool roundie_elf_sub_post_deferred(uint16_t service, uint16_t topic, const rep_event_v4_t *event)
 {
     roundie_lock(&lock);
     uint32_t posted = rep4_core_sub_post(&core4, service, topic, event);
     roundie_unlock(&lock);
-    if (posted != 0) {
+    return posted != 0;
+}
+
+void roundie_elf_sub_post(uint16_t service, uint16_t topic, const rep_event_v4_t *event)
+{
+    if (roundie_elf_sub_post_deferred(service, topic, event)) {
         roundie_elf_wake();
     }
 }
 
-void roundie_elf_sub_post_handle(rep_handle_t handle, const rep_event_v4_t *event)
+bool roundie_elf_sub_post_handle_deferred(rep_handle_t handle, const rep_event_v4_t *event)
 {
     roundie_lock(&lock);
     int32_t result = rep4_core_sub_post_handle(&core4, handle, event);
     roundie_unlock(&lock);
-    if (result == REP_OK) {
+    return result == REP_OK;
+}
+
+void roundie_elf_sub_post_handle(rep_handle_t handle, const rep_event_v4_t *event)
+{
+    if (roundie_elf_sub_post_handle_deferred(handle, event)) {
         roundie_elf_wake();
     }
 }
@@ -1238,13 +1249,20 @@ bool roundie_elf_op_should_stop(uint32_t token)
     return stop;
 }
 
-int32_t roundie_elf_op_finish(uint32_t token, int32_t result, uint32_t revision, const void *payload,
-                              uint32_t length)
+int32_t roundie_elf_op_finish_deferred(uint32_t token, int32_t result, uint32_t revision, const void *payload,
+                                       uint32_t length)
 {
     int64_t now = roundie_time_us();
     roundie_lock(&lock);
     int32_t finished = rep4_core_op_finish(&core4, token, result, revision, payload, length, now);
     roundie_unlock(&lock);
+    return finished;
+}
+
+int32_t roundie_elf_op_finish(uint32_t token, int32_t result, uint32_t revision, const void *payload,
+                              uint32_t length)
+{
+    int32_t finished = roundie_elf_op_finish_deferred(token, result, revision, payload, length);
     if (finished == REP_OK) {
         roundie_elf_wake();
     }
@@ -1902,7 +1920,9 @@ static uint32_t step4(int64_t now_us)
         roundie_unlock(&lock);
         callback_stack_top = (uintptr_t)__builtin_frame_address(0);
         callback_state(true);
+        ROUNDIE_TRACE_BEGIN(ROUNDIE_TRACE_CALLBACK);
         int32_t result = lifecycle4.on_event(&context, &event);
+        ROUNDIE_TRACE_END(ROUNDIE_TRACE_CALLBACK);
         callback_finished(started);
         callback_stack_top = 0;
         status.events_delivered++;

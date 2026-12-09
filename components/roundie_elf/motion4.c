@@ -9,6 +9,7 @@
 #include "manager_private.h"
 #include "motion4_state.h"
 #include "rep4_struct.h"
+#include "roundie_trace.h"
 
 #define MOTION_TOPIC 1U
 
@@ -53,22 +54,33 @@ uint32_t roundie_elf_motion4_demand(uint32_t *period_us)
 
 void roundie_elf_motion4_update(const roundie_elf_motion_sample_t *sample)
 {
+    /* The wake (a semaphore give) follows the unlock: no FreeRTOS call in a
+     * critical section (ESP-IDF freertos_idf.rst). */
     rep_event_v4_t event;
+    bool wake = false;
+    ROUNDIE_TRACE_BEGIN(ROUNDIE_TRACE_MOTION_LOCK);
     roundie_lock(&motion_lock);
     if (rep4_motion_sample(&motion, sample, &event)) {
-        roundie_elf_sub_post(REP_SVC_MOTION, MOTION_TOPIC, &event);
+        wake = roundie_elf_sub_post_deferred(REP_SVC_MOTION, MOTION_TOPIC, &event);
     }
     roundie_unlock(&motion_lock);
+    ROUNDIE_TRACE_END(ROUNDIE_TRACE_MOTION_LOCK);
+    if (wake) {
+        roundie_elf_wake();
+    }
 }
 
 void roundie_elf_motion4_pause(bool paused)
 {
+    /* demand_changed notifies the sampler task: after the unlock, like every
+     * FreeRTOS call. The sampler rereads the demand under motion_lock. */
     roundie_lock(&motion_lock);
     rep4_motion_pause(&motion, paused);
-    if (!paused && motion.held && demand_changed != NULL) {
+    bool notify = !paused && motion.held && demand_changed != NULL;
+    roundie_unlock(&motion_lock);
+    if (notify) {
         demand_changed();
     }
-    roundie_unlock(&motion_lock);
 }
 
 static int32_t motion_describe(uint32_t instance, rep_motion_info_t *out)
@@ -99,11 +111,11 @@ static int32_t motion_subscribe(uint32_t instance, uint32_t sensors, uint32_t pe
     }
     if (result == REP_OK) {
         rep4_motion_hold(&motion, instance, handle, sensors, granted);
-        if (demand_changed != NULL) {
-            demand_changed();
-        }
     }
     roundie_unlock(&motion_lock);
+    if (result == REP_OK && demand_changed != NULL) {
+        demand_changed();
+    }
     *out = handle;
     return result;
 }

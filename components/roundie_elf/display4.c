@@ -36,15 +36,19 @@ void roundie_elf_display4_set(bool on, uint8_t brightness, bool kept_on, bool le
     }
     /* Posted under display_lock, so a subscription's first event (posted
      * under it too) never overwrites a newer state. Lock order: display_lock,
-     * then the runtime lock. */
+     * then the runtime lock. The wake follows the unlock. */
+    bool wake = false;
     roundie_lock(&display_lock);
     int64_t now = roundie_time_us();
     if (rep4_display_set(&display_state, on ? REP_DISPLAY_ON : REP_DISPLAY_OFF, brightness, flags, now)) {
         rep_event_v4_t event;
         rep4_display_event(&display_state.state, (uint64_t)now, &event);
-        roundie_elf_sub_post(REP_SVC_DISPLAY, REP_DISPLAY_TOPIC_STATE, &event);
+        wake = roundie_elf_sub_post_deferred(REP_SVC_DISPLAY, REP_DISPLAY_TOPIC_STATE, &event);
     }
     roundie_unlock(&display_lock);
+    if (wake) {
+        roundie_elf_wake();
+    }
 }
 
 static int32_t display_describe(uint32_t instance, rep_display_info_t *out)
@@ -87,14 +91,18 @@ static int32_t display_subscribe(uint32_t instance, uint32_t topic, uint32_t fla
         return REP_ERR_INVALID;
     }
     rep_handle_t handle = 0;
+    bool wake = false;
     roundie_lock(&display_lock);
     int32_t result = roundie_elf_sub_open(instance, REP_SVC_DISPLAY, (uint16_t)topic, &handle);
     if (result == REP_OK && display_state.known) {
         rep_event_v4_t event;
         rep4_display_event(&display_state.state, (uint64_t)roundie_time_us(), &event);
-        roundie_elf_sub_post_handle(handle, &event);
+        wake = roundie_elf_sub_post_handle_deferred(handle, &event);
     }
     roundie_unlock(&display_lock);
+    if (wake) {
+        roundie_elf_wake();
+    }
     *out = handle;
     return result;
 }
