@@ -10,6 +10,10 @@
  * docs/hardware-audit-1.75c.md. */
 #define ROUNDIE_BOARD_CAPABILITIES \
     (ROUNDIE_BOARD_CAP_TOUCH | ROUNDIE_BOARD_CAP_SPEAKER | ROUNDIE_BOARD_CAP_ROUND_DISPLAY)
+/* AXP2101: voltage, an uncalibrated percent, VBUS good and charge state. */
+#define ROUNDIE_BOARD_BATTERY_SENSES \
+    (ROUNDIE_BOARD_BATTERY_VOLTAGE | ROUNDIE_BOARD_BATTERY_PERCENT | ROUNDIE_BOARD_BATTERY_EXTERNAL_POWER | \
+     ROUNDIE_BOARD_BATTERY_CHARGE_DONE)
 
 /* CO5300, 466 x 466 RGB565 AMOLED, round glass. The 360 x 360 UI canvas is
  * upscaled (docs/display-rendering.md, "Scaled panels"). */

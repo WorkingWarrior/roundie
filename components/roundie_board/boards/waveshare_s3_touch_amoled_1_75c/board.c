@@ -777,6 +777,8 @@ void roundie_board_battery_read(roundie_board_t *board,
         return;
     }
     sample->battery_flags = (uint16_t)((status[0] << 8) | status[1]);
+    sample->external_power_valid = true;
+    sample->external_power = board_pmic_vbus_good(status);
     sample->battery_present = board_pmic_battery_present(status);
     if (!sample->battery_present) {
         sample->state = ROUNDIE_SENSOR_BATTERY_ABSENT;
@@ -785,6 +787,8 @@ void roundie_board_battery_read(roundie_board_t *board,
     }
     sample->charging = board_pmic_charging(status);
     sample->discharging = board_pmic_discharging(status);
+    sample->charge_done_valid = true;
+    sample->charge_done = board_pmic_charge_done(status);
     sample->state = ROUNDIE_SENSOR_UNCALIBRATED;
     sample->error = ESP_OK;
 

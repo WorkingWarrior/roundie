@@ -32,6 +32,15 @@
 #define ROUNDIE_BOARD_CAP_ROUND_DISPLAY (1U << 2) /* circular glass: the round UI needs it */
 #define ROUNDIE_BOARD_CAP_RTC (1U << 3)           /* battery-backed RTC behind roundie_board_rtc_*() */
 
+/* What the board's battery reading can contain (ROUNDIE_BOARD_BATTERY_SENSES);
+ * whether a value is valid now is in each sample. */
+#define ROUNDIE_BOARD_BATTERY_VOLTAGE (1U << 0)
+#define ROUNDIE_BOARD_BATTERY_PERCENT (1U << 1)
+#define ROUNDIE_BOARD_BATTERY_CURRENT (1U << 2)
+#define ROUNDIE_BOARD_BATTERY_TEMPERATURE (1U << 3)
+#define ROUNDIE_BOARD_BATTERY_EXTERNAL_POWER (1U << 4) /* external_power_valid is set */
+#define ROUNDIE_BOARD_BATTERY_CHARGE_DONE (1U << 5)    /* charge_done_valid is set */
+
 #include "roundie_board_config.h"
 
 typedef struct roundie_board roundie_board_t;
@@ -64,7 +73,12 @@ typedef struct {
  *   soc_valid            soc_percent was read and is 0..100; under
  *                        UNCALIBRATED it is the chip's uncalibrated estimate
  *   charging             the chip reports the battery being charged now; not
- *                        set while idle or charge-complete */
+ *                        set while idle or charge-complete
+ *   external_power       USB power is present; valid only with
+ *                        external_power_valid, on boards that sense it
+ *                        (1.75C AXP2101 VBUS good; the 1.85B has no sense)
+ *   charge_done          the charger reports charge complete; valid only with
+ *                        charge_done_valid (1.75C AXP2101 charge state) */
 typedef struct {
     roundie_sensor_state_t state;
     esp_err_t error;
@@ -92,6 +106,10 @@ typedef struct {
     bool charging;
     bool discharging;
     bool sleeping;
+    bool external_power_valid;
+    bool external_power;
+    bool charge_done_valid;
+    bool charge_done;
 } roundie_battery_sample_t;
 
 typedef struct {
