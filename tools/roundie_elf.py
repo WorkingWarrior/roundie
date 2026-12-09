@@ -80,7 +80,8 @@ def parse_reply(line, request_id):
                     "alloc_peak", "calls", "load_us", "execute_us", "unload_us"):
             if type(status[key]) is not int or not 0 <= status[key] <= 0xffffffff:
                 raise ValueError(key)
-        if not 0 <= status["received"] <= status["total"] <= MAX_FILE or status["state"] > 11:
+        # 12: UNLOAD_BLOCKED (docs/device-services.md section 8.4 step 6).
+        if not 0 <= status["received"] <= status["total"] <= MAX_FILE or status["state"] > 12:
             raise ValueError("progress/state")
         if re.fullmatch(r"[0-9a-f]{8}", status["session"]) is None or status["abi"] not in (0, 1, 2, 3, 4) or status["loader"] != "1.3.5":
             raise ValueError("session/ABI/loader")
