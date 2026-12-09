@@ -1,5 +1,5 @@
 /* Layout probe for the public ABI 4 headers (include/rep/rep4.h and
- * rep4_storage.h, rep4_power.h, rep4_display.h). Compiled,
+ * rep4_storage.h, rep4_power.h, rep4_display.h, rep4_motion.h). Compiled,
  * never run: the numbers land in a dedicated section that
  * check_abi4_layout.py extracts with objcopy, so cross toolchains need no
  * target to execute. The manifest macro is expanded too, so its layout is
@@ -8,6 +8,7 @@
 #include "rep/rep4_storage.h"
 #include "rep/rep4_power.h"
 #include "rep/rep4_display.h"
+#include "rep/rep4_motion.h"
 
 #define FIELD(type, member) (uint32_t)offsetof(type, member)
 
@@ -83,4 +84,19 @@ __attribute__((used, section(".rep_layout"))) const uint32_t rep4_layout[] = {
     FIELD(rep_display_state_event_t, flags),
     (uint32_t)sizeof(rep_display_service_v1_t),
     FIELD(rep_display_service_v1_t, subscribe),
+    (uint32_t)sizeof(rep_motion_info_t),
+    FIELD(rep_motion_info_t, period_max_us),
+    FIELD(rep_motion_info_t, accel_range_mg),
+    FIELD(rep_motion_info_t, gyro_range_dps),
+    (uint32_t)sizeof(rep_motion_sample_t),
+    FIELD(rep_motion_sample_t, period_us),
+    FIELD(rep_motion_sample_t, accel_mg),
+    FIELD(rep_motion_sample_t, gyro_ddps),
+    FIELD(rep_motion_sample_t, sampled_us),
+    (uint32_t)sizeof(rep_motion_sample_event_t),
+    FIELD(rep_motion_sample_event_t, gyro_ddps),
+    FIELD(rep_motion_sample_event_t, flags),
+    FIELD(rep_motion_sample_event_t, period_us),
+    (uint32_t)sizeof(rep_motion_service_v1_t),
+    FIELD(rep_motion_service_v1_t, latest),
 };

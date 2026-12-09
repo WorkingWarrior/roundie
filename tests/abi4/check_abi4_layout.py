@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """ABI 4 foundation layout conformance (include/rep/rep4.h, rep4_storage.h, rep4_power.h, rep4_display.h,
+rep4_motion.h,
 docs/device-services.md §4, T1-T3).
 
 Compiles layout_probe.c with every available target toolchain, extracts the
@@ -29,7 +30,8 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 PROBE = os.path.join(HERE, "layout_probe.c")
 INCLUDE = os.path.join(os.path.dirname(os.path.dirname(HERE)), "include")
-HEADERS = [os.path.join(INCLUDE, "rep", name) for name in ("rep4.h", "rep4_storage.h", "rep4_power.h", "rep4_display.h")]
+HEADERS = [os.path.join(INCLUDE, "rep", name) for name in ("rep4.h", "rep4_storage.h", "rep4_power.h", "rep4_display.h",
+                                                                    "rep4_motion.h")]
 ESP_TOOLS = os.path.expanduser("~/.espressif/tools")
 
 FIELDS = [
@@ -57,6 +59,10 @@ FIELDS = [
     "display_state.size", "display_state.state", "display_state.flags", "display_state.changed_us",
     "display_event.size", "display_event.flags",
     "display.size", "display.subscribe",
+    "motion_info.size", "motion_info.period_max_us", "motion_info.accel_range_mg", "motion_info.gyro_range_dps",
+    "motion_sample.size", "motion_sample.period_us", "motion_sample.accel_mg", "motion_sample.gyro_ddps",
+    "motion_sample.sampled_us", "motion_event.size", "motion_event.gyro_ddps", "motion_event.flags",
+    "motion_event.period_us", "motion.size", "motion.latest",
 ]
 # Data-struct fields must agree on every target, except alignment of structs
 # holding uint64_t, which may be 4 on i386 without changing any offset.
@@ -64,7 +70,7 @@ NATIVE = {"magic", "pointer_size", "uint64_align", "event.align",
           "core.size", "core.service_info", "core.handle_status",
           "descriptor.size", "descriptor.on_event", "descriptor.destroy",
           "storage.size", "storage.write", "storage.result", "power.size", "power.subscribe", "power.renew_lease",
-          "display.size", "display.subscribe"}
+          "display.size", "display.subscribe", "motion.size", "motion.latest"}
 EXPECTED_DATA = {
     "service_info.size": 32, "service_info.features": 20,
     "event.size": 64, "event.monotonic_us": 24, "event.data": 40,
@@ -85,6 +91,10 @@ EXPECTED_DATA = {
     "display_info.flags": 20, "display_state.size": 24, "display_state.state": 8,
     "display_state.flags": 11, "display_state.changed_us": 16,
     "display_event.size": 8, "display_event.flags": 3,
+    "motion_info.size": 24, "motion_info.period_max_us": 12, "motion_info.accel_range_mg": 16,
+    "motion_info.gyro_range_dps": 18, "motion_sample.size": 40, "motion_sample.period_us": 12,
+    "motion_sample.accel_mg": 16, "motion_sample.gyro_ddps": 22, "motion_sample.sampled_us": 32,
+    "motion_event.size": 20, "motion_event.gyro_ddps": 6, "motion_event.flags": 12, "motion_event.period_us": 16,
 }
 
 
@@ -105,6 +115,8 @@ def native_expected(pointer_size):
         "power.renew_lease": header + 3 * pointer_size,
         "display.size": header + 3 * pointer_size,
         "display.subscribe": header + 2 * pointer_size,
+        "motion.size": header + 3 * pointer_size,
+        "motion.latest": header + 2 * pointer_size,
     }
 
 

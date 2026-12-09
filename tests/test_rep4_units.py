@@ -1,6 +1,6 @@
 """ABI 4 runtime building blocks as host unit tests under ASan/UBSan
 (docs/device-services.md section 16): handles (T6), struct extension (T4),
-the event dispatcher (T8) and the core v1 state (negotiation, timers,
+the event dispatcher (T8), the service states and the core v1 state (negotiation, timers,
 teardown of handles). Pure logic; the manager wiring is covered by the ELF
 runtime tests."""
 from pathlib import Path
@@ -20,6 +20,8 @@ UNITS = {
     "power": ("tests/test_rep4_power.c", "components/roundie_elf/power4_state.c"),
     "lease": ("tests/test_rep4_lease.c", "components/roundie_elf/power4_lease.c",
               "components/roundie_elf/display4_state.c"),
+    "motion": ("tests/test_rep4_motion.c", "components/roundie_elf/motion4_state.c",
+               "components/roundie_board/qmi8658.c"),
 }
 
 
@@ -31,6 +33,7 @@ class Rep4UnitTests(unittest.TestCase):
                 subprocess.run(["cc", f"-std={standard}", "-O1", "-g", "-Wall", "-Wextra", "-Werror", "-pedantic", "-pthread",
                                 "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
                                 "-I" + str(ROOT / "include"), "-I" + str(ROOT / "components/roundie_elf/include"),
+                                "-I" + str(ROOT / "components/roundie_board/include"),
                                 *(str(ROOT / source) for source in UNITS[name]), "-o", str(output)], check=True)
                 subprocess.run([str(output)], check=True, timeout=60)
 
@@ -54,6 +57,9 @@ class Rep4UnitTests(unittest.TestCase):
 
     def test_lease(self):
         self.run_unit("lease")
+
+    def test_motion(self):
+        self.run_unit("motion")
 
 
 if __name__ == "__main__":

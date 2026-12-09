@@ -13,6 +13,7 @@
 /* Compile actual manager, including private ownership checks, with a mocked
  * IDF/loader backend. No Xtensa code is executed on the host. */
 #include "../components/roundie_elf/manager.c"
+#include "roundie_elf_motion.h"
 #include "../components/roundie_elf/rep4_core.c"
 #include "../components/roundie_elf/rep4_events.c"
 #include "../components/roundie_elf/rep4_handles.c"
@@ -394,6 +395,9 @@ static struct {
     rep_display_info_t display_info;
     rep_display_state_t display_state;
     rep_handle_t display_subs[2];
+    rep_motion_info_t motion_info;
+    rep_motion_sample_t motion_latest;
+    rep_handle_t motion_subs[2];
 } abi4_data;
 
 /* Mode 4 holds the instance from on_start (section 8.4 step 6); modes 4 and
@@ -982,6 +986,99 @@ static int32_t display_event(uint32_t id, const rep_event_v4_t *event)
     return REP_OK;
 }
 
+/* Mode 9: an application of the motion service (section 12.9) that uses
+ * only its table: arguments and limits at start, samples and latest() in
+ * on_event, a close on request, closed subscription at stop. */
+static const rep_motion_service_v1_t *motion_app;
+static rep_event_v4_t motion_events[8];
+static uint32_t motion_event_count;
+static int32_t motion_latest_status;
+static bool motion_close_next; /* close the subscription in the next event */
+static uint32_t motion_demand_calls;
+
+static void motion_demand_changed(void)
+{
+    motion_demand_calls++;
+}
+
+static int32_t motion_start(uint32_t id)
+{
+    const void *table = NULL;
+    abi4_data.info.struct_size = sizeof(abi4_data.info);
+    assert(abi4_core->service_info(id, REP_SVC_MOTION, &abi4_data.info) == REP_OK);
+    assert(abi4_data.info.state == REP_SVC_PRESENT && abi4_data.info.major_max == 1);
+    assert(abi4_data.info.features[0] == (REP_MOTION_F_ACCEL | REP_MOTION_F_GYRO));
+    assert(abi4_core->service_get(id, REP_SVC_MOTION, 1, 1, &table) == REP_ERR_UNSUPPORTED);
+    assert(abi4_core->service_get(id, REP_SVC_MOTION, 1, 0, &table) == REP_OK && table != NULL);
+    motion_app = table;
+    const rep_motion_service_v1_t *m = motion_app;
+    assert(m->header.service == REP_SVC_MOTION && m->header.major == 1 && m->header.minor == 0);
+    assert(m->header.struct_size == sizeof(*m));
+    rep_motion_info_t *info = &abi4_data.motion_info;
+    memset(info, 0xA5, sizeof(*info));
+    info->struct_size = sizeof(*info);
+    assert(m->describe(id, info) == REP_OK);
+    assert(info->sensors == (REP_MOTION_SENSOR_ACCEL | REP_MOTION_SENSOR_GYRO));
+    assert(info->period_min_us == 20000 && info->period_max_us == 1000000);
+    assert(info->accel_range_mg == 8000 && info->gyro_range_dps == 512 && info->reserved == 0);
+    assert(m->describe(id + 1, info) == REP_ERR_INVALID);
+    assert(m->describe(id, NULL) == REP_ERR_INVALID);
+    info->struct_size = 8;
+    assert(m->describe(id, info) == REP_ERR_INVALID);
+    rep_motion_sample_t *latest = &abi4_data.motion_latest;
+    memset(latest, 0xA5, sizeof(*latest));
+    latest->struct_size = sizeof(*latest);
+    assert(m->latest(id, latest) == REP_ERR_UNAVAILABLE);
+    assert(latest->struct_size == sizeof(*latest) && latest->flags == 0 && latest->sequence == 0);
+    assert(latest->sampled_us == 0 && latest->reserved == 0);
+    assert(m->latest(id + 1, latest) == REP_ERR_INVALID);
+    rep_handle_t *subs = abi4_data.motion_subs;
+    subs[0] = 9;
+    assert(m->subscribe(id, 0, 100000, &subs[0]) == REP_ERR_INVALID && subs[0] == 0);
+    assert(m->subscribe(id, 4, 100000, &subs[0]) == REP_ERR_INVALID && subs[0] == 0);
+    assert(m->subscribe(id, REP_MOTION_SENSOR_ACCEL, 0, &subs[0]) == REP_ERR_INVALID);
+    assert(m->subscribe(id, REP_MOTION_SENSOR_ACCEL, 100000, NULL) == REP_ERR_INVALID);
+    assert(m->subscribe(id + 1, REP_MOTION_SENSOR_ACCEL, 100000, &subs[0]) == REP_ERR_INVALID);
+    assert(m->subscribe(id, REP_MOTION_SENSOR_ACCEL, 100000, (rep_handle_t *)(void *)((char *)abi4_data.words + 2)) ==
+           REP_ERR_INVALID);
+    assert(roundie_elf_sub_count(REP_SVC_MOTION, 1) == 0);
+    uint32_t period = 1;
+    assert(roundie_elf_motion4_demand(&period) == 0 && period == 0);
+    uint32_t calls = motion_demand_calls;
+    /* Below the minimum: granted the minimum; the sampler is told. */
+    assert(m->subscribe(id, REP_MOTION_SENSOR_ACCEL, 1, &subs[0]) == REP_OK && subs[0] != 0);
+    assert(motion_demand_calls == calls + 1);
+    assert(roundie_elf_motion4_demand(&period) == REP_MOTION_SENSOR_ACCEL && period == 20000);
+    subs[1] = 9;
+    assert(m->subscribe(id, REP_MOTION_SENSOR_GYRO, 100000, &subs[1]) == REP_ERR_BUSY && subs[1] == 0);
+    assert(motion_demand_calls == calls + 1);
+    return REP_OK;
+}
+
+static int32_t motion_event(uint32_t id, const rep_event_v4_t *event)
+{
+    if (event->service != REP_SVC_MOTION) {
+        return REP_OK;
+    }
+    assert(event->kind == REP_MOTION_EVENT_SAMPLE && event->handle == abi4_data.motion_subs[0]);
+    assert(event->payload_length == sizeof(rep_motion_sample_event_t));
+    assert(motion_event_count < 8U);
+    motion_events[motion_event_count] = *event;
+    motion_event_count++;
+    abi4_data.motion_latest.struct_size = sizeof(abi4_data.motion_latest);
+    motion_latest_status = motion_app->latest(id, &abi4_data.motion_latest);
+    if (motion_close_next) {
+        motion_close_next = false;
+        assert(abi4_core->handle_close(id, abi4_data.motion_subs[0]) == REP_OK);
+        abi4_data.motion_latest.struct_size = sizeof(abi4_data.motion_latest);
+        assert(motion_app->latest(id, &abi4_data.motion_latest) == REP_ERR_UNAVAILABLE);
+        /* The slot is free again for this instance. */
+        assert(motion_app->subscribe(id, REP_MOTION_SENSOR_ACCEL | REP_MOTION_SENSOR_GYRO, 50000,
+                                     &abi4_data.motion_subs[0]) == REP_OK);
+    }
+    return REP_OK;
+}
+
 static int32_t abi4_init(const rep_context_v4_t *context)
 {
     const rep_core_v1_t *core = abi4_core;
@@ -1083,6 +1180,9 @@ static int32_t abi4_start(const rep_context_v4_t *context)
     if (abi4_mode == 8) {
         return display_start(id);
     }
+    if (abi4_mode == 9) {
+        return motion_start(id);
+    }
     if (abi4_mode == 4 || abi4_mode == 5) {
         for (uint32_t i = 0; i < ABI4_OPS; i++) {
             assert(roundie_elf_op_submit(id, ABI4_TEST_SERVICE, &abi4_data.ops[i], &abi4_data.tokens[i]) == REP_OK);
@@ -1146,6 +1246,9 @@ static int32_t abi4_event(const rep_context_v4_t *context, const rep_event_v4_t 
     if (abi4_mode == 8) {
         return display_event(context->instance, event);
     }
+    if (abi4_mode == 9) {
+        return motion_event(context->instance, event);
+    }
     if (abi4_mode == 4 || abi4_mode == 5) {
         assert(event->kind == REP_EVENT_COMPLETED && event->service == ABI4_TEST_SERVICE);
         uint32_t token = 0;
@@ -1205,6 +1308,18 @@ static int32_t abi4_stop(const rep_context_v4_t *context)
     abi4_calls[5]++;
     if (abi4_mode == 6) {
         storage_teardown(id, false);
+        return REP_OK;
+    }
+    if (abi4_mode == 9) {
+        abi4_data.handle.struct_size = sizeof(abi4_data.handle);
+        assert(core->handle_status(id, abi4_data.motion_subs[0], &abi4_data.handle) == REP_OK);
+        assert(abi4_data.handle.state == REP_HANDLE_CLOSED && abi4_data.handle.final_status == REP_ERR_STOPPING);
+        assert(motion_app->subscribe(id, REP_MOTION_SENSOR_ACCEL, 100000, &abi4_data.motion_subs[1]) ==
+               REP_ERR_STOPPING);
+        assert(abi4_data.motion_subs[1] == 0);
+        assert(roundie_elf_sub_count(REP_SVC_MOTION, 1) == 0);
+        abi4_data.motion_latest.struct_size = sizeof(abi4_data.motion_latest);
+        motion_latest_status = motion_app->latest(id, &abi4_data.motion_latest);
         return REP_OK;
     }
     if (abi4_mode == 8) {
@@ -2658,6 +2773,7 @@ static void power_drive(void)
 
 static void abi4_lease_tests(const unsigned char *declared);
 static void abi4_display_tests(void);
+static void abi4_motion_tests(void);
 
 /* Section 12.10 through the manager: declaration, arguments, first event,
  * coalescing, dead band, close, late subscription, suspend, stop, limits. */
@@ -2801,6 +2917,7 @@ static void abi4_power_tests(void)
     abi4_lease_tests(declared);
     free(declared);
     abi4_display_tests();
+    abi4_motion_tests();
 }
 
 /* The timer fires and on_event runs the action. */
@@ -3044,6 +3161,140 @@ static void abi4_display_tests(void)
     abi4_unloaded(generation);
     free(declared);
     puts("ABI4 display: geometry, state, events, coalescing, suspend, stop PASS; host only");
+}
+
+static roundie_elf_motion_sample_t motion_sample(int16_t z, int64_t when)
+{
+    roundie_elf_motion_sample_t sample;
+    memset(&sample, 0, sizeof(sample));
+    sample.accel_valid = true;
+    sample.gyro_valid = true;
+    sample.accel_mg[0] = 3;
+    sample.accel_mg[1] = -4;
+    sample.accel_mg[2] = z;
+    sample.gyro_ddps[0] = 11;
+    sample.gyro_ddps[1] = -12;
+    sample.gyro_ddps[2] = 13;
+    sample.sampled_us = when;
+    return sample;
+}
+
+static rep_motion_sample_event_t motion_payload(uint32_t index)
+{
+    rep_motion_sample_event_t payload;
+    assert(index < motion_event_count);
+    memcpy(&payload, motion_events[index].data, sizeof(payload));
+    return payload;
+}
+
+/* Section 12.9 through the manager: declaration, arguments, demand, samples,
+ * coalescing, suspend and gap, close and reuse, stop. */
+static void abi4_motion_tests(void)
+{
+    unsigned char *declared = malloc(fixture_size);
+    assert(declared != NULL);
+    memcpy(declared, fixture, fixture_size);
+    roundie_elf_info_t info;
+    char error[ROUNDIE_ELF_ERROR_SIZE];
+    assert(roundie_elf_validate(declared, fixture_size, &info, error));
+    size_t offset = info.manifest_offset + sizeof(rep4_manifest_header_t) + sizeof(rep4_service_decl_t);
+    rep4_service_decl_t declaration;
+    memcpy(&declaration, declared + offset, sizeof(declaration));
+    assert(declaration.service == REP_SVC_TIME);
+    declaration.service = REP_SVC_MOTION;
+    memcpy(declared + offset, &declaration, sizeof(declaration));
+
+    /* No subscriber: a reading goes nowhere. */
+    roundie_elf_motion_sample_t sample = motion_sample(1000, 500);
+    roundie_elf_motion4_update(&sample);
+    motion_event_count = 0;
+    abi4_load(9, declared, fixture_size);
+    uint32_t generation = status.instance;
+    assert(status.state == ROUNDIE_ELF_RUNNING);
+    power_drive();
+    assert(motion_event_count == 0);
+
+    /* A reading reaches the subscription with the granted sensor only. */
+    sample = motion_sample(1000, 1000);
+    roundie_elf_motion4_update(&sample);
+    power_drive();
+    assert(motion_event_count == 1 && motion_latest_status == REP_OK);
+    rep_motion_sample_event_t payload = motion_payload(0);
+    assert(payload.flags == REP_MOTION_ACCEL_VALID && payload.period_us == 20000);
+    assert(payload.accel_mg[0] == 3 && payload.accel_mg[1] == -4 && payload.accel_mg[2] == 1000);
+    assert(payload.gyro_ddps[0] == 0 && payload.gyro_ddps[1] == 0 && payload.gyro_ddps[2] == 0);
+    assert(motion_events[0].monotonic_us == 1000 && (motion_events[0].flags & REP_EVENT_F_COALESCED) == 0);
+    uint32_t revision = motion_events[0].revision;
+    assert(abi4_data.motion_latest.sequence == revision && abi4_data.motion_latest.sampled_us == 1000);
+    assert(abi4_data.motion_latest.flags == REP_MOTION_ACCEL_VALID && abi4_data.motion_latest.period_us == 20000);
+    /* An invalid reading is no sample. */
+    sample.accel_valid = false;
+    roundie_elf_motion4_update(&sample);
+    power_drive();
+    assert(motion_event_count == 1);
+
+    /* Two readings before a step: one coalesced event, the latest. */
+    sample = motion_sample(990, 2000);
+    roundie_elf_motion4_update(&sample);
+    sample = motion_sample(980, 3000);
+    roundie_elf_motion4_update(&sample);
+    power_drive();
+    assert(motion_event_count == 2 && (motion_events[1].flags & REP_EVENT_F_COALESCED) != 0);
+    assert(motion_payload(1).accel_mg[2] == 980 && motion_events[1].revision == revision + 2);
+    assert(motion_events[1].monotonic_us == 3000);
+
+    /* Suspended: no demand, readings dropped; resume tells the sampler, and
+     * the first new sample carries F_GAP. */
+    uint32_t period = 0;
+    control_step(ROUNDIE_ELF_SUSPEND);
+    assert(roundie_elf_motion4_demand(&period) == 0 && period == 0);
+    sample = motion_sample(970, 4000);
+    roundie_elf_motion4_update(&sample);
+    power_drive();
+    assert(motion_event_count == 2);
+    uint32_t calls = motion_demand_calls;
+    control_step(ROUNDIE_ELF_RESUME);
+    assert(motion_demand_calls == calls + 1);
+    assert(roundie_elf_motion4_demand(&period) == REP_MOTION_SENSOR_ACCEL && period == 20000);
+    power_drive();
+    assert(motion_event_count == 2);
+    sample = motion_sample(960, 5000);
+    roundie_elf_motion4_update(&sample);
+    power_drive();
+    assert(motion_event_count == 3 && (motion_events[2].flags & REP_EVENT_F_GAP) != 0);
+    assert(motion_payload(2).accel_mg[2] == 960);
+    sample = motion_sample(950, 6000);
+    roundie_elf_motion4_update(&sample);
+    power_drive();
+    assert(motion_event_count == 4 && (motion_events[3].flags & REP_EVENT_F_GAP) == 0);
+
+    /* Close in the callback, then a new subscription with both sensors. */
+    motion_close_next = true;
+    sample = motion_sample(940, 7000);
+    roundie_elf_motion4_update(&sample);
+    power_drive();
+    assert(motion_event_count == 5);
+    assert(roundie_elf_motion4_demand(&period) == (REP_MOTION_SENSOR_ACCEL | REP_MOTION_SENSOR_GYRO));
+    assert(period == 50000);
+    sample = motion_sample(930, 8000);
+    roundie_elf_motion4_update(&sample);
+    power_drive();
+    assert(motion_event_count == 6 && motion_events[5].handle == abi4_data.motion_subs[0]);
+    payload = motion_payload(5);
+    assert(payload.flags == (REP_MOTION_ACCEL_VALID | REP_MOTION_GYRO_VALID) && payload.period_us == 50000);
+    assert(payload.gyro_ddps[0] == 11 && payload.gyro_ddps[1] == -12 && payload.gyro_ddps[2] == 13);
+
+    /* Stop: on_stop sees it closed; the sensor is no longer wanted. */
+    control_step(ROUNDIE_ELF_UNLOAD);
+    assert(motion_latest_status == REP_ERR_UNAVAILABLE);
+    abi4_unloaded(generation);
+    assert(roundie_elf_motion4_demand(&period) == 0 && period == 0);
+    sample = motion_sample(920, 9000);
+    roundie_elf_motion4_update(&sample);
+    power_drive();
+    assert(motion_event_count == 6);
+    free(declared);
+    puts("ABI4 motion: arguments, demand, samples, coalescing, suspend gap, close, stop PASS; host only");
 }
 
 static void abi4_storage_tests(void)
@@ -3452,6 +3703,10 @@ int main(int argc, char **argv)
     roundie_elf_power4_configure(REP_POWER_F_BATTERY); /* once only */
     const roundie_elf_display_config_t display = {360, 360, true, false, true};
     roundie_elf_display4_configure(&display);
+    const roundie_elf_motion_config_t motion = {REP_MOTION_SENSOR_ACCEL | REP_MOTION_SENSOR_GYRO, 20000, 1000000,
+                                                8000, 512, motion_demand_changed};
+    roundie_elf_motion4_configure(&motion);
+    roundie_elf_motion4_configure(&motion); /* once only */
     assert(!roundie_elf_prepare()); /* Default denied: Safe Mode/pending boot. */
     roundie_elf_set_allowed(true);
     roundie_elf_bind_executor((void *)1);
