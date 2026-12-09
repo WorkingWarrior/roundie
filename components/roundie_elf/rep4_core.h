@@ -120,6 +120,10 @@ void rep4_core_init(rep4_core_t *core, const rep4_service_t *services, uint32_t 
  * implemented but UNAVAILABLE does not fail the launch. */
 int32_t rep4_core_check_manifest(const rep4_core_t *core, const roundie_elf_manifest_t *manifest,
                                  uint32_t *service);
+/* The same check against a service table, with no core state: for package
+ * installation, which does not run on the executor. */
+int32_t rep4_check_services(const rep4_service_t *services, uint32_t service_count,
+                            const roundie_elf_manifest_t *manifest, uint32_t *service);
 
 /* A new instance: phase ACTIVE, no timers, an empty event queue. */
 void rep4_core_begin(rep4_core_t *core, uint32_t instance, const roundie_elf_manifest_t *manifest);

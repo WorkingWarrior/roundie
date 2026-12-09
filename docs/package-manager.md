@@ -32,10 +32,11 @@ with automatic format/grow disabled. Each validated ID owns a directory:
 /storage/packages/<id>/active         sole committed selection
 ```
 
-Limits: 8 application directories, 65760 bytes/package, 160-byte manifest,
+Limits: 8 application directories, 66304 bytes/package (RPK1: 65760; RPK2
+adds at most a 544-byte requirement record), 160-byte manifest,
 one transfer, two artifacts/ID, a 256 KiB free reserve plus 16 KiB filesystem
 metadata allowance at admission/commit. Maximum package byte envelope is
-`8 * 2 * 65760 + 65760 = 1117920` bytes, excluding filesystem metadata and
+`8 * 2 * 66304 + 66304 = 1127168` bytes, excluding filesystem metadata and
 the reserve. This leaves most of the approximately 8.8 MiB filesystem available
 for later work. No complete package cache is retained. Full validation owns
 one at-most-64 KiB ELF input in PSRAM, then frees it or transfers it to the

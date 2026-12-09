@@ -99,14 +99,27 @@ bool roundie_package_decode(const void *prefix, size_t available, size_t total,
     const uint8_t *p = prefix;
     *out = (roundie_package_metadata_t){0};
     const char *reason = "package-header";
-    if (available < ROUNDIE_PACKAGE_PREFIX || total < ROUNDIE_PACKAGE_PREFIX + 52 ||
-        total > ROUNDIE_PACKAGE_MAX || memcmp(p, "RPK1", 4) != 0 ||
-        read16(p + 4) != 1 || read16(p + 6) != ROUNDIE_PACKAGE_HEADER ||
-        read32(p + 8) != total || read32(p + 12) != ROUNDIE_PACKAGE_MANIFEST ||
-        read32(p + 16) != total - ROUNDIE_PACKAGE_PREFIX ||
-        !zero(p + 20, 4) || !zero(p + 56, 8)) {
+    if (available < ROUNDIE_PACKAGE_PREFIX || total < ROUNDIE_PACKAGE_PREFIX + 52 || total > ROUNDIE_PACKAGE_MAX) {
         goto failed;
     }
+    bool rpk1 = memcmp(p, "RPK1", 4) == 0 && read16(p + 4) == 1;
+    bool rpk2 = memcmp(p, "RPK2", 4) == 0 && read16(p + 4) == 2;
+    uint32_t requirements = read32(p + 20);
+    uint32_t elf_size = read32(p + 16);
+    bool requirements_valid = false;
+    if (rpk1) {
+        requirements_valid = requirements == 0;
+    } else if (rpk2) {
+        requirements_valid = requirements >= ROUNDIE_PACKAGE_REQUIREMENTS_MIN &&
+            requirements <= ROUNDIE_PACKAGE_REQUIREMENTS_MAX && requirements % 16U == 0;
+    }
+    if (!requirements_valid || read16(p + 6) != ROUNDIE_PACKAGE_HEADER ||
+        read32(p + 8) != total || read32(p + 12) != ROUNDIE_PACKAGE_MANIFEST ||
+        elf_size < 52 || elf_size > ROUNDIE_ELF_MAX_FILE ||
+        (uint64_t)ROUNDIE_PACKAGE_PREFIX + requirements + elf_size != total || !zero(p + 56, 8)) {
+        goto failed;
+    }
+    out->format = rpk2 ? 2 : 1;
     const uint8_t *manifest = p + ROUNDIE_PACKAGE_HEADER;
     reason = "package-manifest";
     if (!text(manifest, 64, out->id) || !roundie_package_id_valid(out->id) ||
@@ -122,7 +135,9 @@ bool roundie_package_decode(const void *prefix, size_t available, size_t total,
     if (out->abi == 0 || out->api == 0) {
         goto failed;
     }
-    out->elf_size = read32(p + 16);
+    out->elf_size = elf_size;
+    out->requirements_size = requirements;
+    out->elf_offset = ROUNDIE_PACKAGE_PREFIX + requirements;
     memcpy(out->elf_digest, p + 24, 32);
     error[0] = '\0';
     return true;
@@ -133,8 +148,27 @@ failed:
 
 bool roundie_package_compatible(const roundie_package_metadata_t *metadata)
 {
-    return metadata->abi >= 1 && metadata->abi <= 3 && metadata->api == ROUNDIE_PACKAGE_API &&
+    /* ABI 1-3 stay RPK1, byte for byte; ABI 4 needs RPK2 and RPK2 is ABI 4. */
+    bool abi_valid = false;
+    if (metadata->format == 1) {
+        abi_valid = metadata->abi >= 1 && metadata->abi <= 3;
+    } else if (metadata->format == 2) {
+        abi_valid = metadata->abi == 4;
+    }
+    return abi_valid && metadata->api == ROUNDIE_PACKAGE_API &&
         strcmp(metadata->target, ROUNDIE_PACKAGE_TARGET) == 0;
+}
+
+bool roundie_package_requirements_match(const roundie_package_metadata_t *metadata, const uint8_t *record,
+                                        const uint8_t *elf, const roundie_elf_info_t *info)
+{
+    if (metadata->format != 2) {
+        return info->manifest_size == 0;
+    }
+    return info->manifest_size == metadata->requirements_size &&
+        info->manifest_offset <= metadata->elf_size &&
+        metadata->elf_size - info->manifest_offset >= info->manifest_size &&
+        memcmp(record, elf + info->manifest_offset, info->manifest_size) == 0;
 }
 
 int roundie_package_version_compare(const uint16_t left[3], const uint16_t right[3])

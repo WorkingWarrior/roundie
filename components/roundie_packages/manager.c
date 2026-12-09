@@ -10,6 +10,7 @@
 #include <unistd.h>
 #include "psa/crypto.h"
 #include "roundie_bounded_io.h"
+#include "roundie_elf.h"
 
 #ifndef PACKAGES_DIRECTORY
 #define PACKAGES_DIRECTORY "/storage/packages"
@@ -127,7 +128,12 @@ static uint8_t *validate_file(const char *path, const uint8_t digest[32],
         goto done;
     }
     elf = roundie_packages_allocate(metadata->elf_size);
+    /* RPK2: the .rep.abi copy sits between the manifest and the ELF. Only
+     * this task validates packages, so one static buffer is enough. */
+    static uint8_t requirements[ROUNDIE_PACKAGE_REQUIREMENTS_MAX];
     bool valid = elf != NULL && roundie_io_lseek(file, ROUNDIE_PACKAGE_PREFIX, SEEK_SET) == ROUNDIE_PACKAGE_PREFIX &&
+        (metadata->requirements_size == 0 ||
+         roundie_io_read_exact(file, requirements, metadata->requirements_size)) &&
         roundie_io_read_exact(file, elf, metadata->elf_size);
     int closed = roundie_io_close(file);
     uint8_t actual[32];
@@ -144,6 +150,13 @@ static uint8_t *validate_file(const char *path, const uint8_t digest[32],
         valid = false;
     } else if (info.abi_version != metadata->abi) {
         failed(ESP_ERR_INVALID_ARG, "package-ELF-ABI");
+        valid = false;
+    } else if (!roundie_package_requirements_match(metadata, requirements, elf, &info)) {
+        failed(ESP_ERR_INVALID_ARG, "package-requirements");
+        valid = false;
+    } else if (metadata->format == 2 &&
+               !roundie_elf_manifest_supported(requirements, metadata->requirements_size, status.error)) {
+        /* Section 3.5: refused at installation and at every launch alike. */
         valid = false;
     }
     if (!valid) {

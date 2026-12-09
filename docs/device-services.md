@@ -205,6 +205,14 @@ permissions: bitmask (MIC, NETWORK, REMOVABLE_STORAGE)       consent, §7.3
   each requirement is a launch check, not a structural one.
 - Manager refuses transfer when a `requires` entry cannot be met on the
   device; firmware checks again at install and at launch.
+- **RPK2 (IMPLEMENTED, EXPERIMENTAL; host only).** ABI 4 packages carry a
+  byte-for-byte copy of the `.rep.abi` record after the RPK1 manifest
+  (docs/package-format.md). Staging, installation and launch check the copy
+  against the ELF and the REQUIRED declarations against the firmware's service
+  table with the same function the runtime uses at load
+  (`roundie_elf_manifest_supported()`). Pending: Manager's pre-transfer check
+  (needs the device's service list in the protocol) and runtime permission
+  consent (§7.3).
 - `service_get` for a service in neither list returns `REP_ERR_DENIED`
   (`REP_PERM_NOT_DECLARED`). This keeps the declaration honest for
   cooperating applications and lets Manager show what an application uses.
@@ -1270,7 +1278,7 @@ app + EXIT during a request (detached), storage write + USB storage mode
 | F3 | Handle scheme, tombstones and idempotent release (T6) implemented in the runtime | **MET on host**: the manager's core v1 uses the table for timers; stale handles across instances and idempotent close verified through the manager (`tests/test_elf.c`) |
 | F4 | Teardown aligned with §8.4, including UNLOAD_BLOCKED and detached operations (T7) | PARTIAL: the §8.4 order, the operation table with cancel/detach/retire and step 6 (holds, T_ack, UNLOAD_BLOCKED quarantine) are implemented and verified on host (T7). The storage service v1 (§12.12) is the first real service on it, verified on host. Pending: restart scheduling from UNLOAD_BLOCKED, T_ack measured on the board, target runs |
 | F5 | Event classes and dispatcher (T8) implemented: reserved terminal records outside the FIFO, wake-on-post, revoked-not-stale handles; suspend no longer discards completions or terminal notices | PARTIAL: dispatcher implemented and T8 verified on host; revoked-not-stale in the handle table (T6); wired into the manager for core timers and operations; wake-on-post and budgeted batching implemented and verified on host (`tests/test_elf.c`: wakes on completion and control, one step delivering every ready event, batches cut by the budget and by a control request, the executor waiting on the wake signal; `tests/test_rep4_core.c`: timer wait hint; mutation-checked). Pending: throughput, latency and starvation measured on both boards (§9.4), batch budget chosen from them |
-| F6 | RPK2 `requires`/`uses`/`permissions` fields and checks at install and launch | PARTIAL: the launch check of the ELF manifest (REQUIRED services, majors, minors, features, install-time permissions) is implemented and verified on host; the RPK2 install-time fields and checks are not implemented |
+| F6 | RPK2 `requires`/`uses`/`permissions` fields and checks at install and launch | PARTIAL: RPK2 (docs/package-format.md) carries the `.rep.abi` record; staging, installation and launch check it against the ELF and the firmware's services with the same function as the runtime's load check (host: `tests/test_packages.py`, `tests/test_elf.c`; Manager parses RPK2). Pending: Manager's pre-transfer requirement check (protocol), user consent for runtime permissions (§7.3), board runs |
 | F7 | One device run of the EABI gate on both boards with an ABI 4 stopwatch and sound app | PENDING |
 | F8 | Measured values for §9.5 limits on both boards | PENDING (values may change later; only the fields freeze) |
 

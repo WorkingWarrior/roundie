@@ -1141,6 +1141,31 @@ static const rep4_service_t services4[] = {
     {REP_SVC_STORAGE, 1, 0, REP_SVC_PRESENT, 0, 0, 0, {0, 0}, &roundie_elf_storage4_table},
 };
 
+/* Section 3.5: parses a .rep.abi record and checks its REQUIRED declarations
+ * against this firmware's services. Reads only constant tables, so it may run
+ * on any task. */
+static bool manifest_supported(const void *bytes, size_t size, roundie_elf_manifest_t *manifest,
+                               char error[ROUNDIE_ELF_ERROR_SIZE])
+{
+    if (!roundie_elf_manifest_parse(bytes, size, manifest, error)) {
+        return false;
+    }
+    uint32_t failed = 0;
+    int32_t checked = rep4_check_services(services4, sizeof(services4) / sizeof(services4[0]), manifest, &failed);
+    if (checked != REP_OK) {
+        snprintf(error, ROUNDIE_ELF_ERROR_SIZE, "%s:0x%02" PRIx32,
+                 checked == REP_ERR_DENIED ? "manifest-denied" : "manifest-unsupported", failed);
+        return false;
+    }
+    return true;
+}
+
+bool roundie_elf_manifest_supported(const void *bytes, size_t size, char error[ROUNDIE_ELF_ERROR_SIZE])
+{
+    roundie_elf_manifest_t manifest;
+    return manifest_supported(bytes, size, &manifest, error);
+}
+
 /* Once per boot. The seeds are not secret (section 7.1); they only keep
  * handle values from repeating the previous boot's in the common case. */
 static void core4_boot(void)
@@ -1881,19 +1906,12 @@ bool roundie_elf_execute(const uint8_t *bytes, size_t size)
     case 3:
         break;
     case REP4_ABI: {
-        /* Launch check of the manifest's REQUIRED services (section 3.5). */
-        if (!roundie_elf_manifest_parse(bytes + info.manifest_offset, info.manifest_size, &manifest4,
-                                        status.error)) {
+        /* Launch check of the manifest's REQUIRED services (section 3.5);
+         * package installation runs the same check. */
+        if (!manifest_supported(bytes + info.manifest_offset, info.manifest_size, &manifest4, status.error)) {
             goto cleanup;
         }
         core4_boot();
-        uint32_t failed = 0;
-        int32_t checked = rep4_core_check_manifest(&core4, &manifest4, &failed);
-        if (checked != REP_OK) {
-            snprintf(status.error, sizeof(status.error), "%s:0x%02" PRIx32,
-                     checked == REP_ERR_DENIED ? "manifest-denied" : "manifest-unsupported", failed);
-            goto cleanup;
-        }
         break;
     }
     default:

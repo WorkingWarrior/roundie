@@ -125,6 +125,11 @@ bool roundie_elf_app_range(uint32_t instance, const void *pointer, uint32_t byte
  * owner, runs at most one queued operation with bounded VFS calls; true when
  * it ran one (poll again soon). */
 void roundie_elf_storage4_bind(const char *directory);
+/* Section 3.5: whether this firmware meets the REQUIRED declarations of an
+ * ABI 4 .rep.abi record (service, major, minor, features, install-time
+ * permissions). Parses the record first. Launch runs the same check; package
+ * installation calls this. Any task. */
+bool roundie_elf_manifest_supported(const void *bytes, size_t size, char error[ROUNDIE_ELF_ERROR_SIZE]);
 #ifndef ROUNDIE_APP_DATA_DIRECTORY
 #define ROUNDIE_APP_DATA_DIRECTORY "/storage/app-data" /* one directory per application id */
 #endif

@@ -41,6 +41,16 @@ class PackageTests(unittest.TestCase):
                 self.assertEqual(package.read_bytes(), repeat.read_bytes())
                 self.assertEqual(first, second)
                 packages.append(str(package))
+            # An ABI 4 application packs as RPK2.
+            probe = directory / "rep4_probe_elf"
+            subprocess.run(["cmake", "-S", str(ROOT / "examples/rep4_probe_elf"), "-B", str(probe)],
+                           env=env, check=True, capture_output=True)
+            subprocess.run(["cmake", "--build", str(probe)], env=env, check=True, capture_output=True)
+            probe_package = directory / "probe.rpk"
+            checked = roundie_package.build(probe / "probe.app.elf", probe_package, "org.roundie.probe", "Probe",
+                                            "1.0.0")
+            self.assertEqual((checked["format"], checked["abi"]), (2, 4))
+            self.assertEqual(probe_package.read_bytes()[:4], b"RPK2")
             executable = directory / "tests"
             defines = []
             sources = []
@@ -63,7 +73,8 @@ class PackageTests(unittest.TestCase):
                             "-lcrypto", "-o", str(executable)], check=True)
             # The harness takes the first three packages; the fourth (ELF larger
             # than one 4 KiB chunk) is for the substituted-VFS cases only.
-            subprocess.run([str(executable), *(packages if vfs else packages[:3])], check=True, timeout=60)
+            subprocess.run([str(executable), *(packages if vfs else packages[:3]), str(probe_package)],
+                           check=True, timeout=60)
 
     def test_production_transaction_registry_and_format(self):
         self.run_production(vfs=False)

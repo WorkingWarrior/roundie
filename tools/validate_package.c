@@ -33,16 +33,23 @@ int main(int argc, char **argv)
         okay = false;
     }
     if (okay) {
-        okay = SHA256(bytes + ROUNDIE_PACKAGE_PREFIX, metadata.elf_size, digest) != NULL &&
+        okay = SHA256(bytes + metadata.elf_offset, metadata.elf_size, digest) != NULL &&
             memcmp(digest, metadata.elf_digest, 32) == 0;
         if (!okay) {
             snprintf(error, sizeof(error), "package-ELF-digest");
         }
     }
     if (okay) {
-        okay = roundie_elf_validate(bytes + ROUNDIE_PACKAGE_PREFIX, metadata.elf_size, &elf, error);
+        okay = roundie_elf_validate(bytes + metadata.elf_offset, metadata.elf_size, &elf, error);
         if (okay && elf.abi_version != metadata.abi) {
             snprintf(error, sizeof(error), "package-ELF-ABI");
+            okay = false;
+        }
+        /* RPK2: the record must be the ELF's .rep.abi; whether a device meets
+         * it is checked on the device at installation and launch. */
+        if (okay && !roundie_package_requirements_match(&metadata, bytes + ROUNDIE_PACKAGE_PREFIX,
+                                                        bytes + metadata.elf_offset, &elf)) {
+            snprintf(error, sizeof(error), "package-requirements");
             okay = false;
         }
     }
@@ -51,7 +58,9 @@ int main(int argc, char **argv)
         fprintf(stderr, "Package rejected: %s\n", error);
         return 3;
     }
-    printf("{\"format\":1,\"size\":%zu,\"elf_size\":%u,\"abi\":%u,\"code\":%u,\"data\":%u}\n",
-           size, metadata.elf_size, elf.abi_version, elf.code_bytes, elf.data_bytes);
+    printf("{\"format\":%u,\"size\":%zu,\"elf_size\":%u,\"abi\":%u,\"code\":%u,\"data\":%u,"
+           "\"requirements_size\":%u}\n",
+           metadata.format, size, metadata.elf_size, elf.abi_version, elf.code_bytes, elf.data_bytes,
+           metadata.requirements_size);
     return 0;
 }

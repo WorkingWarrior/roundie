@@ -9,6 +9,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "roundie_packages.h"
+#include "roundie_elf_manifest.h"
 #include "psa/crypto.h"
 #ifdef ROUNDIE_IO_READ
 #include "fake_vfs.h"
@@ -95,11 +96,41 @@ void roundie_packages_free(void *memory)
         free(memory);
     }
 }
+static uint32_t requirements_size(void)
+{
+    return (uint32_t)package[20] | (uint32_t)package[21] << 8 | (uint32_t)package[22] << 16 |
+        (uint32_t)package[23] << 24;
+}
+
+static void put32(uint8_t *at, uint32_t value)
+{
+    for (unsigned i = 0; i < 4; i++) {
+        at[i] = (uint8_t)(value >> (8 * i));
+    }
+}
+
+/* The real check runs in tests/test_elf.c (launch) against the firmware's
+ * services; here a switch makes the device refuse the requirements. */
+static bool manifest_unsupported;
+bool roundie_elf_manifest_supported(const void *bytes, size_t size, char error[ROUNDIE_ELF_ERROR_SIZE])
+{
+    roundie_elf_manifest_t manifest;
+    if (!roundie_elf_manifest_parse(bytes, size, &manifest, error)) {
+        return false;
+    }
+    if (manifest_unsupported) {
+        snprintf(error, ROUNDIE_ELF_ERROR_SIZE, "manifest-unsupported:0x%02x", (unsigned)manifest.services[0].service);
+        return false;
+    }
+    return true;
+}
+
 int roundie_packages_execute(const char *id, uint8_t *bytes, size_t size, uint16_t abi)
 {
     assert(allowed && !runtime_busy && !roundie_packages_busy() && roundie_package_id_valid(id));
-    assert(size == package_size - ROUNDIE_PACKAGE_PREFIX);
-    assert(memcmp(bytes, package + ROUNDIE_PACKAGE_PREFIX, size) == 0);
+    size_t elf_offset = ROUNDIE_PACKAGE_PREFIX + requirements_size();
+    assert(size == package_size - elf_offset);
+    assert(memcmp(bytes, package + elf_offset, size) == 0);
     retained = bytes;
     runtime_busy = true;
     executed_abi = abi;
@@ -290,7 +321,7 @@ static void eof_cases(const char *path_elf)
 
 int main(int argc, char **argv)
 {
-    assert(argc == 4 || argc == 5);
+    assert(argc == 5 || argc == 6); /* the last is the ABI 4 RPK2 package */
     fixture(argv[1]);
     roundie_package_metadata_t decoded;
     char error[ROUNDIE_ELF_ERROR_SIZE];
@@ -317,6 +348,76 @@ int main(int argc, char **argv)
     assert(roundie_packages_scan() == ESP_OK && status.count == 0);
     assert(submissions == 0);
     group("empty registry/no autostart");
+    /* RPK2 (ABI 4): the .rep.abi copy between manifest and ELF, checked when
+     * staged, installed and launched (docs/package-format.md). */
+    fixture(argv[argc - 1]);
+    assert(memcmp(package, "RPK2", 4) == 0);
+    uint32_t record_size = requirements_size();
+    assert(roundie_package_decode(package, package_size, package_size, &decoded, error));
+    assert(decoded.format == 2 && decoded.abi == 4 && decoded.requirements_size == record_size &&
+           decoded.elf_offset == ROUNDIE_PACKAGE_PREFIX + record_size && roundie_package_compatible(&decoded));
+    assert(record_size >= ROUNDIE_PACKAGE_REQUIREMENTS_MIN && record_size % 16U == 0);
+    put32(package + 20, record_size + 16U); /* no longer adds up to the total */
+    assert(!roundie_package_decode(package, package_size, package_size, &decoded, error));
+    put32(package + 20, 0); /* an RPK2 without a record_size */
+    assert(!roundie_package_decode(package, package_size, package_size, &decoded, error));
+    put32(package + 20, record_size + 8U); /* adds up, but not a multiple of 16 */
+    put32(package + 8, (uint32_t)package_size + 8U);
+    assert(!roundie_package_decode(package, package_size + 8U, package_size + 8U, &decoded, error));
+    put32(package + 8, (uint32_t)package_size);
+    put32(package + 20, record_size);
+    assert(roundie_package_decode(package, package_size, package_size, &decoded, error));
+    roundie_package_metadata_t altered = decoded;
+    altered.abi = 3; /* RPK2 is ABI 4 only */
+    assert(!roundie_package_compatible(&altered));
+    roundie_elf_info_t elf_info;
+    assert(roundie_elf_validate(package + decoded.elf_offset, decoded.elf_size, &elf_info, error));
+    assert(roundie_package_requirements_match(&decoded, package + ROUNDIE_PACKAGE_PREFIX,
+                                              package + decoded.elf_offset, &elf_info));
+    altered = decoded;
+    altered.requirements_size += 16U; /* a longer record whose prefix matches */
+    assert(!roundie_package_requirements_match(&altered, package + ROUNDIE_PACKAGE_PREFIX,
+                                               package + decoded.elf_offset, &elf_info));
+    altered = decoded;
+    altered.format = 1; /* RPK1 never carries an ELF with a .rep.abi record */
+    assert(!roundie_package_requirements_match(&altered, package + ROUNDIE_PACKAGE_PREFIX,
+                                               package + decoded.elf_offset, &elf_info));
+    assert(stage() == ESP_OK && install() == ESP_OK);
+    assert(roundie_packages_launch("org.roundie.probe") == ESP_OK && executed_abi == 4);
+    unload();
+    manifest_unsupported = true; /* e.g. a firmware without a required service */
+    assert(roundie_packages_launch("org.roundie.probe") != ESP_OK &&
+           strncmp(status.error, "manifest-unsupported:", 21) == 0 && !runtime_busy);
+    assert(stage() != ESP_OK && strncmp(status.error, "manifest-unsupported:", 21) == 0);
+    manifest_unsupported = false;
+    assert(roundie_packages_remove("org.roundie.probe") == ESP_OK && status.count == 0 && allocations == 0);
+    group("RPK2: ABI 4 staged, installed, launched; requirements refused at staging and launch");
+    package[ROUNDIE_PACKAGE_PREFIX + 12] ^= 0x01; /* the copy's permissions: not the ELF's */
+    assert(stage() != ESP_OK && strcmp(status.error, "package-requirements") == 0);
+    fixture(argv[argc - 1]);
+    memmove(package + ROUNDIE_PACKAGE_PREFIX, package + ROUNDIE_PACKAGE_PREFIX + record_size,
+            package_size - ROUNDIE_PACKAGE_PREFIX - record_size);
+    package_size -= record_size; /* the same ABI 4 ELF in an RPK1 envelope */
+    memcpy(package, "RPK1", 4);
+    package[4] = 1;
+    put32(package + 8, (uint32_t)package_size);
+    put32(package + 20, 0);
+    assert(roundie_package_decode(package, package_size, package_size, &decoded, error));
+    assert(decoded.format == 1 && !roundie_package_compatible(&decoded));
+    put32(package + 20, 16U); /* RPK1 has no record, even when the lengths add up */
+    put32(package + 8, (uint32_t)package_size + 16U);
+    assert(!roundie_package_decode(package, package_size + 16U, package_size + 16U, &decoded, error));
+    put32(package + 8, (uint32_t)package_size);
+    put32(package + 20, 0);
+    assert(stage() != ESP_OK && strcmp(status.error, "package-incompatible") == 0);
+    fixture(argv[1]); /* and an ABI 1 ELF in an RPK2 envelope */
+    memcpy(package, "RPK2", 4);
+    package[4] = 2;
+    assert(!roundie_package_decode(package, package_size, package_size, &decoded, error)); /* no record_size */
+    assert(roundie_packages_scan() == ESP_OK && status.count == 0 && submissions == 1);
+    submissions = 0;
+    group("RPK2: tampered record, ABI 4 in RPK1 and RPK2 without a record rejected");
+    fixture(argv[1]);
     uint8_t digest[32];
     hash(package, package_size, digest);
     assert(roundie_packages_begin(0, package_size, digest) != ESP_OK);
@@ -578,7 +679,7 @@ int main(int argc, char **argv)
     assert(stage() != ESP_OK && strstr(status.error, "relocation") != NULL);
     group("unsupported relocations rejected inside package validation");
 #ifdef ROUNDIE_IO_READ
-    assert(argc == 5);
+    assert(argc == 6);
     eof_cases(argv[4]);
 #endif
     printf("Production packages PASS: %u scenario groups; no native instructions executed on host\n", groups);

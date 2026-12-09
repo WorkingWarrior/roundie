@@ -2,15 +2,21 @@
 #include <stddef.h>
 #include <string.h>
 
-static const rep4_service_t *find_service(const rep4_core_t *core, uint32_t service, uint32_t major)
+static const rep4_service_t *find_in(const rep4_service_t *services, uint32_t service_count, uint32_t service,
+                                     uint32_t major)
 {
-    for (uint32_t i = 0; i < core->service_count; i++) {
-        const rep4_service_t *entry = &core->services[i];
+    for (uint32_t i = 0; i < service_count; i++) {
+        const rep4_service_t *entry = &services[i];
         if (entry->service == service && entry->major == major) {
             return entry;
         }
     }
     return NULL;
+}
+
+static const rep4_service_t *find_service(const rep4_core_t *core, uint32_t service, uint32_t major)
+{
+    return find_in(core->services, core->service_count, service, major);
 }
 
 static const rep4_service_decl_t *find_declaration(const roundie_elf_manifest_t *manifest, uint32_t service)
@@ -142,13 +148,19 @@ void rep4_core_init(rep4_core_t *core, const rep4_service_t *services, uint32_t 
 int32_t rep4_core_check_manifest(const rep4_core_t *core, const roundie_elf_manifest_t *manifest,
                                  uint32_t *service)
 {
+    return rep4_check_services(core->services, core->service_count, manifest, service);
+}
+
+int32_t rep4_check_services(const rep4_service_t *services, uint32_t service_count,
+                            const roundie_elf_manifest_t *manifest, uint32_t *service)
+{
     for (uint32_t i = 0; i < manifest->count; i++) {
         const rep4_service_decl_t *declaration = &manifest->services[i];
         if ((declaration->flags & REP4_DECL_REQUIRED) == 0) {
             continue;
         }
         *service = declaration->service;
-        const rep4_service_t *entry = find_service(core, declaration->service, declaration->major);
+        const rep4_service_t *entry = find_in(services, service_count, declaration->service, declaration->major);
         if (entry == NULL || entry->minor < declaration->min_minor ||
             (declaration->features[0] & ~entry->features[0]) != 0 ||
             (declaration->features[1] & ~entry->features[1]) != 0) {

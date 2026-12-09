@@ -94,7 +94,7 @@ is a target; the following contract is implemented production behavior.
 | IDs | Random 32-bit request ID; random **nonzero** 32-bit transaction session. Exactly eight lowercase hex digits. They are not per-command numeric opcodes |
 | Bounds | Request line <1100 bytes excluding delimiter; RP1 reply ≤1900 bytes; RE1 ≤2048; RS1/RO1 ≤1024 |
 | Chunk maximum | 512 raw bytes encoded as 1024 hex characters; stop and wait |
-| Package maximum | 224-byte prefix plus 65536-byte ELF = 65760 bytes; minimum 276 bytes |
+| Package maximum | 224-byte prefix plus 65536-byte ELF = 65760 bytes (RPK1); RPK2 adds a requirement record of at most 544 bytes, 66304 bytes; minimum 276 bytes |
 | BEGIN | `BEGIN <session> <full size> <64 lowercase hex full-package SHA-256>`; admitted phase RECEIVING=1 |
 | DATA | `DATA <session> <exact next decimal offset> <hex bytes>`; require phase 1, same session/total and exact received count before next chunk |
 | END | `END <session>`; complete size, full digest, metadata, embedded digest and authoritative ELF checks; READY=4, **not installed** |
@@ -135,7 +135,7 @@ An error does not authorize bypassing admission or modifying firmware.
 
 ## RPK1 inspection and installation
 
-The browser reads a File only after checking its extension and 276–65760-byte
+The browser reads a File only after checking its extension and 276–66304-byte
 bound. It validates the exact 64-byte header, revision 1, 160-byte manifest,
 declared full/ELF sizes, reserved fields, canonical zero-padded UTF-8 fields,
 lowercase dotted ASCII ID, numeric 16-bit version, target `esp32s3.rep1`,

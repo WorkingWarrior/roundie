@@ -21,7 +21,9 @@ int main(int argc, char **argv)
         fprintf(stderr, "ELF rejected: %s\n", failed ? "file-read" : error);
         return 3;
     }
-    printf("{\"size\":%zu,\"code\":%u,\"data\":%u,\"relocations\":%u,\"imports\":%u,\"abi\":%u}\n",
-           size, info.code_bytes, info.data_bytes, info.relocations, info.imports, info.abi_version);
+    printf("{\"size\":%zu,\"code\":%u,\"data\":%u,\"relocations\":%u,\"imports\":%u,\"abi\":%u,"
+           "\"manifest_offset\":%u,\"manifest_size\":%u}\n",
+           size, info.code_bytes, info.data_bytes, info.relocations, info.imports, info.abi_version,
+           info.manifest_offset, info.manifest_size);
     return 0;
 }

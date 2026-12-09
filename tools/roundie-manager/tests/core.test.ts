@@ -139,6 +139,30 @@ for (const [label, offset, value] of [
     assert.throws(() => inspectMetadata(bytes));
   });
 }
+// RPK2 envelope around the fixture's ELF: the record's contents are checked
+// by the device and the C inspector, the envelope here.
+async function rpk2(record: number, abi = 4): Promise<Uint8Array> {
+  const pkg = await fixturePackage();
+  const bytes = new Uint8Array(pkg.bytes.length + record);
+  bytes.set(pkg.bytes.subarray(0, 224)); bytes.set(pkg.bytes.subarray(224), 224 + record);
+  const view = new DataView(bytes.buffer);
+  bytes.set(new TextEncoder().encode('RPK2')); view.setUint16(4, 2, true);
+  view.setUint32(8, bytes.length, true); view.setUint32(20, record, true); view.setUint16(198, abi, true);
+  return bytes;
+}
+test('RPK2 carries ABI 4 with its requirement record before the ELF', async () => {
+  const pkg = await fixturePackage();
+  const bytes = await rpk2(64);
+  const metadata = inspectMetadata(bytes);
+  assert.equal(metadata.format, 2); assert.equal(metadata.abi, 4); assert.equal(metadata.elfOffset, 288);
+  assert.equal(metadata.elfSize, pkg.elfSize);
+  assert.equal((await inspectFile(new File([Uint8Array.from(bytes)], 'abi4.rpk'))).elfDigest, pkg.elfDigest);
+  assert.equal(pkg.format, 1); assert.equal(pkg.elfOffset, 224);
+  for (const [record, abi] of [[0, 4], [32, 4], [56, 4], [560, 4], [64, 3]]) {
+    const bad = await rpk2(record, abi);
+    assert.throws(() => inspectMetadata(bad), `record ${record}, ABI ${abi}`);
+  }
+});
 test('truncated / oversized packages rejected before reading file contents', async () => {
   assert.throws(() => inspectMetadata(new Uint8Array(223)));
   assert.throws(() => inspectMetadata(new Uint8Array(MAX_PACKAGE + 1)));

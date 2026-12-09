@@ -18,7 +18,7 @@ from roundie_time import (PRECONDITION_CODE, DeviceBusy, DeviceError, TransportE
 
 ROOT = Path(__file__).resolve().parents[1]
 PREFIX = 224
-MAX_FILE = PREFIX + 65536
+MAX_FILE = PREFIX + 544 + 65536  # RPK2: the largest .rep.abi record
 ID = re.compile(r"[a-z][a-z0-9]*(?:\.[a-z][a-z0-9]*)+\Z")
 VERSION = re.compile(r"(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})\Z")
 HEX64 = re.compile(r"[0-9a-f]{64}\Z")
@@ -70,15 +70,23 @@ def build(elf, output, app_id, name, version, target="esp32s3.rep1"):
     payload = Path(elf).read_bytes()
     if len(payload) != info["size"] or hashlib.sha256(payload).hexdigest() != info["sha256"]:
         raise DeviceError("ELF changed while packaging")
-    header = struct.pack("<4sHHIIII32s8x", b"RPK1", 1, 64, PREFIX + len(payload), 160,
-                         len(payload), 0, hashlib.sha256(payload).digest())
+    # ABI 1-3: RPK1. ABI 4: RPK2, with a copy of the ELF's .rep.abi record
+    # between the manifest and the ELF (docs/package-format.md).
+    requirements = b""
+    if info["abi"] == 4:
+        requirements = payload[info["manifest_offset"]:info["manifest_offset"] + info["manifest_size"]]
+        if not 48 <= len(requirements) <= 544 or len(requirements) % 16:
+            raise DeviceError("ABI 4 ELF without a valid .rep.abi record")
+    magic, form = (b"RPK2", 2) if requirements else (b"RPK1", 1)
+    header = struct.pack("<4sHHIIII32s8x", magic, form, 64, PREFIX + len(requirements) + len(payload), 160,
+                         len(payload), len(requirements), hashlib.sha256(payload).digest())
     manifest = struct.pack("<64s64s3HH16sH6x", app_id.encode("ascii"), encoded_name,
                            *(int(part) for part in match.groups()), info["abi"], target.encode("ascii"), 1)
     # Validate exact candidate before publishing the requested host artifact.
     output = Path(output)
     with tempfile.TemporaryDirectory(prefix="rep-package-build-", dir=output.parent) as temporary:
         candidate = Path(temporary) / "candidate.rpk"
-        candidate.write_bytes(header + manifest + payload)
+        candidate.write_bytes(header + manifest + requirements + payload)
         checked = inspect(candidate, target)
         candidate.replace(output)
     return checked
