@@ -302,6 +302,56 @@ static void test_order_across_wrap(void)
     assert_empty();
 }
 
+/* Section 9.3 liveness: three state sources posted round-robin while the
+ * consumer takes only two items per round (an overloaded executor). Without
+ * the bound the third record, re-sequenced by every coalesced post, would
+ * never be delivered; with it, it waits at most REP4_EVENT_STATE_MAX_WAIT
+ * deliveries and carries every coalesced update. */
+static void test_state_starvation_bounded(void)
+{
+    rep4_events_init(&queue);
+    uint32_t sources[3];
+    uint32_t delivered_per_source[3] = {0, 0, 0};
+    uint32_t updates[3] = {0, 0, 0};
+    for (uint32_t i = 0; i < 3; i++) {
+        sources[i] = reserve(REP4_RECORD_STATE);
+    }
+    uint32_t longest_wait = 0;
+    uint32_t third_waited = 0; /* deliveries of others while the third is pending */
+    bool third_pending = false;
+    for (uint32_t round = 0; round < 40; round++) {
+        for (uint32_t i = 0; i < 3; i++) {
+            updates[i]++;
+            rep_event_v4_t update = event(6, i + 1U, updates[i]);
+            assert(rep4_events_post_state(&queue, sources[i], &update) == REP_OK);
+        }
+        third_pending = true;
+        for (uint32_t taken = 0; taken < 2; taken++) {
+            rep_event_v4_t delivered = take();
+            uint32_t source = delivered.handle - 1U;
+            assert(source < 3 && value_of(&delivered) == updates[source]); /* the newest state */
+            delivered_per_source[source]++;
+            if (source == 2) {
+                third_pending = false;
+                third_waited = 0;
+            } else if (third_pending) {
+                third_waited++;
+            }
+            if (third_waited > longest_wait) {
+                longest_wait = third_waited;
+            }
+        }
+    }
+    assert(delivered_per_source[2] > 0);
+    assert(longest_wait <= REP4_EVENT_STATE_MAX_WAIT);
+    /* Without overload the newest-position rule is unchanged (see
+     * test_state_coalescing), and a delivery resets the wait. */
+    while (rep4_events_pending(&queue)) {
+        (void)take();
+    }
+    assert_empty();
+}
+
 int main(void)
 {
     test_stream_overflow();
@@ -313,6 +363,7 @@ int main(void)
     test_suspend_resume();
     test_reset_at_stop();
     test_order_across_wrap();
+    test_state_starvation_bounded();
     puts("rep4 events: OK");
     return 0;
 }

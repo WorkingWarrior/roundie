@@ -740,7 +740,12 @@ of its newest update. Consequences:
 - `REVOKED` is produced after the revocation's LP, so a call made while
   processing any earlier event already gets `REP_ERR_UNAVAILABLE`;
 - a coalesced state event is delivered at the position of its newest update
-  and reflects the state then; completions and terminal notices carry the
+  and reflects the state then; to keep a source that updates faster than the
+  executor delivers from starving (every update would move it behind the
+  others), a state record that waited `REP4_EVENT_STATE_MAX_WAIT` (8,
+  EXPERIMENTAL) deliveries is delivered next, oldest wait first (verified on
+  host by `test_state_starvation_bounded`, on desktop by the diagnostic flood,
+  see `docs/rep4-diag.md`); completions and terminal notices carry the
   service `revision` at their LP, which is the only reliable way to order them
   against state. (Today's FIFO merge keeps the *older* position,
   `manager.c:893-924`, which can show a newer state before an older failure.)

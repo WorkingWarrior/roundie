@@ -19,6 +19,9 @@
 
 #define REP4_EVENT_STREAM_CAPACITY 8U /* limits.event_queue_capacity */
 #define REP4_EVENT_RECORDS 32U        /* limits.max_operations */
+/* Section 9.3 liveness: a pending state record is delivered first once this
+ * many other items were delivered while it waited (EXPERIMENTAL bound). */
+#define REP4_EVENT_STATE_MAX_WAIT 8U
 
 typedef enum {
     REP4_RECORD_TERMINAL = 1,
@@ -37,6 +40,7 @@ typedef struct {
     uint8_t record_class; /* rep4_record_class_t */
     bool posted;          /* TERMINAL: single shot */
     uint32_t sequence;
+    uint32_t waiting_since; /* STATE: queue deliveries when it became pending */
     rep_event_v4_t event;
 } rep4_event_record_t;
 
@@ -51,6 +55,7 @@ typedef struct {
     uint32_t stream_head;
     uint32_t stream_count;
     uint32_t next_sequence;
+    uint32_t deliveries;      /* items delivered, wraps; for STATE_MAX_WAIT */
     uint32_t dropped;         /* stream events lost since the last stream delivery */
     bool suspended;
     bool stream_gap;          /* the next stream event delivered gets F_GAP */

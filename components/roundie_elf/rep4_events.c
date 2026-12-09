@@ -89,6 +89,8 @@ int32_t rep4_events_post_state(rep4_event_queue_t *queue, uint32_t index, const 
     if (coalesced) {
         record->event.flags |= REP_EVENT_F_COALESCED;
         queue->total_coalesced++;
+    } else {
+        record->waiting_since = queue->deliveries;
     }
     record->sequence = take_sequence(queue);
     record->state = REP4_RECORD_PENDING;
@@ -182,6 +184,7 @@ bool rep4_events_next(rep4_event_queue_t *queue, rep_event_v4_t *out)
         return false;
     }
     rep4_event_record_t *record = NULL;
+    rep4_event_record_t *aged = NULL;
     for (uint32_t i = 0; i < REP4_EVENT_RECORDS; i++) {
         rep4_event_record_t *candidate = &queue->records[i];
         if (candidate->state != REP4_RECORD_PENDING) {
@@ -190,8 +193,18 @@ bool rep4_events_next(rep4_event_queue_t *queue, rep_event_v4_t *out)
         if (record == NULL || earlier(candidate->sequence, record->sequence)) {
             record = candidate;
         }
+        /* Section 9.3: a state record that keeps coalescing keeps moving to
+         * the back; under a steady overload it would never be delivered. */
+        uint32_t waited = queue->deliveries - candidate->waiting_since;
+        if (candidate->record_class == REP4_RECORD_STATE && waited >= REP4_EVENT_STATE_MAX_WAIT &&
+            (aged == NULL || waited > queue->deliveries - aged->waiting_since)) {
+            aged = candidate;
+        }
     }
-    bool stream = queue->stream_count > 0 &&
+    if (aged != NULL) {
+        record = aged;
+    }
+    bool stream = queue->stream_count > 0 && aged == NULL &&
         (record == NULL || earlier(queue->stream[queue->stream_head].sequence, record->sequence));
     if (stream) {
         *out = queue->stream[queue->stream_head].event;
@@ -206,6 +219,7 @@ bool rep4_events_next(rep4_event_queue_t *queue, rep_event_v4_t *out)
             out->flags |= REP_EVENT_F_GAP;
             queue->stream_gap = false;
         }
+        queue->deliveries++;
         return true;
     }
     if (record == NULL) {
@@ -213,6 +227,7 @@ bool rep4_events_next(rep4_event_queue_t *queue, rep_event_v4_t *out)
     }
     *out = record->event;
     record->state = record->record_class == REP4_RECORD_TERMINAL ? REP4_RECORD_SPENT : REP4_RECORD_IDLE;
+    queue->deliveries++;
     return true;
 }
 
