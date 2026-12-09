@@ -23,6 +23,12 @@ Steps:
          waits, above it UNLOAD_BLOCKED until the late release.
   fault  step 7: each fault build, its outcome, the crash record and the
          boot that follows.
+  power  the power service (docs/device-services.md section 12.10): the
+         rep4_power application checks the service through the public SDK
+         and writes power.txt; the runner reads it with RE1 APPDATA (no log
+         line decides the result), compares the reading with the board's own
+         gauge report (roundie_gauge.py battery), then STOP, UNLOAD and the
+         accounting; repeated --cycles times.
 """
 
 import argparse
@@ -42,6 +48,7 @@ STATES = ["UNLOADED", "LOADING", "READY", "RUNNING", "STOPPING", "UNLOADING", "I
           "SUSPENDING", "SUSPENDED", "RESUMING", "STOPPED", "UNLOAD_BLOCKED"]
 DIAG_ID = "org.roundie.rep4diag"
 FAULT_ID = "org.roundie.rep4fault"
+POWER_ID = "org.roundie.rep4power"
 
 
 class Runner:
@@ -325,6 +332,65 @@ class Runner:
                         unload_blocked_delta=blocked - blocked_before, after=status["after"], error=status["error"])
         self.remove(DIAG_ID)
 
+    def appdata(self, package_id, name):
+        for attempt in range(3):
+            try:
+                with open_serial(self.port) as port:
+                    return roundie_elf.appdata(port, package_id, name)
+            except roundie_elf.TransportError:
+                if attempt == 2:
+                    raise
+                time.sleep(0.5)
+        return None
+
+    def power(self, cycles):
+        install_s = self.install(self.elf_dir / "rep4_power.app.elf", POWER_ID, "REP4 power")
+        self.record("power install", True, install_s=round(install_s, 2))
+        try:
+            for index in range(cycles):
+                self.power_cycle(index)
+        finally:
+            self.remove(POWER_ID)
+
+    def power_cycle(self, index):
+        offset, running = self.launch(POWER_ID)
+        instance = running["instance"]
+        report = {}
+        deadline = time.monotonic() + 40
+        while time.monotonic() < deadline:
+            data = self.appdata(POWER_ID, "power.txt")
+            if data is not None:
+                report = dict(line.split("=", 1) for line in data.decode().splitlines() if "=" in line)
+                if report.get("instance") == str(instance) and report.get("done") == "1":
+                    break
+            time.sleep(1.0)
+        gauge = self.json_tool("roundie_gauge.py", "battery", check=False)
+        fresh = report.get("instance") == str(instance) and report.get("done") == "1"
+        values = {key: int(value) for key, value in report.items() if re.fullmatch(r"-?\d+", value)}
+        checks = fresh and values.get("fail", 1) == 0 and values.get("pass", 0) > 0
+        # The service's latest sample and the board's own read differ by up
+        # to one sampling period (5 s): tolerances, not equality.
+        compared = {}
+        if fresh and values.get("state") == 1 and gauge.get("present") == 1:
+            flags = values["flags"]
+            if gauge.get("voltage_valid") == 1 and flags & 0x80:
+                compared["voltage_mv"] = (values["voltage_mv"], gauge["voltage_mv"],
+                                          abs(values["voltage_mv"] - gauge["voltage_mv"]) <= 60)
+            if gauge.get("soc_valid") == 1 and flags & 0x40:
+                compared["percent"] = (values["percent"], gauge["soc"], abs(values["percent"] - gauge["soc"]) <= 2)
+            compared["charging"] = (bool(flags & 0x2), bool(gauge.get("charging")),
+                                    bool(flags & 0x2) == bool(gauge.get("charging")))
+            compared["present"] = (bool(flags & 0x1), True, bool(flags & 0x1))
+        matches = all(entry[2] for entry in compared.values())
+        self.record(f"power[{index}] checks", checks and matches, report=report, gauge=gauge, compared=compared,
+                    log_marker=self.wait_log(r"DIAG power report written", offset, 1) is not None)
+        stopped, unloaded, took = self.stop_unload(instance)
+        account = self.accounting(unloaded)
+        self.record(f"power[{index}] reclaim", account["state"] == "UNLOADED" and account["alloc"] == 0 and
+                    account["outstanding"] == 0 and account["error"] == "" and
+                    account["acquired"] == account["released"] + account["reclaimed"],
+                    stop_unload_s=round(took, 3), stopped=STATES[stopped["state"]], **account)
+
     def fault(self, number):
         elf = self.elf_dir / f"rep4_fault{number}.app.elf"
         self.install(elf, FAULT_ID, f"ABI4 Fault {number}")
@@ -458,6 +524,8 @@ def main():
             runner.early(args.early, args.seed, tuple(float(v) for v in args.early_window.split(",")))
         if "ack" in only:
             runner.ack([int(v) for v in args.holds.split(",")])
+        if "power" in only:
+            runner.power(args.cycles)
         if "fault" in only:
             for number in (int(n) for n in args.faults.split(",")):
                 runner.fault(number)
