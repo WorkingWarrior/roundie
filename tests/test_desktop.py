@@ -13,6 +13,8 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+# Checks examples/rep4_diag_elf/diag.c runs before its reclaim phase.
+REP4_DIAG_CHECKS = 31
 from xtensa_toolchain import TOOLCHAIN
 LVGL = ROOT / "managed_components/lvgl__lvgl/lvgl.h"
 
@@ -1123,7 +1125,7 @@ echo "exit $?" >> app.log
         under a 25 % callback load; suspend/resume cycles, stop and unload then
         reclaim what it left open and the runtime returns to its baseline."""
         cycle = "app-control suspend\nwait 200\napp-control resume\nwait 200\n" * 5
-        script = (TO_LIST + "resources\ntap 180 135\nwait-app RUNNING 5000\nwait 12000\napp-stats\n" + cycle +
+        script = (TO_LIST + "resources\ntap 180 135\nwait-app RUNNING 5000\nwait 16000\napp-stats\n" + cycle +
                   "app-stats\napp-control stop\nwait-app STOPPED 5000\napp-control unload\n"
                   "wait-app UNLOADED 5000\napp\napp-stats\nresources\nquit\n")
         result, _ = self.run_desktop("1.85b", script, packages=[self.native["rep4-diag"]], native=True)
@@ -1131,7 +1133,9 @@ echo "exit $?" >> app.log
         self.assertEqual(result.returncode, 0, output)
         self.assertNotIn("runtime error", result.stderr)
         self.assertNotIn(" FAIL", output)
-        self.assertRegex(output, r"DIAG summary pass=\d+ fail=0")
+        # Every automatic check ran: none skipped, the storage phase included.
+        self.assertRegex(output, r"DIAG summary pass=%d fail=0" % REP4_DIAG_CHECKS)
+        self.assertNotIn("SKIPPED", output)
         self.assertIn("DIAG flood-every-period-counted PASS", output)
         self.assertIn("DIAG ready", output)
         resources = re.findall(r"^resources .*$", result.stdout, re.M)

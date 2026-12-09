@@ -52,7 +52,7 @@ These results come from the test
 `test_desktop.DesktopRunTests.test_rep4_diagnostics_pass_and_reclaim`, run
 under ASan/UBSan with real time:
 
-- 28 PASS, 0 FAIL;
+- 31 PASS, 0 FAIL;
 - after 5 SUSPEND/RESUME cycles, STOP and UNLOAD:
   - `alloc=0`;
   - `acquired = released + reclaimed`, with reclaimed > 0;

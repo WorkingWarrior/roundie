@@ -126,11 +126,20 @@ static uint64_t now_us(void)
     return now;
 }
 
-/* Spends `us` of the callback's budget without sleeping. */
+/* Spends `us` of the callback's budget without sleeping. A clock that does
+ * not advance ends the wait instead of hanging the callback. */
 static void busy_us(uint32_t us)
 {
     uint64_t start = now_us();
-    while (now_us() - start < us) {
+    if (start == 0) {
+        return;
+    }
+    uint64_t now = start;
+    while (now - start < us) {
+        now = now_us();
+        if (now < start) {
+            return;
+        }
     }
 }
 
@@ -172,6 +181,7 @@ static struct {
     uint64_t interval_min_us;
     uint64_t interval_max_us;
     uint64_t latency_max_us;
+    uint32_t short_payloads; /* timer events without a full payload */
 } timing;
 
 static struct {
@@ -187,6 +197,7 @@ static struct {
     uint32_t dropped;
     uint64_t latency_max_us;
     uint64_t started_us;
+    uint32_t begun;
 } flood;
 
 static struct {
@@ -215,6 +226,8 @@ static struct {
     uint64_t latency_max_us;
     uint32_t files;
     uint32_t removed;
+    uint32_t clean_failed;
+    rep_handle_t previous; /* the last completed operation */
     int32_t quota_status;
 } store;
 
@@ -398,7 +411,9 @@ static void quota_phase(void)
         status = start_timer(1000000U, 0);
     }
     /* The step timer counts against the same quota. */
-    check("timer-quota-enforced", status == REP_ERR_LIMIT && timer_count + 1U == limits.timer_quota, status);
+    /* REP_ERR_LIMIT from start_timer's own cap would not test the runtime. */
+    check("timer-quota-enforced",
+          status == REP_ERR_LIMIT && timer_count < DIAG_MAX_TIMERS && timer_count + 1U == limits.timer_quota, status);
     rep_handle_t closed = timers[0];
     close_timers();
     /* docs/device-services.md section 7: closing again is idempotent, and
@@ -449,8 +464,10 @@ static int32_t submit_storage(void)
         status = storage->remove(instance, "diag.bin", &store.operation);
         break;
     case STORE_CLEAN:
+        /* The quota files, then diag.bin, left behind when the write won
+         * the cancel race. */
         name[5] = quota_names[store.removed];
-        status = storage->remove(instance, name, &store.operation);
+        status = storage->remove(instance, store.removed < store.files ? name : "diag.bin", &store.operation);
         break;
     default:
         break;
@@ -484,15 +501,22 @@ static void storage_done(void)
     put_value(&line, "latency_max_us", store.latency_max_us);
     put_value(&line, "quota_files", store.files);
     emit(&line);
+    check("storage-clean", store.clean_failed == 0, (int32_t)store.clean_failed);
     store.step = STORE_DONE;
     next_phase();
 }
 
 static void storage_completed(const rep_event_v4_t *event)
 {
+    if (event->handle != 0 && event->handle == store.previous) {
+        /* Section 8.2: exactly one completion per operation. */
+        check("storage-completion-once", 0, (int32_t)store.step);
+        return;
+    }
     if (event->handle != store.operation || store.step == STORE_DONE) {
         return;
     }
+    store.previous = event->handle;
     uint64_t latency = now_us() - store.submitted_us;
     if (latency < store.latency_min_us) {
         store.latency_min_us = latency;
@@ -559,6 +583,9 @@ static void storage_completed(const rep_event_v4_t *event)
         }
         break;
     case STORE_CLEAN:
+        if (store.removed < store.files ? status != REP_OK : status != REP_OK && status != REP_ERR_UNAVAILABLE) {
+            store.clean_failed++;
+        }
         store.removed++;
         if (store.removed > store.files) {
             (void)core->handle_close(instance, event->handle);
@@ -579,6 +606,7 @@ static void storage_completed(const rep_event_v4_t *event)
 
 static void flood_begin(void)
 {
+    flood.begun = 1;
     flood.started_us = now_us();
     uint32_t wanted = limits.timer_quota > 1U ? limits.timer_quota - 1U : 0U;
     if (wanted > DIAG_FLOOD_TIMERS) {
@@ -687,7 +715,7 @@ static void step_fired(void)
         storage_phase_begin();
         break;
     case PHASE_FLOOD:
-        if (timer_count == 0) {
+        if (!flood.begun) {
             flood_begin();
         } else {
             flood_end();
@@ -704,7 +732,9 @@ static void step_fired(void)
 static void timer_fired(const rep_event_v4_t *event, uint64_t latency)
 {
     rep_core_timer_event_t payload = {1, 0};
-    if (event->payload_length >= sizeof(payload)) {
+    if (event->payload_length < sizeof(payload)) {
+        timing.short_payloads++;
+    } else {
         const uint8_t *from = event->data;
         uint8_t *to = (uint8_t *)&payload;
         for (uint32_t index = 0; index < sizeof(payload); index++) {
@@ -738,7 +768,11 @@ static void timer_fired(const rep_event_v4_t *event, uint64_t latency)
             put_value(&line, "latency_max_us", timing.latency_max_us);
             put_value(&line, "expirations", timing.expirations);
             emit(&line);
+            check("timing-payload", timing.short_payloads == 0, (int32_t)timing.short_payloads);
             check("timing-ticks", timing.expirations >= timing.ticks, 0);
+            /* Expiration times are periods apart: none early, none doubled. */
+            check("timing-interval", timing.interval_min_us >= minimum_period() * 3U / 4U,
+                  (int32_t)timing.interval_min_us);
             next_phase();
         }
         break;
@@ -880,7 +914,8 @@ static int32_t start(const rep_context_v4_t *context)
 static int32_t on_event(const rep_context_v4_t *context, const rep_event_v4_t *event)
 {
     instance = context->instance;
-    uint64_t latency = now_us() - event->monotonic_us;
+    uint64_t now = now_us();
+    uint64_t latency = now > event->monotonic_us ? now - event->monotonic_us : 0;
     lifecycle.events++;
     if ((event->flags & REP_EVENT_F_GAP) != 0) {
         lifecycle.gaps++;
