@@ -1,0 +1,383 @@
+#!/usr/bin/env python3
+"""ABI 4 diagnostic procedure (docs/rep4-diag.md) on a board, unattended.
+
+Runs through tools/roundie_serial_hub.py: --port is the hub's link, --log the
+hub's log, which carries the application's `DIAG` lines. The board keeps its
+data: test packages are installed one at a time into the free registry slot
+and removed afterwards; nothing erases Flash.
+
+  run_rep4_diag.py --port LINK --log HUB.log --elf-dir BUILD --report OUT.json
+      [--only diag,early,fault] [--cycles 10] [--early 10] [--faults 1,2,3,4,5,6]
+
+Steps:
+  diag   steps 2-6: install, launch, the automatic checks, five SUSPEND/RESUME
+         cycles while the reclaim phase holds timers, memory and a storage
+         write, STOP, UNLOAD and the accounting; repeated --cycles times.
+  early  STOP and UNLOAD at a random point of the automatic phases (timers,
+         storage operations and the flood in flight); --early times, at a
+         uniform delay within --early-window seconds after launch.
+  ack    T_ack (section 8.4 step 6): a system hold of N ms (RE1 HOLD, a
+         development command) during STOP and UNLOAD; below T_ack the unload
+         waits, above it UNLOAD_BLOCKED until the late release.
+  fault  step 7: each fault build, its outcome, the crash record and the
+         boot that follows.
+"""
+
+import argparse
+import json
+import random
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+TOOLS = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(TOOLS))
+import roundie_elf  # noqa: E402
+from roundie_time import open_serial  # noqa: E402
+STATES = ["UNLOADED", "LOADING", "READY", "RUNNING", "STOPPING", "UNLOADING", "INITIALIZED", "STARTING",
+          "SUSPENDING", "SUSPENDED", "RESUMING", "STOPPED", "UNLOAD_BLOCKED"]
+DIAG_ID = "org.roundie.rep4diag"
+FAULT_ID = "org.roundie.rep4fault"
+
+
+class Runner:
+    def __init__(self, args):
+        self.port = args.port
+        self.log = Path(args.log)
+        self.elf_dir = Path(args.elf_dir)
+        self.work = Path(args.report).with_suffix("")
+        self.work.mkdir(parents=True, exist_ok=True)
+        self.report = {"started": time.strftime("%Y-%m-%dT%H:%M:%S"), "steps": []}
+        self.report_path = Path(args.report)
+
+    # ---- plumbing -----------------------------------------------------------
+
+    def tool(self, name, *arguments, timeout=120, check=True):
+        command = [sys.executable, str(TOOLS / name), "--port", self.port, *arguments]
+        for attempt in range(3):
+            result = subprocess.run(command, capture_output=True, text=True, timeout=timeout)
+            transient = "response timeout" in result.stderr or "cannot open" in result.stderr
+            if result.returncode == 0 or not transient:
+                break
+            time.sleep(1.0 + attempt)
+        if check and result.returncode != 0:
+            raise RuntimeError(f"{name} {' '.join(arguments)}: {result.stdout[-400:]} {result.stderr[-400:]}")
+        return result
+
+    def json_tool(self, name, *arguments, **options):
+        result = self.tool(name, *arguments, **options)
+        text = result.stdout
+        start = text.find("{")
+        return json.loads(text[start:text.rfind("}") + 1]) if start >= 0 else {}
+
+    def elf_request(self, operation):
+        # Not retried on a timeout: a lifecycle command may have been taken.
+        with open_serial(self.port) as port:
+            return roundie_elf.request(port, operation)
+
+    def status(self):
+        for attempt in range(3):
+            try:
+                return self.elf_request("STATUS")
+            except roundie_elf.TransportError:
+                if attempt == 2:
+                    raise
+                time.sleep(0.5)
+
+    def wait_state(self, wanted, timeout):
+        deadline = time.monotonic() + timeout
+        status = self.status()
+        while STATES[status["state"]] not in wanted and time.monotonic() < deadline:
+            time.sleep(0.1)
+            status = self.status()
+        return status
+
+    def log_offset(self):
+        return self.log.stat().st_size
+
+    def log_since(self, offset):
+        with open(self.log, "rb") as stream:
+            stream.seek(offset)
+            return stream.read().decode("utf-8", "replace")
+
+    def wait_log(self, pattern, offset, timeout):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            match = re.search(pattern, self.log_since(offset))
+            if match:
+                return match
+            time.sleep(0.2)
+        return None
+
+    def record(self, name, passed, **details):
+        self.report["steps"].append({"step": name, "result": "PASS" if passed else "FAIL", **details})
+        print(f"{'PASS' if passed else 'FAIL'} {name} {json.dumps(details)[:600]}", flush=True)
+        self.report_path.write_text(json.dumps(self.report, indent=1))
+        return passed
+
+    def package(self, elf, package_id, name):
+        rpk = self.work / f"{package_id}.rpk"
+        subprocess.run([sys.executable, str(TOOLS / "roundie_package.py"), "build", str(elf), "--output", str(rpk),
+                        "--id", package_id, "--name", name, "--version", "1.0.0"], check=True, capture_output=True)
+        return rpk
+
+    def install(self, elf, package_id, name):
+        installed = [app[0] for app in self.json_tool("roundie_package.py", "list")["apps"]]
+        if package_id in installed:
+            self.tool("roundie_package.py", "remove", package_id)
+        started = time.monotonic()
+        self.tool("roundie_package.py", "upload", str(self.package(elf, package_id, name)), "--install", timeout=300)
+        return time.monotonic() - started
+
+    def remove(self, package_id):
+        self.tool("roundie_package.py", "remove", package_id, check=False)
+
+    def launch(self, package_id):
+        offset = self.log_offset()
+        self.tool("roundie_package.py", "launch", package_id)
+        status = self.wait_state({"RUNNING", "STOPPED", "UNLOADED"}, 10)
+        return offset, status
+
+    def control(self, operation, instance):
+        # The state is awaited by the caller; an over-budget callback is a
+        # measurement here, not a reason to stop (roundie_elf.py refuses it).
+        self.elf_request(f"{operation.upper()} {instance}")
+
+    def stop_unload(self, instance):
+        started = time.monotonic()
+        self.control("stop", instance)
+        stopped = self.wait_state({"STOPPED", "UNLOADED"}, 10)
+        self.control("unload", instance)
+        unloaded = self.wait_state({"UNLOADED", "UNLOAD_BLOCKED"}, 15)
+        return stopped, unloaded, time.monotonic() - started
+
+    @staticmethod
+    def accounting(status):
+        acquired, released, reclaimed, outstanding = status["resources"]
+        return {"state": STATES[status["state"]], "acquired": acquired, "released": released,
+                "reclaimed": reclaimed, "outstanding": outstanding, "alloc": status["alloc"],
+                "alloc_peak": status["alloc_peak"], "error": status["error"], "ack": status.get("ack"),
+                "before": status["before"], "relocated": status["relocated"], "during": status["during"],
+                "after": status["after"], "callback_max_us": status["callback_max_us"],
+                "latency_max_us": status["latency_max_us"], "over_budget": status["over_budget"],
+                "coalesced": status["coalesced"], "dropped": status["dropped"], "load_us": status["load_us"],
+                "unload_us": status["unload_us"], "init_us": status["init_us"],
+                "suspend_us": status["suspend_us"], "resume_us": status["resume_us"],
+                "shutdown_us": status["shutdown_us"], "events": status["events"], "ticks": status["ticks"]}
+
+    # ---- steps --------------------------------------------------------------
+
+    def diag_cycle(self, index):
+        offset, running = self.launch(DIAG_ID)
+        instance = running["instance"]
+        ready = self.wait_log(r"DIAG ready", offset, 90)
+        text = self.log_since(offset)
+        diag = [line.split("rep_app: ", 1)[-1] for line in text.splitlines() if "DIAG " in line]
+        failures = [line for line in diag if re.search(r" FAIL\b", line)]
+        summary = re.search(r"DIAG summary pass=(\d+) fail=(\d+)", text)
+        measured = {}
+        for line in diag:
+            found = re.search(r"DIAG (timing|flood|storage|alloc)\b(.*)", line)
+            if found and " PASS" not in line and " FAIL" not in line:
+                measured[found.group(1)] = dict(pair.split("=", 1) for pair in found.group(2).split() if "=" in pair)
+        self.record(f"diag[{index}] checks", ready is not None and summary is not None and summary.group(2) == "0"
+                    and not failures and "DIAG flood-every-period-counted PASS" in text,
+                    summary=summary.group(0) if summary else None, failures=failures, measured=measured)
+        armed = self.status()
+        cycles = []
+        for _ in range(5):
+            self.control("suspend", instance)
+            suspended = self.wait_state({"SUSPENDED"}, 5)
+            time.sleep(0.2)
+            self.control("resume", instance)
+            resumed = self.wait_state({"RUNNING"}, 5)
+            cycles.append((STATES[suspended["state"]], STATES[resumed["state"]], resumed["ticks"]))
+            time.sleep(0.2)
+        later = self.status()
+        self.record(f"diag[{index}] suspend-resume", all(s == "SUSPENDED" and r == "RUNNING" for s, r, _ in cycles)
+                    and later["ticks"] > armed["ticks"], cycles=cycles, ticks=[armed["ticks"], later["ticks"]],
+                    suspend_us=later["suspend_us"], resume_us=later["resume_us"])
+        stopped, unloaded, took = self.stop_unload(instance)
+        account = self.accounting(unloaded)
+        self.record(f"diag[{index}] reclaim", account["state"] == "UNLOADED" and account["alloc"] == 0 and
+                    account["outstanding"] == 0 and account["reclaimed"] > 0 and
+                    account["acquired"] == account["released"] + account["reclaimed"] and account["error"] == "",
+                    stop_unload_s=round(took, 3), stopped=STATES[stopped["state"]], **account)
+        return account
+
+    def diag(self, cycles):
+        seconds = self.install(self.elf_dir / "rep4_diag.app.elf", DIAG_ID, "ABI4 Diagnostics")
+        self.record("install diag", True, seconds=round(seconds, 2))
+        accounts = [self.diag_cycle(index) for index in range(cycles)]
+        before = [a["before"] for a in accounts]
+        after = [a["after"] for a in accounts]
+        # internal free, internal largest, PSRAM free, exec free, exec largest
+        self.record("diag memory stable across cycles",
+                    max(b[0] for b in before) - min(b[0] for b in before) <= 2048 and
+                    max(b[2] for b in before) - min(b[2] for b in before) <= 2048,
+                    before=before, after=after)
+        self.remove(DIAG_ID)
+
+    def early(self, count, seed, window):
+        generator = random.Random(seed)
+        self.install(self.elf_dir / "rep4_diag.app.elf", DIAG_ID, "ABI4 Diagnostics")
+        for index in range(count):
+            delay = generator.uniform(*window)
+            offset, running = self.launch(DIAG_ID)
+            time.sleep(delay)
+            phase = re.findall(r"DIAG (\S+)", self.log_since(offset))
+            before = self.status()
+            stopped, unloaded, took = self.stop_unload(running["instance"])
+            account = self.accounting(unloaded)
+            self.record(f"early[{index}] stop at {delay:.2f}s", account["state"] == "UNLOADED" and
+                        account["alloc"] == 0 and account["outstanding"] == 0 and
+                        account["acquired"] == account["released"] + account["reclaimed"],
+                        last=phase[-1] if phase else None, stop_unload_s=round(took, 3),
+                        at_stop=dict(resources=before["resources"], timer=before["timer"], queue=before["queue"],
+                                     alloc=before["alloc"]), **account)
+        self.remove(DIAG_ID)
+
+    def ack(self, holds_ms):
+        self.install(self.elf_dir / "rep4_diag.app.elf", DIAG_ID, "ABI4 Diagnostics")
+        timeout_ms = 200  # CONFIG_ROUNDIE_REP4_ACK_TIMEOUT_US of the image under test
+        for hold_ms in holds_ms:
+            offset, running = self.launch(DIAG_ID)
+            instance = running["instance"]
+            blocked_before = self.status()["ack"][1]
+            time.sleep(1.0)
+            self.elf_request(f"HOLD {instance} {hold_ms}")
+            started = time.monotonic()
+            self.control("stop", instance)
+            self.wait_state({"STOPPED"}, 10)
+            unload_at = time.monotonic()
+            self.control("unload", instance)
+            seen = set()
+            deadline = time.monotonic() + hold_ms / 1000 + 10
+            status = self.status()
+            while STATES[status["state"]] != "UNLOADED" and time.monotonic() < deadline:
+                seen.add(STATES[status["state"]])
+                time.sleep(0.02)
+                status = self.status()
+            took = time.monotonic() - started
+            holds, blocked, wait_us, wait_max_us = status["ack"]
+            # The wait starts with UNLOAD, not with HOLD: the hold has
+            # hold_ms - (unload - hold) left, give or take a serial round trip.
+            left_ms = hold_ms - (unload_at - started) * 1000
+            blocked_expected = left_ms > timeout_ms + 40
+            ambiguous = abs(left_ms - timeout_ms) <= 40
+            account = self.accounting(status)
+            self.record(f"ack hold {hold_ms} ms", STATES[status["state"]] == "UNLOADED" and holds == 0 and
+                        (ambiguous or (blocked - blocked_before == 1) == blocked_expected) and
+                        (ambiguous or ("UNLOAD_BLOCKED" in seen) == blocked_expected) and
+                        account["alloc"] == 0 and account["outstanding"] == 0 and
+                        (left_ms <= 0 or abs(wait_us / 1000 - left_ms) < 40),
+                        seen=sorted(seen), ack=status["ack"], host_s=round(took, 3), left_ms=round(left_ms, 1),
+                        unload_blocked_delta=blocked - blocked_before, after=status["after"], error=status["error"])
+        self.remove(DIAG_ID)
+
+    def fault(self, number):
+        elf = self.elf_dir / f"rep4_fault{number}.app.elf"
+        self.install(elf, FAULT_ID, f"ABI4 Fault {number}")
+        safe_before = self.json_tool("roundie_safe.py", "status")
+        offset, running = self.launch(FAULT_ID)
+        instance = running["instance"]
+        details = {"launch_state": STATES[running["state"]], "launch_error": running["error"]}
+        if number in (2, 3, 4):
+            restarted = self.wait_log(r"rst:0x|ESP-ROM:|Rebooting|abort\(\)|Guru Meditation|Task watchdog", offset, 30)
+            booted = self.wait_log(r"BootGuard reset=\d+", offset, 60)
+            time.sleep(5)
+            text = self.log_since(offset)
+            safe = self.json_tool("roundie_safe.py", "status")
+            crash = self.json_tool("roundie_safe.py", "crash-stored")
+            cause = self.json_tool("roundie_safe.py", "cause")
+            (self.work / f"fault{number}.log").write_text(text)
+            (self.work / f"fault{number}-crash.json").write_text(json.dumps(crash, indent=1))
+            record = crash.get("crash", {})
+            details.update(restart=restarted.group(0) if restarted else None,
+                           boot=booted.group(0) if booted else None, safe=safe["safe"], reason=safe["reason"],
+                           latch=safe["latch"], crash_origin=record.get("origin"), crash_fault=record.get("fault"),
+                           crash_digest=record.get("digest"), raw_reset=record.get("raw_reset"),
+                           cause_latch=cause.get("cause", {}).get("latch"),
+                           panic=[l for l in text.splitlines() if re.search(r"Guru|panic|watchdog|Backtrace|stack", l)][:8])
+            # docs/crash-diagnostics.md: the record names the application
+            # (origin app_*); fault 4 is a stack overflow of either kind.
+            origin = record.get("origin") or ""
+            named = origin.endswith("stack_overflow") if number == 4 else origin.startswith("app_")
+            passed = booted is not None and safe["safe"] == 0 and named
+            if number == 2:
+                passed = passed and "watchdog" in text.lower()
+            self.record(f"fault{number}", passed, safe_before=safe_before["safe"], **details)
+            if safe["safe"] != 0:
+                self.tool("roundie_safe.py", "reboot", check=False)
+                time.sleep(15)
+        else:
+            if number in (1, 6):
+                self.wait_log(r"DIAG (summary|fault \d now)", offset, 10)
+                time.sleep(2)
+            status = self.status()
+            text = self.log_since(offset)
+            (self.work / f"fault{number}.log").write_text(text)
+            diag = [l.split("rep_app: ", 1)[-1] for l in text.splitlines() if "DIAG " in l]
+            if STATES[status["state"]] not in ("UNLOADED", "STOPPED"):
+                _, unloaded, _ = self.stop_unload(instance)
+            else:
+                if STATES[status["state"]] == "STOPPED":
+                    self.control("unload", instance)
+                unloaded = self.wait_state({"UNLOADED"}, 10)
+            account = self.accounting(unloaded)
+            details.update(state_after=STATES[status["state"]], error_after=status["error"],
+                           over_budget_running=status["over_budget"], callback_max_running_us=status["callback_max_us"],
+                           diag=diag, warnings=[l for l in text.splitlines() if "xceeded" in l][:4], **account)
+            if number == 1:
+                passed = (status["over_budget"] > 0 and STATES[status["state"]] == "RUNNING" and
+                          account["state"] == "UNLOADED" and account["alloc"] == 0)
+            elif number == 5:
+                passed = (status["error"] == "callback-start-or-policy" and account["state"] == "UNLOADED" and
+                          account["alloc"] == 0 and account["outstanding"] == 0)
+            else:
+                passed = (not any(" FAIL" in l for l in diag) and any("summary" in l for l in diag) and
+                          account["state"] == "UNLOADED")
+            self.record(f"fault{number}", passed, **details)
+        self.remove(FAULT_ID)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--port", required=True)
+    parser.add_argument("--log", required=True)
+    parser.add_argument("--elf-dir", required=True)
+    parser.add_argument("--report", required=True)
+    parser.add_argument("--only", default="diag,early,ack,fault")
+    parser.add_argument("--cycles", type=int, default=10)
+    parser.add_argument("--early", type=int, default=10)
+    parser.add_argument("--early-window", default="0.3,12.0")
+    parser.add_argument("--holds", default="20,100,180,250,1000,3000")
+    parser.add_argument("--faults", default="1,2,3,4,5,6")
+    parser.add_argument("--seed", type=int, default=4)
+    args = parser.parse_args()
+    runner = Runner(args)
+    only = set(args.only.split(","))
+    runner.report["baseline"] = runner.status()
+    try:
+        if "diag" in only:
+            runner.diag(args.cycles)
+        if "early" in only:
+            runner.early(args.early, args.seed, tuple(float(v) for v in args.early_window.split(",")))
+        if "ack" in only:
+            runner.ack([int(v) for v in args.holds.split(",")])
+        if "fault" in only:
+            for number in (int(n) for n in args.faults.split(",")):
+                runner.fault(number)
+    finally:
+        runner.report["finished"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+        runner.report["final"] = runner.status()
+        runner.report_path.write_text(json.dumps(runner.report, indent=1))
+    failed = [step["step"] for step in runner.report["steps"] if step["result"] != "PASS"]
+    print(f"{len(runner.report['steps']) - len(failed)} PASS, {len(failed)} FAIL: {failed}")
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == "__main__":
+    main()
