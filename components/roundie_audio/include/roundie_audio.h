@@ -14,6 +14,7 @@ typedef struct roundie_board roundie_board_t; /* roundie_board.h */
 #define ROUNDIE_AUDIO_SAMPLE_RATE 16000U       /* tones and the melody */
 #define ROUNDIE_AUDIO_RING_BYTES 16384U         /* the stream's PCM ring, a power of two */
 #define ROUNDIE_AUDIO_PREBUFFER_MS 100U         /* buffered before playback starts or resumes */
+#define ROUNDIE_AUDIO_CHUNK_FRAMES 256U         /* a stream plays this many frames at a time */
 #define ROUNDIE_AUDIO_PAUSE_AFTER_MS 500U       /* an underrun this long closes the codec and the amplifier */
 #define ROUNDIE_AUDIO_MASTER_DEFAULT 70U        /* system volume, a share of the cap */
 #define ROUNDIE_AUDIO_OWNER_DIAGNOSTIC UINT32_MAX /* RA1 self-test; application instances never reach it */
@@ -43,7 +44,8 @@ typedef struct {
  * Safe Mode. Failure leaves audio unavailable and does not affect anything else. */
 esp_err_t roundie_audio_init(roundie_board_t *board);
 /* A tone from the system. volume_percent 0..100 is a share of the system cap.
- * Refused while a tone plays or when audio is unavailable. */
+ * Refused while a tone or a stream without a client plays, or when audio is
+ * unavailable; an application session gives way (ROUNDIE_AUDIO_END_PREEMPTED). */
 esp_err_t roundie_audio_play_tone(uint32_t frequency_hz, uint32_t duration_ms, uint8_t volume_percent);
 /* Development: a built-in single-voice melody (the theme of Pachelbel's Canon, simplified,
  * about 19 s) so the output can be judged by ear. Same volume rule as a tone. */
@@ -62,6 +64,36 @@ int32_t roundie_audio_stream_write(roundie_audio_stream_t stream, const void *pc
 int32_t roundie_audio_stream_writable(roundie_audio_stream_t stream);
 /* Asynchronous. drain plays what is buffered first; otherwise it is dropped at once. */
 void roundie_audio_stream_close(roundie_audio_stream_t stream, bool drain);
+/* An application session (ABI 4 audio_out). The callbacks run on the audio
+ * task with no audio lock held and get back the context given at open:
+ * phase on each playback phase change, alive before each service pass (false
+ * ends the session, ROUNDIE_AUDIO_END_CLOSED), ended exactly once after the
+ * stream was released. A session gives way to a system tone or melody, which
+ * ends it with ROUNDIE_AUDIO_END_PREEMPTED. */
+#define ROUNDIE_AUDIO_END_DRAINED 1U   /* closed with drain, all played */
+#define ROUNDIE_AUDIO_END_CLOSED 2U    /* closed without drain, or the owner is gone */
+#define ROUNDIE_AUDIO_END_PREEMPTED 3U /* a system sound took the speaker */
+#define ROUNDIE_AUDIO_END_FAILED 4U    /* codec open or write failed */
+/* Other values are the caller's, through roundie_audio_stream_end(). */
+typedef struct {
+    void (*phase)(uint32_t context, uint8_t phase, uint32_t underruns); /* roundie_playback_phase_t */
+    bool (*alive)(uint32_t context);
+    void (*ended)(uint32_t context, uint32_t reason, uint32_t underruns);
+} roundie_audio_client_t;
+roundie_audio_stream_t roundie_audio_stream_open_client(uint32_t owner, uint32_t sample_rate, uint8_t channels,
+                                                        uint8_t volume_percent, const roundie_audio_client_t *client,
+                                                        uint32_t context);
+/* Asynchronous, no drain: the client's ended() gets `reason`. */
+void roundie_audio_stream_end(roundie_audio_stream_t stream, uint32_t reason);
+typedef struct {
+    uint8_t phase;      /* roundie_playback_phase_t */
+    bool closing;
+    uint32_t buffered;  /* bytes in the ring */
+    uint32_t writable;  /* whole frames' bytes a write would accept */
+    uint32_t underruns; /* of this stream */
+} roundie_audio_stream_info_t;
+/* False for a stale or closed handle. */
+bool roundie_audio_stream_info(roundie_audio_stream_t stream, roundie_audio_stream_info_t *out);
 /* Discards the owner's stream and waits (bounded) until the task released it. True when the
  * owner has no stream afterwards. For an application unload. */
 bool roundie_audio_release_owner(uint32_t owner, uint32_t timeout_ms);

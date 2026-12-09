@@ -23,7 +23,7 @@
 #include "roundie_stream.h"
 #include "vhw.h"
 
-#define CHUNK_FRAMES 256U
+#define CHUNK_FRAMES ROUNDIE_AUDIO_CHUNK_FRAMES
 #define LEAD_CHUNKS 2U          /* queued in SDL before the thread waits, about 32 ms at 16 kHz */
 #define POLL_MS 5U
 #define DRAIN_WAIT_MS 500U      /* bound on playing out what SDL holds at a drained close */
@@ -43,6 +43,10 @@ typedef struct {
     roundie_ring_t ring;
     roundie_playback_t playback;
     bool device_open; /* the SDL stream is playing this stream's format */
+    const roundie_audio_client_t *client; /* as in the firmware (roundie_audio.h) */
+    uint32_t context;
+    uint32_t end_reason;
+    uint8_t reported_phase;
 } stream_t;
 
 static SDL_AudioStream *output;
@@ -73,8 +77,9 @@ static uint8_t volume_for_master(void)
     return (uint8_t)((uint32_t)atomic_load(&master_percent) * ROUNDIE_AUDIO_MAX_PERCENT / 100U);
 }
 
-/* Audio thread only. Plays out (drain) or drops what SDL holds, then frees the stream. */
-static void stream_release(bool play_out)
+/* Audio thread only. Plays out (drain) or drops what SDL holds, then frees the stream and
+ * tells the client why it ended (its own reason wins over `reason`). */
+static void stream_release(bool play_out, uint32_t reason)
 {
     if (stream.device_open) {
         if (play_out) {
@@ -89,6 +94,15 @@ static void stream_release(bool play_out)
         stream.device_open = false;
     }
     pthread_mutex_lock(&stream_mutex);
+    const roundie_audio_client_t *client = stream.client;
+    uint32_t context = stream.context;
+    uint32_t underruns = stream.playback.underruns;
+    if (stream.end_reason != 0) {
+        reason = stream.end_reason;
+    }
+    stream.client = NULL;
+    stream.context = 0;
+    stream.end_reason = 0;
     total_underruns += stream.playback.underruns;
     total_pauses += stream.playback.pauses;
     free(stream.storage);
@@ -103,6 +117,34 @@ static void stream_release(bool play_out)
     roundie_unlock(&status_lock);
     atomic_store(&busy, false);
     pthread_mutex_unlock(&stream_mutex);
+    if (client != NULL) {
+        client->ended(context, reason, underruns);
+    }
+}
+
+/* Audio thread only, no lock held. */
+static void stream_check_owner(void)
+{
+    if (stream.client == NULL || stream.closing || stream.client->alive(stream.context)) {
+        return;
+    }
+    pthread_mutex_lock(&stream_mutex);
+    if (!stream.closing) {
+        stream.closing = true;
+        stream.drain = false;
+        stream.end_reason = ROUNDIE_AUDIO_END_CLOSED;
+    }
+    pthread_mutex_unlock(&stream_mutex);
+}
+
+/* Audio thread only, no lock held. */
+static void stream_report_phase(void)
+{
+    uint8_t phase = (uint8_t)stream.playback.phase;
+    if (stream.client != NULL && phase != stream.reported_phase) {
+        stream.reported_phase = phase;
+        stream.client->phase(stream.context, phase, stream.playback.underruns);
+    }
 }
 
 static bool output_unavailable(void)
@@ -118,11 +160,12 @@ static void stream_service(void)
     static int16_t stereo[2U * CHUNK_FRAMES];
     static int16_t pcm[2U * CHUNK_FRAMES];
     const size_t chunk_bytes = (size_t)CHUNK_FRAMES * stream.channels * sizeof(int16_t);
+    stream_check_owner();
     for (;;) {
         if (stream.device_open && output_unavailable()) {
             ESP_LOGE(TAG, "write: output device unavailable (lab)");
             count_error();
-            stream_release(false);
+            stream_release(false, ROUNDIE_AUDIO_END_FAILED);
             return;
         }
         pthread_mutex_lock(&stream_mutex);
@@ -131,10 +174,11 @@ static void stream_service(void)
         size_t used = roundie_ring_used(&stream.ring);
         pthread_mutex_unlock(&stream_mutex);
         if (closing && !drain) {
-            stream_release(false);
+            stream_release(false, ROUNDIE_AUDIO_END_CLOSED);
             return;
         }
         if (stream.device_open && SDL_GetAudioStreamQueued(output) >= (int)(LEAD_CHUNKS * sizeof(stereo))) {
+            stream_report_phase();
             return; /* the "codec" is busy: come back after a poll */
         }
         if (vhw_take_underrun()) {
@@ -154,14 +198,14 @@ static void stream_service(void)
             if (output_unavailable()) {
                 ESP_LOGE(TAG, "open: output device unavailable (lab)");
                 count_error();
-                stream_release(false);
+                stream_release(false, ROUNDIE_AUDIO_END_FAILED);
                 return;
             }
             if (!SDL_SetAudioStreamFormat(output, &format, NULL) ||
                 !SDL_SetAudioStreamGain(output, (float)volume / 100.0f) || !SDL_ResumeAudioStreamDevice(output)) {
                 ESP_LOGE(TAG, "open: %s", SDL_GetError());
                 count_error();
-                stream_release(false);
+                stream_release(false, ROUNDIE_AUDIO_END_FAILED);
                 return;
             }
             stream.device_open = true;
@@ -179,14 +223,14 @@ static void stream_service(void)
             roundie_pcm_to_stereo(pcm, frames, stream.channels, stream.gain_q15, stereo);
             if (frames > 0 && !SDL_PutAudioStreamData(output, stereo, (int)(frames * 2U * sizeof(int16_t)))) {
                 count_error();
-                stream_release(false);
+                stream_release(false, ROUNDIE_AUDIO_END_FAILED);
                 return;
             }
         } else if (action == ROUNDIE_PLAYBACK_ACTION_SILENCE) {
             memset(stereo, 0, sizeof(stereo));
             if (!SDL_PutAudioStreamData(output, stereo, (int)sizeof(stereo))) {
                 count_error();
-                stream_release(false);
+                stream_release(false, ROUNDIE_AUDIO_END_FAILED);
                 return;
             }
         } else if (action == ROUNDIE_PLAYBACK_ACTION_PAUSE) {
@@ -197,11 +241,13 @@ static void stream_service(void)
             status.playing = false;
             roundie_unlock(&status_lock);
         } else if (action == ROUNDIE_PLAYBACK_ACTION_FINISH) {
-            stream_release(true);
+            stream_release(true, ROUNDIE_AUDIO_END_DRAINED);
             return;
         } else {
+            stream_report_phase();
             return; /* WAIT */
         }
+        stream_report_phase();
     }
 }
 
@@ -291,6 +337,13 @@ void roundie_audio_set_master(uint8_t percent)
 roundie_audio_stream_t roundie_audio_stream_open(uint32_t owner, uint32_t sample_rate, uint8_t channels,
                                                  uint8_t volume_percent)
 {
+    return roundie_audio_stream_open_client(owner, sample_rate, channels, volume_percent, NULL, 0);
+}
+
+roundie_audio_stream_t roundie_audio_stream_open_client(uint32_t owner, uint32_t sample_rate, uint8_t channels,
+                                                        uint8_t volume_percent, const roundie_audio_client_t *client,
+                                                        uint32_t context)
+{
     roundie_audio_status_t current;
     roundie_audio_status(&current);
     if (!current.initialized || !valid_rate(sample_rate) || (channels != 1U && channels != 2U) ||
@@ -316,6 +369,10 @@ roundie_audio_stream_t roundie_audio_stream_open(uint32_t owner, uint32_t sample
     stream.closing = false;
     stream.drain = false;
     stream.device_open = false;
+    stream.client = client;
+    stream.context = context;
+    stream.end_reason = 0;
+    stream.reported_phase = (uint8_t)ROUNDIE_PLAYBACK_WAITING;
     size_t prebuffer = (size_t)sample_rate * channels * sizeof(int16_t) * ROUNDIE_AUDIO_PREBUFFER_MS / 1000U;
     if (prebuffer > ROUNDIE_AUDIO_RING_BYTES / 2U) {
         prebuffer = ROUNDIE_AUDIO_RING_BYTES / 2U;
@@ -374,6 +431,41 @@ void roundie_audio_stream_close(roundie_audio_stream_t handle, bool drain)
         stream.closing = true;
     }
     pthread_mutex_unlock(&stream_mutex);
+}
+
+void roundie_audio_stream_end(roundie_audio_stream_t handle, uint32_t reason)
+{
+    if (handle == 0) {
+        return;
+    }
+    pthread_mutex_lock(&stream_mutex);
+    if (stream.open && stream.generation == handle && stream.end_reason == 0) {
+        stream.drain = false;
+        stream.closing = true;
+        stream.end_reason = reason;
+    }
+    pthread_mutex_unlock(&stream_mutex);
+}
+
+bool roundie_audio_stream_info(roundie_audio_stream_t handle, roundie_audio_stream_info_t *out)
+{
+    memset(out, 0, sizeof(*out));
+    if (handle == 0) {
+        return false;
+    }
+    pthread_mutex_lock(&stream_mutex);
+    bool found = stream.open && stream.generation == handle;
+    if (found) {
+        uint32_t frame_bytes = (uint32_t)stream.channels * (uint32_t)sizeof(int16_t);
+        uint32_t space = (uint32_t)roundie_ring_free(&stream.ring);
+        out->phase = (uint8_t)stream.playback.phase;
+        out->closing = stream.closing;
+        out->buffered = (uint32_t)roundie_ring_used(&stream.ring);
+        out->writable = stream.closing ? 0 : space - space % frame_bytes;
+        out->underruns = stream.playback.underruns;
+    }
+    pthread_mutex_unlock(&stream_mutex);
+    return found;
 }
 
 bool roundie_audio_release_owner(uint32_t owner, uint32_t timeout_ms)

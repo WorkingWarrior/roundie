@@ -13,7 +13,7 @@
 #include "roundie_stream.h"
 #include "roundie_tone.h"
 
-#define CHUNK_FRAMES 256U
+#define CHUNK_FRAMES ROUNDIE_AUDIO_CHUNK_FRAMES
 #define TONE_AMPLITUDE 16000 /* half of full scale: headroom for the codec and the amplifier */
 #define TASK_STACK 4096
 #define TASK_PRIORITY 4
@@ -59,6 +59,9 @@ static roundie_audio_status_t status;
 static portMUX_TYPE status_lock = portMUX_INITIALIZER_UNLOCKED;
 static _Atomic bool busy; /* a tone, the melody or a stream owns the codec */
 static _Atomic bool stop_requested;
+/* A system sound preempted a session: the release keeps busy for it. Written
+ * under stream_mutex. */
+static bool handover;
 static _Atomic uint8_t master_percent = ROUNDIE_AUDIO_MASTER_DEFAULT;
 
 /* The one PCM stream. Fields below the mutex line are written under stream_mutex; the ring is lock-free
@@ -76,6 +79,10 @@ typedef struct {
     roundie_ring_t ring;
     roundie_playback_t playback;
     bool codec_open;
+    const roundie_audio_client_t *client; /* NULL for a system or ABI 3 stream */
+    uint32_t context;
+    uint32_t end_reason;    /* set by an end, a preemption or a dead owner; 0: the caller's */
+    uint8_t reported_phase; /* audio task only: the last phase given to the client */
 } stream_t;
 
 static stream_t stream;
@@ -178,8 +185,9 @@ static uint8_t codec_volume_for_master(void)
     return (uint8_t)((uint32_t)atomic_load(&master_percent) * ROUNDIE_AUDIO_MAX_PERCENT / 100U);
 }
 
-/* Audio task only. Gives the codec and the ring back and clears the stream. */
-static void stream_release(void)
+/* Audio task only. Gives the codec and the ring back and clears the stream;
+ * then tells the client why it ended (its own reason wins over `reason`). */
+static void stream_release(uint32_t reason)
 {
     if (stream.codec_open) {
         static int16_t silence[2U * CHUNK_FRAMES];
@@ -189,6 +197,15 @@ static void stream_release(void)
         stream.codec_open = false;
     }
     xSemaphoreTake(stream_mutex, portMAX_DELAY);
+    const roundie_audio_client_t *client = stream.client;
+    uint32_t context = stream.context;
+    uint32_t underruns = stream.playback.underruns;
+    if (stream.end_reason != 0) {
+        reason = stream.end_reason;
+    }
+    stream.client = NULL;
+    stream.context = 0;
+    stream.end_reason = 0;
     total_underruns += stream.playback.underruns;
     total_pauses += stream.playback.pauses;
     heap_caps_free(stream.storage);
@@ -201,8 +218,40 @@ static void stream_release(void)
     status.playing = false;
     status.plays++;
     portEXIT_CRITICAL(&status_lock);
-    atomic_store(&busy, false);
+    if (handover) {
+        handover = false; /* busy stays: the preempting sound plays next */
+    } else {
+        atomic_store(&busy, false);
+    }
     xSemaphoreGive(stream_mutex);
+    if (client != NULL) {
+        client->ended(context, reason, underruns);
+    }
+}
+
+/* Audio task only, no lock held: a session whose owner is gone ends. */
+static void stream_check_owner(void)
+{
+    if (stream.client == NULL || stream.closing || stream.client->alive(stream.context)) {
+        return;
+    }
+    xSemaphoreTake(stream_mutex, portMAX_DELAY);
+    if (!stream.closing) {
+        stream.closing = true;
+        stream.drain = false;
+        stream.end_reason = ROUNDIE_AUDIO_END_CLOSED;
+    }
+    xSemaphoreGive(stream_mutex);
+}
+
+/* Audio task only, no lock held. */
+static void stream_report_phase(void)
+{
+    uint8_t phase = (uint8_t)stream.playback.phase;
+    if (stream.client != NULL && phase != stream.reported_phase) {
+        stream.reported_phase = phase;
+        stream.client->phase(stream.context, phase, stream.playback.underruns);
+    }
 }
 
 /* Audio task only: decides and plays chunks until it has to wait. */
@@ -211,9 +260,10 @@ static void stream_service(void)
     static int16_t stereo[2U * CHUNK_FRAMES];
     static int16_t pcm[2U * CHUNK_FRAMES];
     const size_t chunk_bytes = (size_t)CHUNK_FRAMES * stream.channels * sizeof(int16_t);
+    stream_check_owner();
     for (;;) {
         if (stream.closing && !stream.drain) {
-            stream_release();
+            stream_release(ROUNDIE_AUDIO_END_CLOSED);
             return;
         }
         stream.playback.drain = stream.closing && stream.drain;
@@ -228,7 +278,7 @@ static void stream_service(void)
             uint8_t volume = codec_volume_for_master();
             if (esp_codec_dev_open(device, &format) != ESP_CODEC_DEV_OK) {
                 count_error();
-                stream_release();
+                stream_release(ROUNDIE_AUDIO_END_FAILED);
                 return;
             }
             stream.codec_open = true;
@@ -247,14 +297,14 @@ static void stream_service(void)
             roundie_pcm_to_stereo(pcm, frames, stream.channels, stream.gain_q15, stereo);
             if (frames > 0 && esp_codec_dev_write(device, stereo, (int)(frames * 2U * sizeof(int16_t))) != ESP_CODEC_DEV_OK) {
                 count_error();
-                stream_release();
+                stream_release(ROUNDIE_AUDIO_END_FAILED);
                 return;
             }
         } else if (action == ROUNDIE_PLAYBACK_ACTION_SILENCE) {
             memset(stereo, 0, sizeof(stereo));
             if (esp_codec_dev_write(device, stereo, (int)sizeof(stereo)) != ESP_CODEC_DEV_OK) {
                 count_error();
-                stream_release();
+                stream_release(ROUNDIE_AUDIO_END_FAILED);
                 return;
             }
         } else if (action == ROUNDIE_PLAYBACK_ACTION_PAUSE) {
@@ -264,11 +314,13 @@ static void stream_service(void)
             status.playing = false;
             portEXIT_CRITICAL(&status_lock);
         } else if (action == ROUNDIE_PLAYBACK_ACTION_FINISH) {
-            stream_release();
+            stream_release(ROUNDIE_AUDIO_END_DRAINED);
             return;
         } else {
+            stream_report_phase();
             return; /* WAIT: look at the queue again after one tick */
         }
+        stream_report_phase();
     }
 }
 
@@ -279,6 +331,9 @@ static void audio_task(void *argument)
     for (;;) {
         TickType_t wait = stream.open ? POLL_TICKS : portMAX_DELAY;
         if (xQueueReceive(requests, &request, wait) == pdTRUE && !request.wake) {
+            if (stream.open) {
+                stream_service(); /* a preempted session: released before the sound */
+            }
             play(&request);
             atomic_store(&stop_requested, false);
             atomic_store(&busy, false);
@@ -287,6 +342,44 @@ static void audio_task(void *argument)
             stream_service();
         }
     }
+}
+
+/* Under stream_mutex: an application session ends and hands the speaker
+ * over (section 12.7: a system sound outranks a foreground application). */
+static bool preempt_session_locked(void)
+{
+    if (!stream.open || stream.client == NULL || handover) {
+        return false;
+    }
+    stream.closing = true;
+    stream.drain = false;
+    stream.end_reason = ROUNDIE_AUDIO_END_PREEMPTED;
+    handover = true;
+    return true;
+}
+
+static esp_err_t request_sound(const tone_request_t *request)
+{
+    bool expected = false;
+    if (atomic_compare_exchange_strong(&busy, &expected, true)) {
+        atomic_store(&stop_requested, false);
+        if (xQueueSend(requests, request, 0) != pdTRUE) {
+            atomic_store(&busy, false);
+            return ESP_ERR_INVALID_STATE;
+        }
+        return ESP_OK;
+    }
+    if (stream_mutex == NULL || xSemaphoreTake(stream_mutex, pdMS_TO_TICKS(MUTEX_WAIT_MS)) != pdTRUE) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    bool preempted = preempt_session_locked();
+    if (preempted) {
+        atomic_store(&stop_requested, false);
+        /* Replaces a pending wake: the request wakes the task too. */
+        xQueueOverwrite(requests, request);
+    }
+    xSemaphoreGive(stream_mutex);
+    return preempted ? ESP_OK : ESP_ERR_INVALID_STATE;
 }
 
 esp_err_t roundie_audio_init(roundie_board_t *board)
@@ -324,17 +417,8 @@ esp_err_t roundie_audio_play_tone(uint32_t frequency_hz, uint32_t duration_ms, u
         duration_ms > TONE_MAX_MS || volume_percent > 100U) {
         return ESP_ERR_INVALID_ARG;
     }
-    bool expected = false;
-    if (!atomic_compare_exchange_strong(&busy, &expected, true)) {
-        return ESP_ERR_INVALID_STATE;
-    }
-    atomic_store(&stop_requested, false);
     const tone_request_t request = {frequency_hz, duration_ms, volume_percent, false, false};
-    if (xQueueSend(requests, &request, 0) != pdTRUE) {
-        atomic_store(&busy, false);
-        return ESP_ERR_INVALID_STATE;
-    }
-    return ESP_OK;
+    return request_sound(&request);
 }
 
 esp_err_t roundie_audio_play_melody(uint8_t volume_percent)
@@ -345,17 +429,8 @@ esp_err_t roundie_audio_play_melody(uint8_t volume_percent)
     if (volume_percent > 100U) {
         return ESP_ERR_INVALID_ARG;
     }
-    bool expected = false;
-    if (!atomic_compare_exchange_strong(&busy, &expected, true)) {
-        return ESP_ERR_INVALID_STATE;
-    }
-    atomic_store(&stop_requested, false);
     const tone_request_t request = {0, 0, volume_percent, true, false};
-    if (xQueueSend(requests, &request, 0) != pdTRUE) {
-        atomic_store(&busy, false);
-        return ESP_ERR_INVALID_STATE;
-    }
-    return ESP_OK;
+    return request_sound(&request);
 }
 
 void roundie_audio_stop(void)
@@ -397,6 +472,13 @@ void roundie_audio_set_master(uint8_t percent)
 roundie_audio_stream_t roundie_audio_stream_open(uint32_t owner, uint32_t sample_rate, uint8_t channels,
                                                  uint8_t volume_percent)
 {
+    return roundie_audio_stream_open_client(owner, sample_rate, channels, volume_percent, NULL, 0);
+}
+
+roundie_audio_stream_t roundie_audio_stream_open_client(uint32_t owner, uint32_t sample_rate, uint8_t channels,
+                                                        uint8_t volume_percent, const roundie_audio_client_t *client,
+                                                        uint32_t context)
+{
     if (!status.initialized || !valid_rate(sample_rate) || (channels != 1U && channels != 2U) ||
         volume_percent > 100U) {
         return 0;
@@ -420,6 +502,10 @@ roundie_audio_stream_t roundie_audio_stream_open(uint32_t owner, uint32_t sample
     stream.closing = false;
     stream.drain = false;
     stream.codec_open = false;
+    stream.client = client;
+    stream.context = context;
+    stream.end_reason = 0;
+    stream.reported_phase = (uint8_t)ROUNDIE_PLAYBACK_WAITING;
     size_t prebuffer = (size_t)sample_rate * channels * sizeof(int16_t) * ROUNDIE_AUDIO_PREBUFFER_MS / 1000U;
     if (prebuffer > ROUNDIE_AUDIO_RING_BYTES / 2U) {
         prebuffer = ROUNDIE_AUDIO_RING_BYTES / 2U; /* 48 kHz stereo: 100 ms would not fit, playback never starts */
@@ -479,6 +565,39 @@ void roundie_audio_stream_close(roundie_audio_stream_t handle, bool drain)
         stream.closing = true;
     }
     xSemaphoreGive(stream_mutex);
+}
+
+void roundie_audio_stream_end(roundie_audio_stream_t handle, uint32_t reason)
+{
+    if (handle == 0 || stream_mutex == NULL || xSemaphoreTake(stream_mutex, pdMS_TO_TICKS(MUTEX_WAIT_MS)) != pdTRUE) {
+        return;
+    }
+    if (stream.open && stream.generation == handle && stream.end_reason == 0) {
+        stream.drain = false;
+        stream.closing = true;
+        stream.end_reason = reason;
+    }
+    xSemaphoreGive(stream_mutex);
+}
+
+bool roundie_audio_stream_info(roundie_audio_stream_t handle, roundie_audio_stream_info_t *out)
+{
+    memset(out, 0, sizeof(*out));
+    if (handle == 0 || stream_mutex == NULL || xSemaphoreTake(stream_mutex, pdMS_TO_TICKS(MUTEX_WAIT_MS)) != pdTRUE) {
+        return false;
+    }
+    bool found = stream.open && stream.generation == handle;
+    if (found) {
+        uint32_t frame_bytes = (uint32_t)stream.channels * (uint32_t)sizeof(int16_t);
+        uint32_t space = (uint32_t)roundie_ring_free(&stream.ring);
+        out->phase = (uint8_t)stream.playback.phase;
+        out->closing = stream.closing;
+        out->buffered = (uint32_t)roundie_ring_used(&stream.ring);
+        out->writable = stream.closing ? 0 : space - space % frame_bytes;
+        out->underruns = stream.playback.underruns;
+    }
+    xSemaphoreGive(stream_mutex);
+    return found;
 }
 
 bool roundie_audio_release_owner(uint32_t owner, uint32_t timeout_ms)
