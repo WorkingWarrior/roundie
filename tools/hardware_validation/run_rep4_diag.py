@@ -36,10 +36,13 @@ Steps:
          which must end the keep-on lease; display.txt is read with RE1
          APPDATA, then STOP, UNLOAD and the accounting; --cycles times.
   motion the motion service (section 12.9): the rep4_motion application samples
-         the accelerometer, then both sensors, then waits; the runner suspends
-         and resumes it, which must stop and restart sampling; motion.txt is
-         read with RE1 APPDATA, then STOP, UNLOAD and the accounting; --cycles
-         times. The board must lie still.
+         the accelerometer, both sensors, then the gyroscope alone, then
+         waits; the runner suspends and resumes it, which must stop and restart
+         sampling; then both sensors at the minimum period while the runner
+         measures RTC reads on the shared I2C bus and a GUI full-frame
+         benchmark, after the same measurement with no subscription;
+         motion.txt is read with RE1 APPDATA, then STOP, UNLOAD and the
+         accounting; --cycles times. The board must lie still.
   audio_out the audio_out service (section 12.6): the rep4_audio_out
          application plays and drains a session, starves one into UNDERRUN and
          PAUSED; the runner plays a system tone (RA1 TONE), which must preempt
@@ -411,9 +414,17 @@ class Runner:
                     account["acquired"] == account["released"] + account["reclaimed"],
                     stop_unload_s=round(took, 3), stopped=STATES[stopped["state"]], **account)
 
-    def report_file(self, package_id, name, instance, timeout):
+    def report_file(self, package_id, name, instance, timeout, written=None):
+        # Instance numbers start again after a restart, so a file left by an
+        # earlier boot can carry this instance: with `written` (the log
+        # marker the application prints after its last write since
+        # `offset`) the file is read only once this run wrote it.
         report = {}
         deadline = time.monotonic() + timeout
+        if written is not None:
+            marker, offset = written
+            if self.wait_log(rf"instance={instance} {marker}", offset, timeout) is None:
+                return report
         while time.monotonic() < deadline:
             data = self.appdata(package_id, name)
             if data is not None:
@@ -448,7 +459,8 @@ class Runner:
         time.sleep(2.0)
         off = self.json_tool("roundie_power.py", "status")
         self.tool("roundie_power.py", "screen-on")
-        report = self.report_file(DISPLAY_ID, "display.txt", instance, 45)
+        report = self.report_file(DISPLAY_ID, "display.txt", instance, 45,
+                                  ("DIAG display report written", offset))
         after = self.json_tool("roundie_power.py", "status")
         fresh = report.get("instance") == str(instance) and report.get("done") == "1"
         values = {key: int(value) for key, value in report.items() if re.fullmatch(r"-?\d+", value)}
@@ -474,6 +486,34 @@ class Runner:
         finally:
             self.remove(MOTION_ID)
 
+    def load_probe(self, rtc_samples=60, frames=120):
+        """Shared-bus and GUI load: RT1 DIAG RTC reads (their on-device
+        duration includes waiting for the I2C bus) and a full-frame GUI
+        benchmark (roundie_display.py bench)."""
+        import roundie_clock
+        import roundie_display
+        durations = []
+        with open_serial(self.port) as port:
+            for _ in range(rtc_samples):
+                try:
+                    durations.append(roundie_clock.query(port)["read_duration_us"])
+                except (roundie_clock.TransportError, roundie_clock.DeviceError):
+                    pass
+        with open_serial(self.port) as port:
+            bench = roundie_display.bench(port, frames)
+        durations.sort()
+        count = len(durations)
+        return {
+            "rtc_reads": count,
+            "rtc_median_us": durations[count // 2] if count else None,
+            "rtc_p90_us": durations[count * 9 // 10] if count else None,
+            "rtc_max_us": durations[-1] if count else None,
+            "frame_mean_us": round(bench["period_mean_us"]),
+            "frame_max_us": bench["period_max_us"],
+            "handler_mean_us": round(bench["handler_mean_us"]),
+            "handler_max_us": bench["handler_max_us"],
+        }
+
     def motion_cycle(self, index):
         offset, running = self.launch(MOTION_ID)
         instance = running["instance"]
@@ -484,12 +524,24 @@ class Runner:
         time.sleep(1.0)
         self.control("resume", instance)
         resumed = self.wait_state({"RUNNING"}, 5)
-        report = self.report_file(MOTION_ID, "motion.txt", instance, 45)
+        # The same screen with and without motion: the application holds no
+        # subscription first, then both sensors at the minimum period.
+        idle = None
+        loaded = None
+        if self.wait_log(r"DIAG motion ready for idle load", offset, 20) is not None:
+            idle = self.load_probe()
+        if self.wait_log(r"DIAG motion ready for load", offset, 20) is not None:
+            loaded = self.load_probe()
+        report = self.report_file(MOTION_ID, "motion.txt", instance, 45, ("DIAG motion report written", offset))
+        second = self.report_file(MOTION_ID, "motion2.txt", instance, 15)
+        report.update({key: value for key, value in second.items() if key not in ("instance", "done")})
+        fresh_second = second.get("instance") == str(instance) and second.get("done") == "1"
         fresh = report.get("instance") == str(instance) and report.get("done") == "1"
         values = {key: int(value) for key, value in report.items() if re.fullmatch(r"-?\d+", value)}
-        checks = fresh and values.get("fail", 1) == 0 and values.get("pass", 0) > 0 and values.get("phase") == 5
+        checks = fresh and values.get("fail", 1) == 0 and values.get("pass", 0) > 0 and values.get("phase") == 8 and fresh_second
         self.record(f"motion[{index}] checks", checks and STATES[suspended["state"]] == "SUSPENDED" and
-                    STATES[resumed["state"]] == "RUNNING", report=report, ready_marker=ready)
+                    STATES[resumed["state"]] == "RUNNING" and idle is not None and loaded is not None, report=report,
+                    ready_marker=ready, load_idle=idle, load_motion=loaded)
         stopped, unloaded, took = self.stop_unload(instance)
         account = self.accounting(unloaded)
         self.record(f"motion[{index}] reclaim", account["state"] == "UNLOADED" and account["alloc"] == 0 and
@@ -518,7 +570,8 @@ class Runner:
         time.sleep(0.5)
         self.control("resume", instance)
         resumed = self.wait_state({"RUNNING"}, 5)
-        report = self.report_file(AUDIO_OUT_ID, "audio_out.txt", instance, 45)
+        report = self.report_file(AUDIO_OUT_ID, "audio_out.txt", instance, 45,
+                                  ("DIAG audio report written", offset))
         fresh = report.get("instance") == str(instance) and report.get("done") == "1"
         values = {key: int(value) for key, value in report.items() if re.fullmatch(r"-?\d+", value)}
         # The tone was accepted (RA1 code 0; a refusal leaves no JSON), it

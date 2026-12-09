@@ -13,19 +13,31 @@
  *          then latest() UNAVAILABLE and no event for QUIET_US.
  *   BOTH   accelerometer and gyroscope (when present) at BOTH_PERIOD_US for
  *          BOTH_SAMPLES samples: both valid, rotation small at rest.
+ *   GYRO   the gyroscope alone (when present), as BOTH: the gyroscope valid,
+ *          the accelerometer masked.
  *   PAUSE  accelerometer again; logs "DIAG motion ready for suspend". The host
  *          suspends and resumes the application: no sample is delivered while
  *          suspended, the first after resume carries REP_EVENT_F_GAP and was
- *          taken after on_resume. Then the report.
+ *          taken after on_resume.
+ *   IDLE   no subscription for IDLE_US; logs "DIAG motion ready for idle
+ *          load": the host measures the same load without motion.
+ *   LOAD   both sensors at the minimum period for LOAD_SAMPLES samples; logs
+ *          "DIAG motion ready for load". The host loads the GUI and the shared
+ *          I2C bus meanwhile; the phase records sample to callback latency and
+ *          late intervals. Then the report.
+ * Each phase records the time from subscribe() to its first sample.
  * The result goes to "motion.txt" through the storage service; the host reads
  * it with RE1 APPDATA, so no log line decides it.
  *
+ * The report is two files (RE1 APPDATA returns at most 640 bytes):
  * motion.txt, one "key=value" per line: instance, pass, fail, failed, phase,
  * features, sensors, period_min_us, period_max_us, accel_range_mg,
  * gyro_range_dps, samples, coalesced, granted_us, interval_min_us,
  * interval_mean_us, interval_max_us, latency_mean_us, latency_max_us,
  * accel_x, accel_y, accel_z, magnitude_mg, gyro_x, gyro_y, gyro_z,
- * gyro_max_ddps, z_min, z_max, repeats, after_close, paused_events, gap_us, latest_ns, done=1. */
+ * gyro_max_ddps, z_min, z_max, repeats, after_close, paused_events, gap_us, latest_ns,
+ * done=1; then motion2.txt: instance, first_accel_us, first_both_us, first_gyro_us, first_load_us, gyro_samples, load_samples,
+ * load_latency_mean_us, load_latency_max_us, load_interval_max_us, load_late, done=1. */
 #include "rep/rep4.h"
 #include "rep/rep4_motion.h"
 #include "rep/rep4_storage.h"
@@ -35,7 +47,7 @@ REP4_MANIFEST(rep4_manifest, 0,
               REP4_USE(REP_SVC_MOTION, 1, 0),
               REP4_REQUIRE(REP_SVC_STORAGE, 1, 0, 0, 0));
 
-#define TIMEOUT_US 40000000U
+#define TIMEOUT_US 70000000U
 #define ACCEL_SAMPLES 100U
 #define BOTH_PERIOD_US 100000U
 #define BOTH_SAMPLES 20U
@@ -43,6 +55,8 @@ REP4_MANIFEST(rep4_manifest, 0,
 #define LATEST_CALLS 200U
 #define FAILED_NAMES 160U
 #define REPORT_BYTES 1000U
+#define LOAD_SAMPLES 1000U
+#define IDLE_US 12000000U
 
 enum {
     PHASE_START = 0,
@@ -50,6 +64,9 @@ enum {
     PHASE_QUIET, /* closed: no event may follow */
     PHASE_BOTH,
     PHASE_PAUSE, /* waiting for the host's suspend and resume */
+    PHASE_GYRO,
+    PHASE_IDLE, /* no subscription: the host measures the load without motion */
+    PHASE_LOAD, /* the host loads the GUI and the I2C bus */
     PHASE_DONE,
 };
 
@@ -96,10 +113,20 @@ static struct {
     uint64_t resumed_us;
     int64_t gap_us;        /* resume to the first sample after it */
     uint32_t latest_ns;
+    uint64_t subscribed_us;    /* when the current phase subscribed */
+    int64_t first_us[PHASE_DONE]; /* subscribe to the first sample, per phase */
+    uint32_t gyro_samples;
+    uint64_t load_latency_sum_us;
+    uint64_t load_latency_max_us;
+    uint64_t load_interval_max_us;
+    uint32_t load_late;        /* intervals above 1.5 periods */
+    uint64_t load_previous_us;
     rep_handle_t subscription;
     rep_handle_t quiet;
     rep_handle_t timeout;
     rep_handle_t report_write;
+    rep_handle_t second_write;
+    rep_handle_t idle;
 } diag;
 
 static char report[REPORT_BYTES];
@@ -261,6 +288,27 @@ static void write_report(void)
     }
 }
 
+/* After motion.txt: the second file. */
+static void write_second(void)
+{
+    report_length = 0;
+    field("instance", instance);
+    field("first_accel_us", diag.first_us[PHASE_ACCEL]);
+    field("first_both_us", diag.first_us[PHASE_BOTH]);
+    field("first_gyro_us", diag.first_us[PHASE_GYRO]);
+    field("first_load_us", diag.first_us[PHASE_LOAD]);
+    field("gyro_samples", diag.gyro_samples);
+    field("load_samples", diag.phase == PHASE_DONE ? LOAD_SAMPLES : 0);
+    field("load_latency_mean_us", mean((int64_t)diag.load_latency_sum_us, LOAD_SAMPLES));
+    field("load_latency_max_us", (int64_t)diag.load_latency_max_us);
+    field("load_interval_max_us", (int64_t)diag.load_interval_max_us);
+    field("load_late", diag.load_late);
+    text(report, sizeof(report), &report_length, "done=1\n");
+    if (storage->write(instance, "motion2.txt", report, report_length, &diag.second_write) != REP_OK) {
+        log_line("DIAG motion report-write FAIL");
+    }
+}
+
 static void finish(void)
 {
     diag.phase = PHASE_DONE;
@@ -274,6 +322,7 @@ static int32_t subscribe(uint32_t sensors, uint32_t period_us)
     diag.samples = 0;
     diag.last_sampled_us = 0;
     diag.last_sequence = 0;
+    diag.subscribed_us = now_us();
     return motion->subscribe(instance, sensors, period_us, &diag.subscription);
 }
 
@@ -297,6 +346,27 @@ static void start_both(void)
     diag.phase = PHASE_BOTH;
     uint32_t sensors = diag.info.sensors & (REP_MOTION_SENSOR_ACCEL | REP_MOTION_SENSOR_GYRO);
     check("subscribe-both", subscribe(sensors, BOTH_PERIOD_US) == REP_OK);
+}
+
+static void start_gyro(void)
+{
+    diag.phase = PHASE_GYRO;
+    check("subscribe-gyro", subscribe(REP_MOTION_SENSOR_GYRO, BOTH_PERIOD_US) == REP_OK);
+}
+
+static void start_idle(void)
+{
+    diag.phase = PHASE_IDLE;
+    check("idle-timer", core->timer_start(instance, IDLE_US, REP_TIMER_F_ONE_SHOT, &diag.idle) == REP_OK);
+    log_line("DIAG motion ready for idle load");
+}
+
+static void start_load(void)
+{
+    diag.phase = PHASE_LOAD;
+    uint32_t sensors = diag.info.sensors & (REP_MOTION_SENSOR_ACCEL | REP_MOTION_SENSOR_GYRO);
+    check("subscribe-load", subscribe(sensors, diag.info.period_min_us) == REP_OK);
+    log_line("DIAG motion ready for load");
 }
 
 static void start_pause(void)
@@ -344,8 +414,48 @@ static void sample_event(const rep_event_v4_t *event)
     }
     diag.last_sequence = event->revision;
     diag.last_sampled_us = event->monotonic_us;
+    if (diag.samples == 0 && diag.phase < PHASE_DONE && (event->flags & REP_EVENT_F_GAP) == 0) {
+        diag.first_us[diag.phase] = (int64_t)event->monotonic_us - (int64_t)diag.subscribed_us;
+    }
     diag.samples++;
     diag.total++;
+
+    if (diag.phase == PHASE_GYRO) {
+        /* Requested alone: the gyroscope valid, the accelerometer masked. */
+        check("gyro-only", (payload.flags & REP_MOTION_GYRO_VALID) != 0 &&
+                               (payload.flags & REP_MOTION_ACCEL_VALID) == 0);
+        check("gyro-only-rest", payload.gyro_ddps[0] < 100 && payload.gyro_ddps[0] > -100 &&
+                                    payload.gyro_ddps[1] < 100 && payload.gyro_ddps[1] > -100 &&
+                                    payload.gyro_ddps[2] < 100 && payload.gyro_ddps[2] > -100);
+        diag.gyro_samples++;
+        if (diag.samples == BOTH_SAMPLES) {
+            close_subscription();
+            start_pause();
+        }
+        return;
+    }
+    if (diag.phase == PHASE_LOAD) {
+        check("load-valid", (payload.flags & REP_MOTION_ACCEL_VALID) != 0);
+        diag.load_latency_sum_us += latency;
+        if (latency > diag.load_latency_max_us) {
+            diag.load_latency_max_us = latency;
+        }
+        if (diag.samples > 1U) {
+            uint64_t interval = event->monotonic_us - diag.load_previous_us;
+            if (interval > diag.load_interval_max_us) {
+                diag.load_interval_max_us = interval;
+            }
+            if (interval * 2U > (uint64_t)diag.info.period_min_us * 3U) {
+                diag.load_late++;
+            }
+        }
+        diag.load_previous_us = event->monotonic_us;
+        if (diag.samples == LOAD_SAMPLES) {
+            close_subscription();
+            finish();
+        }
+        return;
+    }
 
     check("accel-valid", (payload.flags & REP_MOTION_ACCEL_VALID) != 0);
     if (diag.total > 1U && payload.accel_mg[0] == diag.previous.accel_mg[0] &&
@@ -423,7 +533,11 @@ static void sample_event(const rep_event_v4_t *event)
             /* At rest: below 10 degree per second on every axis. */
             check("gyro-rest", diag.gyro_max_ddps < 100U);
             close_subscription();
-            start_pause();
+            if ((diag.info.sensors & REP_MOTION_SENSOR_GYRO) != 0) {
+                start_gyro();
+            } else {
+                start_pause();
+            }
         }
     } else if (diag.phase == PHASE_PAUSE && diag.resumed) {
         diag.gap_us = (int64_t)event->monotonic_us - (int64_t)diag.resumed_us;
@@ -431,7 +545,7 @@ static void sample_event(const rep_event_v4_t *event)
         check("resume-fresh", event->monotonic_us >= diag.resumed_us);
         check("paused-none", diag.paused_events == 0);
         close_subscription();
-        finish();
+        start_idle();
     }
 }
 
@@ -514,12 +628,24 @@ static int32_t on_event(const rep_context_v4_t *context, const rep_event_v4_t *e
         diag.quiet = 0;
         check("quiet", diag.after_close == 0);
         start_both();
+    } else if (event->service == REP_SVC_CORE && event->handle == diag.idle && diag.idle != 0) {
+        (void)core->handle_close(instance, diag.idle);
+        diag.idle = 0;
+        start_load();
     } else if (event->service == REP_SVC_CORE && event->handle == diag.timeout) {
         check("timeout", diag.phase == PHASE_DONE);
         write_report();
     } else if (event->service == REP_SVC_STORAGE && event->kind == REP_EVENT_COMPLETED &&
                event->handle == diag.report_write) {
         (void)core->handle_close(instance, diag.report_write);
+        if (event->status == REP_OK) {
+            write_second();
+        } else {
+            log_line("DIAG motion report-write FAIL");
+        }
+    } else if (event->service == REP_SVC_STORAGE && event->kind == REP_EVENT_COMPLETED &&
+               event->handle == diag.second_write) {
+        (void)core->handle_close(instance, diag.second_write);
         log_line(event->status == REP_OK ? "DIAG motion report written" : "DIAG motion report-write FAIL");
     }
     return REP_OK;
