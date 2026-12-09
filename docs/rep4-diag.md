@@ -170,12 +170,78 @@ Measurements (10 launches unless stated; minimum / median / maximum):
 
 Executor throughput under the flood is 24 deliveries/s on the board against 39
 on the desktop: each delivery takes about 41 ms for a 25 ms callback.
-Hypothesis, not measured separately: when a batch has used its budget the
-executor yields with `vTaskDelay(1)` (`executor.c`), which at
-`CONFIG_FREERTOS_HZ=100` lasts up to 10 ms plus the wait for the tick.
 
-The 4.8 KB difference in free internal RAM between the 0.3.102 and 0.3.103
-images was not analyzed; within each boot it did not change.
+**Measured cause (0.3.106–0.3.108, 2026-12-09, 8 diagnostic sessions).** The
+executor logs its loop timing when an image is released (`Executor session`,
+`executor.c`, measurement only). Every flood session gave the same numbers
+within 0.1 %: 49 steps that used the batch budget, 25.12 ms each (the
+callback), each followed by a yield (`vTaskDelay(1)`) of 14.81 ms on average
+and at most 14.83 ms, all 49 longer than a tick plus 1 ms, and the tick
+count advanced by exactly 1 across each yield (`yield_ticks=49`). So each
+delivery is 25.1 ms of callback plus 14.8 ms of yield, about 40 ms, which is
+the 24/s; the yield takes 37 % of the flood. Verified: the throughput limit
+is the yield after a budget-exhausting batch, not the callback or the event
+queue. Not explained: why a one-tick delay lasts 14.8 ms when the tick is
+10 ms. A consistent reading (hypothesis) is that the executor (priority 2,
+core 1) resumes about 4.9 ms after the tick that wakes it, so the yield
+starts just after the next tick boundary and waits a whole tick plus that
+delay. Pending experiment: timestamp the tick interrupt and the executor's
+resume on core 1 (or enable FreeRTOS run-time statistics in a development
+image) and find what runs on core 1 in those 4.9 ms; acceptance: the
+4.9 ms is attributed to a task or interrupt. The batch budget and the yield
+mechanism stay unchanged until that is known (no optimization without a
+cause).
+
+**Storage maximum latency (0.3.107–0.3.108).** The diagnostic application
+now reports the step and index of its slowest operation, and the runtime
+logs the slowest storage job of the session with its parts (`Slowest
+storage job`, `storage4.c`, measurement only). In all 18 sessions the
+maximum (330–420 ms) is a write in the quota step, at the same position
+(completion 56 or 59 of 78), with 11 or 14 files in the application's
+directory. Of 330.6–388.0 ms: 5.7–6.1 ms waiting for `io_worker`, ≤ 2 ms
+delivering the completion, and 325–382 ms in the worker's run. The run's
+usage scan (`opendir` and `stat` of every file, for the quota check) took
+101–102 ms with 11 files and 133–135 ms with 14, about 9.3 ms per file; the
+rest of the write (open, write, fsync, close, rename) 224–249 ms. For
+comparison, `FSBENCH SMALL 300` (the same write sequence in an empty
+directory, system worker, twice) had rounds of at most 107 ms: open with
+`O_CREAT|O_TRUNC` up to 60 ms, rename 37 ms, fsync 29 ms, unlink 25 ms,
+the slow rounds recurring every 5 rounds. Verified: the maximum is not
+queueing or starvation of the priority-1 `io_worker`, and it grows with the
+number of files in the directory. Hypothesis: LittleFS directory operations
+are linear in the directory's entries (each `stat` searches the directory,
+so the scan is quadratic) and the 5-round period is metadata compaction.
+Options (not chosen; a decision): keep the usage per application instead of
+scanning on each write, or bound the files per directory lower.
+
+**Internal RAM (0.3.102 → 0.3.103, -4840 B).** The build logs show that
+0.3.103 recompiled only `main/elf_diagnostics.c` (RE1 HOLD, `02a29d1`)
+against 0.3.102; the log ring (`6f4e00f`) was already in 0.3.102. Building
+the two source states again (`867d734` and `02a29d1`, same sdkconfig) gives
+244714 and 245382 B of static DIRAM (`idf.py size`): 668 B. The remaining
+≈ 4.2 KB is heap in use at the time of the reading, not image size; the
+measurement point (after whatever the runner had done since boot) was not
+fixed. The original images were not kept, so this cannot be checked
+further. Within one image the reading moved by up to 200 B between boots;
+0.3.106 read 808 B less than 0.3.105, matching its new static buffers
+(FSBENCH SMALL). Since then every installed build is archived with its map
+(below), and static use can be compared exactly.
+
+**Build identification.** The crash record (RTC, version 4) now stores the
+first 8 bytes of the panicking firmware's ELF SHA-256 (`firmware`); RS1
+STATUS `elf` and the NVS copy's `image` name the image of the boot that read
+the record, which after a rollback or an OTA is another one.
+`tools/roundie_ota.py upload` archives the image's build directory (ELF,
+map, image, sdkconfig, project description, git commit and dirty flag)
+under `~/.local/share/roundie/builds/<ELF SHA-256>/` and refuses an image
+not linked from that ELF; `tools/roundie_crash.py` finds the firmware ELF
+there by the record's hash. Verified on the 1.85B (0.3.108): after fault 4
+the record named `firmware d09b4bb53234d45d`, and the tool named the
+firmware frames (`panic_abort`, `esp_system_abort`, `monitor_isr`) from the
+archived ELF and the application frames (`recurse`) from
+`rep4_fault4.app.debug.elf`. Builds are not reproducible
+(`CONFIG_APP_REPRODUCIBLE_BUILD` is off), so a build not archived cannot be
+recovered by rebuilding the same commit.
 
 ### Defects found on the board and fixed
 
@@ -227,6 +293,20 @@ shows latch 5: it is the record of the 0.3.104 run, kept until the next
 Safe Mode entry, and decides nothing. The first 0.3.105 attempt failed
 fault 2 only because the runner launched before admission
 (`registry-admission`); the runner now waits for it.
+
+On 0.3.106-eabi (2026-12-09, after the BootGuard review: the block names
+the package id and ELF digest, a crash record is used for one reset only,
+RP1 `UNBLOCK`, RS1 CAUSE `active`) faults 1–6 all passed again (6 PASS,
+0 FAIL). For faults 2–4 the runner checked the RP1 LIST `blocked` bit, sent
+`UNBLOCK`, and saw the bit cleared. Faults 2 and 3 started normally with
+`app_faults` 1 and 2 and CAUSE `active` 0 (the latch-5 cause left by
+0.3.104 is reported as history). Fault 4 was the third application fault in
+a row with no application session ending without a reset in between: `app_faults` 3
+reached `ROUNDIE_BOOT_APP_FAULT_LIMIT`, BootGuard entered Safe Mode `core`
+(latch 5, CAUSE `active` 1), the runner cleared it and rebooted, and faults
+5 and 6 then passed in normal mode. So repeated application faults do not
+bypass the boot-loop protection, even when each one is attributed and
+blocked.
 
 `tools/roundie_crash.py` symbolized all three records from the
 `*.app.debug.elf` files. `roundie_safe.py cause` names
