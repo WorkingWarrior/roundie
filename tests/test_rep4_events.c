@@ -421,6 +421,44 @@ static void test_aged_order_and_terminal_records(void)
     assert_empty();
 }
 
+/* Many state sources, each re-posted after every delivery, keep a record
+ * aged at all times. Aged deliveries must not hold back a terminal notice or
+ * a stream event: every second delivery follows sequence order. */
+static void test_aged_records_do_not_starve_others(void)
+{
+    rep4_events_init(&queue);
+    enum { SOURCES = 12 };
+    uint32_t sources[SOURCES];
+    for (uint32_t i = 0; i < SOURCES; i++) {
+        sources[i] = reserve(REP4_RECORD_STATE);
+        rep_event_v4_t update = event(6, i + 1U, 0);
+        assert(rep4_events_post_state(&queue, sources[i], &update) == REP_OK);
+    }
+    uint32_t terminal = reserve(REP4_RECORD_TERMINAL);
+    int terminal_at = -1;
+    int stream_at = -1;
+    for (uint32_t delivery = 0; delivery < 1000; delivery++) {
+        if (delivery == 100) {
+            rep_event_v4_t notice = event(7, 99, 1);
+            assert(rep4_events_post_terminal(&queue, terminal, &notice) == REP_OK);
+            post_stream(98, 2);
+        }
+        rep_event_v4_t delivered = take();
+        if (delivered.kind == 7) {
+            terminal_at = (int)delivery;
+        }
+        if (delivered.kind == 1) {
+            stream_at = (int)delivery;
+        }
+        for (uint32_t i = 0; i < SOURCES; i++) {
+            rep_event_v4_t update = event(6, i + 1U, delivery);
+            assert(rep4_events_post_state(&queue, sources[i], &update) == REP_OK);
+        }
+    }
+    assert(terminal_at >= 100 && terminal_at <= 104);
+    assert(stream_at >= 100 && stream_at <= 104);
+}
+
 int main(void)
 {
     test_stream_overflow();
@@ -435,6 +473,7 @@ int main(void)
     test_state_starvation_bounded();
     test_state_not_starved_by_stream();
     test_aged_order_and_terminal_records();
+    test_aged_records_do_not_starve_others();
     puts("rep4 events: OK");
     return 0;
 }

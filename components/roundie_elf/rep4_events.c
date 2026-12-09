@@ -196,7 +196,8 @@ bool rep4_events_next(rep4_event_queue_t *queue, rep_event_v4_t *out)
         /* Section 9.3: a state record that keeps coalescing keeps moving to
          * the back; under a steady overload it would never be delivered. */
         uint32_t waited = queue->deliveries - candidate->waiting_since;
-        if (candidate->record_class == REP4_RECORD_STATE && waited >= REP4_EVENT_STATE_MAX_WAIT &&
+        if (!queue->aged_last && candidate->record_class == REP4_RECORD_STATE &&
+            waited >= REP4_EVENT_STATE_MAX_WAIT &&
             (aged == NULL || waited > queue->deliveries - aged->waiting_since)) {
             aged = candidate;
         }
@@ -204,6 +205,7 @@ bool rep4_events_next(rep4_event_queue_t *queue, rep_event_v4_t *out)
     if (aged != NULL) {
         record = aged;
     }
+    queue->aged_last = aged != NULL;
     bool stream = queue->stream_count > 0 && aged == NULL &&
         (record == NULL || earlier(queue->stream[queue->stream_head].sequence, record->sequence));
     if (stream) {
