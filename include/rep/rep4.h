@@ -282,23 +282,29 @@ const rep_descriptor_v4_t *rep_app_entry_v4(const rep_core_v1_t *core);
  *   REP4_MANIFEST(manifest, 0,
  *                 REP4_REQUIRE(REP_SVC_CORE, 1, 0, 0, 0),
  *                 REP4_USE(REP_SVC_AUDIO_OUT, 1, 0));
- * C only (compound literal); a C++ application declares it in a C file. */
+ * Usable once per application, at file scope, from C (C11 and later) and C++
+ * (C++17 and later); both produce the same .rep.abi bytes. It also defines
+ * the type name##_rep4_t and the unused constant name##_rep4_decls. */
+#ifdef __cplusplus
+#define REP4_MANIFEST_LINKAGE extern "C"
+#else
+#define REP4_MANIFEST_LINKAGE
+#endif
 #define REP4_REQUIRE(service, major, min_minor, features0, features1) \
     {(uint16_t)(service), (uint16_t)(major), (uint16_t)(min_minor), REP4_DECL_REQUIRED, \
      {(uint32_t)(features0), (uint32_t)(features1)}}
 #define REP4_USE(service, major, min_minor) \
     {(uint16_t)(service), (uint16_t)(major), (uint16_t)(min_minor), 0, {0, 0}}
 #define REP4_MANIFEST(name, permission_bits, ...) \
-    __attribute__((used, section(".rep.abi"), aligned(4))) const struct { \
+    static const rep4_service_decl_t name##_rep4_decls[] __attribute__((unused)) = {__VA_ARGS__}; \
+    typedef struct { \
         rep4_manifest_header_t header; \
-        rep4_service_decl_t services[sizeof((rep4_service_decl_t[]){__VA_ARGS__}) / \
-                                     sizeof(rep4_service_decl_t)]; \
-    } name = { \
-        {REP4_MANIFEST_MAGIC, REP4_ABI, \
-         (uint32_t)(sizeof(rep4_manifest_header_t) + sizeof((rep4_service_decl_t[]){__VA_ARGS__})), \
-         (uint32_t)(permission_bits), \
-         (uint32_t)(sizeof((rep4_service_decl_t[]){__VA_ARGS__}) / sizeof(rep4_service_decl_t)), \
-         {0, 0, 0}}, \
+        rep4_service_decl_t services[sizeof(name##_rep4_decls) / sizeof(rep4_service_decl_t)]; \
+    } name##_rep4_t; \
+    REP4_MANIFEST_LINKAGE __attribute__((used, section(".rep.abi"), aligned(4))) \
+    const name##_rep4_t name = { \
+        {REP4_MANIFEST_MAGIC, REP4_ABI, (uint32_t)sizeof(name##_rep4_t), (uint32_t)(permission_bits), \
+         (uint32_t)(sizeof(name##_rep4_decls) / sizeof(rep4_service_decl_t)), {0, 0, 0}}, \
         {__VA_ARGS__}}
 
 /* ---- layout assertions ---------------------------------------------------- */

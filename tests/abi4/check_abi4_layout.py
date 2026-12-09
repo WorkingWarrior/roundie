@@ -186,6 +186,76 @@ def header_matrix(workdir):
     return failures
 
 
+MANIFEST_SOURCE = """#include "rep/rep4.h"
+REP4_MANIFEST(rep4_manifest, REP_PERMISSION_MIC,
+              REP4_REQUIRE(REP_SVC_CORE, 1, 2, 0x11, 0x22),
+              REP4_USE(REP_SVC_AUDIO_OUT, 1, 3));
+"""
+
+
+def manifest_matrix(workdir):
+    """REP4_MANIFEST from C and C++ must emit the same .rep.abi bytes (T2)."""
+    failures = []
+    paths = {}
+    for language in ("c", "cpp"):
+        paths[language] = os.path.join(workdir, "manifest." + language)
+        with open(paths[language], "w") as handle:
+            handle.write(MANIFEST_SOURCE)
+    matrix = []
+    xtensa = find_tool("xtensa-esp-elf/*/xtensa-esp-elf/bin/xtensa-esp-elf-gcc")
+    if xtensa is not None:
+        # The esp32s3 wrappers select the core (little-endian); the bare
+        # xtensa-esp-elf drivers default to a different configuration.
+        prefix = xtensa[: -len("gcc")]
+        chip = os.path.join(os.path.dirname(xtensa), "xtensa-esp32s3-elf-")
+        for compiler, standards, language in ((chip + "gcc", ("c11", "c23"), "c"),
+                                              (chip + "g++", ("c++17", "c++20"), "cpp")):
+            for standard in standards:
+                matrix.append(("xtensa " + os.path.basename(compiler), compiler, standard,
+                               language, prefix + "objcopy"))
+    else:
+        print("manifest xtensa                        SKIPPED (toolchain not found)")
+    host_objcopy = host_tool("objcopy")
+    for compiler, standards, language in (("gcc", ("c11", "c23"), "c"), ("clang", ("c11", "c23"), "c"),
+                                          ("g++", ("c++17", "c++20"), "cpp"),
+                                          ("clang++", ("c++17", "c++20"), "cpp")):
+        path = host_tool(compiler)
+        if path is None:
+            continue
+        for standard in standards:
+            matrix.append(("host " + compiler, path, standard, language, host_objcopy))
+    reference = None
+    for label, compiler, standard, language, objcopy in matrix:
+        label = "%s -std=%s" % (label, standard)
+        obj = os.path.join(workdir, "manifest_%d.o" % len(label + str(reference)))
+        raw = obj + ".bin"
+        run = subprocess.run([compiler, "-std=" + standard, "-O2", "-Wall", "-Wextra", "-pedantic",
+                              "-Werror", "-I" + INCLUDE, "-c", paths[language], "-o", obj],
+                             capture_output=True, text=True)
+        if run.returncode == 0:
+            run = subprocess.run([objcopy, "-O", "binary", "--only-section=.rep.abi", obj, raw],
+                                 capture_output=True, text=True)
+        if run.returncode != 0:
+            print("manifest %-30s FAIL" % label)
+            failures.append(label + ": " + (run.stderr.strip().splitlines() or ["?"])[0])
+            continue
+        with open(raw, "rb") as handle:
+            data = handle.read()
+        words = struct.unpack("<8I", data[:32]) if len(data) >= 32 else ()
+        problems = []
+        if len(data) != 64 or words[1] != 4 or words[2] != 64 or words[4] != 2:
+            problems.append("header %r, %d bytes" % (words, len(data)))
+        elif struct.unpack("<4H2I", data[32:48]) != (0x0001, 1, 2, 1, 0x11, 0x22):
+            problems.append("first declaration %r" % (struct.unpack("<4H2I", data[32:48]),))
+        if reference is None:
+            reference = data
+        elif data != reference:
+            problems.append("bytes differ from the first compiler")
+        print("manifest %-30s %s" % (label, "ok" if not problems else "FAIL"))
+        failures.extend("%s: %s" % (label, problem) for problem in problems)
+    return failures
+
+
 def main():
     failures = []
     reference = None
@@ -220,6 +290,7 @@ def main():
             print("layout  %-30s %s  %s" % (name, "ok" if not problems else "FAIL", summary))
             failures.extend("%s: %s" % (name, problem) for problem in problems)
         failures.extend(header_matrix(workdir))
+        failures.extend(manifest_matrix(workdir))
     for failure in failures:
         print("FAIL " + failure)
     return 1 if failures else 0
