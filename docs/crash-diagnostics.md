@@ -53,10 +53,20 @@ changes no state. Reply:
 !RS1 <id> 0 {"crash":{"valid":1,"loaded":1,"fault":1,"instance":7,"digest":"<64 hex>",
   "text_exec":…,"sections":[[vaddr,addr,size]×5],"pc":…,"cause":…,"vaddr":…,"sp":…,
   "exception":…,"core":…,"frames":[…],"frame":…,"phase":"callback","trigger":0,
-  "monitor_pc":…,"stack":[guard,stack_low,limit,top,armed],"origin":"app_code"}}
+  "monitor_pc":…,"stack":[guard,stack_low,limit,top,armed],"origin":"app_code","firmware":"<16 hex>"}}
 ```
 
 The reply is one line (wrapped here) of at most 1024 bytes (768 before M9.1).
+
+`firmware` (record version 4, 2026-12-09) is the first 8 bytes of the ELF
+SHA-256 of the firmware that panicked, stamped by the panic hook; all zero
+when the fault came before `app_main` stamped it. STATUS `elf` and the NVS
+copy's `image` are the image of the boot that read the record, which differs
+after a rollback or an OTA. `tools/roundie_crash.py` looks the ELF up in the
+build archive that `tools/roundie_ota.py upload` fills
+(`tools/roundie_build_archive.py`; `~/.local/share/roundie/builds` or
+`$ROUNDIE_BUILD_ARCHIVE`). A record of an older version reads as absent
+after the update.
 
 `origin` is computed when the reply is formatted (`roundie_elf_crash_classify()`,
 host-tested), first match wins:

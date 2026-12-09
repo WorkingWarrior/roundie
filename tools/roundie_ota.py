@@ -11,6 +11,7 @@ import struct
 import sys
 import time
 
+import roundie_build_archive
 from roundie_time import (BUSY_CODE, PRECONDITION_CODE, DeviceBusy, DeviceError, TransportError, open_serial,
                           read_serial_reply, retry_busy, write_command)
 
@@ -192,6 +193,15 @@ def main(argv=None):
     if args.command == "abort" and (not re.fullmatch(r"[0-9a-f]{8}", args.session) or int(args.session, 16) == 0):
         parser.error("--session must be 8 nonzero lowercase hexadecimal digits")
     try:
+        if args.command == "upload" and (args.image.parent / "project_description.json").is_file():
+            # Keep the ELF of every installed build, so a later crash record
+            # (its "firmware" hash) can be symbolized.
+            try:
+                entry = roundie_build_archive.archive(args.image.parent)
+            except (roundie_build_archive.ArchiveError, OSError) as error:
+                print(f"error: {error}", file=sys.stderr)
+                return 1
+            print(f"archived {entry}", file=sys.stderr)
         with open_serial(args.port) as port:
             if args.command == "upload":
                 with args.image.open("rb") as stream:

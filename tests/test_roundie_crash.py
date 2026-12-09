@@ -169,3 +169,57 @@ class ParseTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ArchiveTests(unittest.TestCase):
+    """tools/roundie_build_archive.py and the firmware lookup by the record's hash."""
+
+    def build(self, root, elf_bytes, embedded=None):
+        import roundie_build_archive as archive
+        build = Path(root) / "build"
+        build.mkdir()
+        (build / "app.elf").write_bytes(elf_bytes)
+        (build / "app.map").write_text("map\n")
+        (build / "sdkconfig").write_text("CONFIG_X=y\n")
+        digest = embedded if embedded is not None else hashlib.sha256(elf_bytes).digest()
+        image = bytearray(256)
+        image[archive.VERSION.start:archive.VERSION.start + 8] = b"9.9.9-t\0"
+        image[archive.ELF_SHA] = digest
+        (build / "app.bin").write_bytes(bytes(image))
+        (build / "project_description.json").write_text(json.dumps(
+            {"app_elf": "app.elf", "app_bin": "app.bin", "project_path": str(root)}))
+        return build
+
+    def test_archive_find_and_symbolize_the_panicked_firmware(self):
+        import roundie_build_archive as archive
+        firmware = elf32(FIRMWARE)
+        sha = hashlib.sha256(firmware).hexdigest()
+        with tempfile.TemporaryDirectory() as root:
+            entry = archive.archive(self.build(root, firmware), Path(root) / "archive")
+            self.assertEqual(entry.name, sha)
+            manifest = json.loads((entry / "manifest.json").read_text())
+            self.assertEqual((manifest["version"], manifest["elf_sha256"]), ("9.9.9-t", sha))
+            self.assertTrue((entry / "app.map").is_file() and (entry / "sdkconfig").is_file())
+            self.assertEqual(archive.archive(Path(root) / "build", Path(root) / "archive"), entry)  # idempotent
+            self.assertEqual(archive.find(sha[:16], Path(root) / "archive"), entry / "app.elf")
+            self.assertIsNone(archive.find("0" * 16, Path(root) / "archive"))
+            record = dict(RECORD, loaded=0, firmware=sha[:16])
+            text = "\n".join(tool.symbolize(record, archive=Path(root) / "archive"))
+            self.assertIn(f"Firmware {sha[:16]}: ", text)
+            self.assertIn("#2 0x40381234  firmware rep_executor_step+0x34", text)
+            missing = "\n".join(tool.symbolize(dict(record, firmware="1" * 16), archive=Path(root) / "archive"))
+            self.assertIn("not in the build archive", missing)
+            self.assertIn("#2 0x40381234  firmware\n", missing + "\n")
+
+    def test_refuses_an_image_not_linked_from_the_elf(self):
+        import roundie_build_archive as archive
+        with tempfile.TemporaryDirectory() as root:
+            build = self.build(root, elf32(FIRMWARE), embedded=b"\x11" * 32)
+            with self.assertRaises(archive.ArchiveError):
+                archive.archive(build, Path(root) / "archive")
+            self.assertFalse((Path(root) / "archive").exists() and any((Path(root) / "archive").iterdir()))
+
+    def test_record_firmware_field_is_validated(self):
+        with self.assertRaises(ValueError):
+            tool.validate(dict(RECORD, firmware="xyz"))
+        self.assertEqual(tool.validate(dict(RECORD, firmware="0123456789abcdef"))["firmware"], "0123456789abcdef")
