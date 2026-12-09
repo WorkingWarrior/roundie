@@ -161,6 +161,8 @@ Kontrakt ABI 4 ([device-services.md](device-services.md) §12.6–12.7) zmienia 
 
 **Zależności i nakład.** EABI, E3 tylko dla konfiguracji kalibracji w Managerze, **M**. Ryzyka to różnice osi, obciążenie I²C i pobór przy wyłączaniu sensora.
 
+**Stan (2026-12-09).** Usługa `motion` 1.0 w ABI 4 i sterownik QMI8658 (polling) są zaimplementowane i sprawdzone na 1.85B: aplikacja diagnostyczna `rep4_motion` używa wyłącznie publicznego SDK, a wynik pochodzi z jej pliku, nie z logu. Zamiast `rep_sensor` jest osobna usługa `motion` ([device-services.md §12.9](device-services.md)). Na płytce znaleziono i naprawiono stare próbki (brak flagi STATUS0) oraz błędną pierwszą próbkę po starcie. **PENDING:** sześć orientacji, pomiar prądu, dotyk i audio podczas odczytów, aplikacja poziomicy. 1.75C: **BLOCKED** (brak płytki).
+
 ## Decyzja po E5
 
 Porównać wartość grafiki, sieci i radia z wynikami obu płytek. Użyć delty E0, największych wolnych bloków, zapasów stosów, dokładności alarmów i budżetu energetycznego. Można zakończyć na funkcjach offline, wykonać samą grafikę albo przejść do sieci. E7 nie potrzebuje E6. Zgoda na dalszy etap nie zastępuje jego bramki sprzętowej.

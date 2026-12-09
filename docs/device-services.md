@@ -394,7 +394,9 @@ only these runs on every REP device of its binary target.
 
 - Display: logical 360 × 360 coordinates and a round visible area described by
   `display.describe()`; the system scales to the panel (1.75C: 466 × 466).
-- Motion: display frame (x right, y up, z out of the screen), mg and mdps.
+- Motion: display frame (x right, y up, z out of the screen), mg and 0.1
+  degree per second (decision, §12.9: `int16_t` holds ±3276 dps at that
+  step; mdps would saturate at ±32 dps).
 - Electrical: mV, mA; temperature 0.1 °C; percentages 0–100.
 - Audio: 16-bit signed PCM; volume as percent of the system level.
 - Time: monotonic microseconds (`uint64_t` via out-parameters); wall time as
@@ -785,7 +787,7 @@ The event pointer is valid only during `on_event`.
 | **Terminal notices** (`REVOKED`, `EXPIRED`, session `COMPLETED`) | terminal record reserved at admission | exactly once | cannot overflow: one record per handle |
 | **Completions** | terminal record reserved at admission | exactly once | cannot overflow: bounded by `max_operations` |
 | **State** (battery, display state, time change, service state, timer ticks) | state record per source | latest value, `F_COALESCED` | cannot overflow: one per source |
-| **Stream** (motion samples, input moves, audio levels) | per-instance FIFO | best effort | drop oldest; `F_DROPPED` and `dropped` on the next stream event delivered |
+| **Stream** (input moves, audio levels; motion batches when `read_batch` exists) | per-instance FIFO | best effort | drop oldest; `F_DROPPED` and `dropped` on the next stream event delivered |
 
 Input `DOWN`/`UP`/`CANCEL` are terminal-or-state records of a gesture table, so
 a gesture always ends with `UP` or `CANCEL` (roadmap E2).
@@ -955,7 +957,7 @@ system's choice (PENDING per service: E6 for frames).
 | `http` | request copied at submission; response body read in chunks after completion |
 | `draw` | lent frames (rule 4); package resources are system-owned and referenced by handle |
 | `media` | no application buffers |
-| `motion` | `read_batch` copies from the system ring |
+| `motion` | `read_latest` copies one sample; `read_batch` (copy from a system ring) not in minor 0 |
 
 ## 11. Power leases (IMPLEMENTED in `power` 1.1 for keep-on and brightness; thresholds PENDING)
 
@@ -1265,6 +1267,104 @@ unused channels near silence).
 variant and interrupt wiring (roadmap E5). The sensor runs only while some
 subscription (system or application) is active.
 
+**Status: motion 1.0 IMPLEMENTED** (EXPERIMENTAL; `include/rep/rep4_motion.h`,
+`components/roundie_elf/motion4.c`, `motion4_state.c`; driver
+`components/roundie_board/qmi8658.c` behind `roundie_board_motion_*` and
+`ROUNDIE_BOARD_CAP_MOTION`).
+
+- `describe(out)`: sensors present (`ACCEL`, `GYRO`), the granted period
+  range (20 ms – 1 s), the ranges (±8000 mg, ±512 dps). Features: `ACCEL`,
+  `GYRO`. The derived features are not offered.
+- `subscribe(sensors, period_us)`: one subscription in the system (the MVP
+  runs one application); the period is clamped and returned. `INVALID` for 0,
+  unknown bits or period 0, `UNSUPPORTED` for an absent sensor, `BUSY` while
+  another subscription holds the sensor (a closed one is reclaimed first).
+  Closing the handle or STOP releases it; demand 0 stops the sensor.
+- Samples: `REP_MOTION_EVENT_SAMPLE` as a **state** event (latest value,
+  `F_COALESCED`), not a stream (decisions below); sequence in `revision`,
+  sample time in `monotonic_us`. Suspension stops the sensor (demand 0);
+  after resume the first sample carries `F_GAP`.
+- `latest(handle, out)`: the last sample, `UNAVAILABLE` before the first or
+  after close; allowed during STOP like the other reads.
+- Source: a sampler task (`main.c`, 2560 B stack, priority 4, pinned to
+  core 1) that sleeps on a notification while nobody subscribes, starts the
+  sensor at the demanded rate (output rate at least twice the sampling rate),
+  reads and posts with `xTaskDelayUntil`. Lock order: the motion lock, then
+  the runtime lock. `SERVICES4_MAX` grew from 4 to 17 (one entry per catalog
+  ID): with 4 the service was not registered (found on the board).
+
+Decisions (made during this stage; review before freezing ABI 4):
+
+- **Rate unit 0.1 dps**, not mdps (§6): `int16_t` mdps saturates at ±32 dps,
+  far below normal hand motion.
+- **State event, no FIFO.** A slow application receives the newest sample,
+  never a backlog; no per-sample allocation, no drop accounting. `read_batch`
+  and `F_BATCH` (sensor FIFO into a system ring) are left to a later minor
+  for loggers; no current application needs them.
+- **Polling, no interrupt.** INT wiring is unverified on both boards.
+- **Sampler on core 1**, the executor's core. Measured (1.85B, temporary
+  probes, not committed): woken from core 0 the executor ran 3.4 ms after the
+  post on average (max 6.2 ms), with the screen on or off; from core 1
+  0.15 ms. This cross-core delay probably applies to every producer on core 0
+  posting to the executor; **PENDING** investigation (method: timestamp post
+  and callback for a core-0 producer, compare with a core-1 one; criterion:
+  cause identified or the delay below 0.5 ms).
+
+Driver findings (verified on the 1.85B, QMI8658, WHO_AM_I 0x05 at 0x6B):
+
+- The reading is one 19-byte block from STATUS0 and is valid only with the
+  data-available bit (aDA; gDA for the gyroscope) set, so a read between two
+  outputs is not reported as new. Samples equal on all six axes to the one
+  before were counted before and after this change (10–12 and 4–17 of 121
+  per run): the flag did not reduce them. Hypothesis: at rest, new outputs
+  that quantize to the same mg and 0.1 dps values; not verified.
+- The first new output after a start had full-scale or fixed values (z
+  −8000, +7999 or −2777 mg) at 20–24 ms, and once after boot later than
+  40 ms. The driver reads nothing for 40 ms after a start and drops the first
+  new output. Result over 5 runs on 0.3.127: no full-scale sample, z
+  1033–1038 mg at rest (previously |g| 897–1163 mg in the run means).
+- Gravity at rest, flat, screen up: x 51, y 16, z 1036 mg (|g| 1037 mg);
+  gyroscope bias x −15, y −31, z −2 (0.1 dps). Bias and offset are not
+  calibrated.
+
+Tests:
+
+- Host: `tests/test_rep4_motion.c` (configure, admission and clamping,
+  BUSY and reclaim, demand, pause and GAP, sample masking, negative time,
+  conversion with the STATUS0 bits, the axis maps of both boards, full scale,
+  output-rate boundaries); `tests/test_elf.c` mode 9 through the manager
+  (no subscriber, the first sample masked, an invalid reading, coalescing,
+  suspend to demand 0, resume, GAP, close and resubscribe, STOP). T1–T3 cover
+  `rep4_motion.h`.
+- Mutation: 41 mutants of `motion4_state.c`, `motion4.c` and `qmi8658.c`;
+  38 killed, 3 equivalent: the paused flag cleared on hold (a hold always
+  follows a release, which clears it), the instance test in `latest` (one
+  instance in the MVP; the open-subscription test covers it), saturation in
+  the conversion (±8 g and ±512 dps stay inside `int16_t`).
+- Board (1.85B): application `rep4_motion` (`examples/rep4_diag_elf/motion.c`,
+  public SDK only) and `run_rep4_diag.py --only motion`; the result comes from
+  `motion.txt`, read with `RE1 APPDATA`. Per run 531 checks: describe and
+  arguments; 100 samples at the minimum period (accelerometer only, granted
+  20 ms, |g| 800–1200 mg, no full-scale sample, z spread below 100 mg,
+  sequence and interval); `latest()` timing; close, then `UNAVAILABLE` and no
+  event for 500 ms; 20 samples with the gyroscope at 100 ms (at rest below
+  10 dps); suspend by the runner, then resume: `F_GAP`, a fresh sample, no
+  event while suspended; STOP + UNLOAD with acquired = released + reclaimed.
+- Measured (1.85B, 0.3.123–0.3.129): intervals 19.9–20.0 ms and 100.0 ms;
+  sample to callback 118–121 µs mean, max 233 µs; `latest()` 8.5 µs; the
+  first sample after resume 22–82 ms (sensor start plus settling); a read
+  holds the 100 kHz shared I²C bus 2.2 ms (max 2.22 ms), 11 % of the bus at
+  the 20 ms minimum; sampler stack 1300 B used of 2560. Executor flood and
+  timers unchanged (flood 40.06 ms, timer at most 74 µs). Internal heap free
+  before launch 106815 B against 109999 B on 0.3.115 (−3184 B: sampler task
+  and stack, service table, driver); the largest block 32768 B against 36864.
+
+**PENDING:** six orientations (axis signs; the 1.85B map is the identity, an
+assumption checked only screen-up); current draw with the sensor running and
+stopped (battery-only run); touch and audio during sampling; 1.75C
+**BLOCKED** (no board; its rotated map is an assumption from the earlier
+port).
+
 ### 12.10 `power`
 
 `battery`: percent with validity, flags (`PRESENT`, `CHARGING`,
@@ -1519,7 +1619,7 @@ cryptographic quality until E1 measures the source.
 | Watch face application | `time`, `display`, `power` | Minute events, `EMISSIVE` hint, battery state; no lease needed. |
 | 2D game | `draw`, `input`, `audio_out`, `ui` | Pacing by `FRAME_DONE`; moves coalesced; down/up never lost; sound by `audio_out`. Frame budget PENDING (E6). |
 | Network application | `http`, `network`, `ui` | Request operation with cancel; network demand implicit; completion exactly once; EXIT detaches the request and the worker frees its buffers. |
-| Motion logger | `motion`, `storage`, `power` lease | `read_batch` plus file writes; with automatic sleep in future, needs `SLEEP_INHIBIT` or sensor FIFO wake (PENDING E5). |
+| Motion logger | `motion`, `storage`, `power` lease | `read_batch` (not in `motion` 1.0; 1.0 gives the latest sample per event, coalesced) plus file writes; with automatic sleep in future, needs `SLEEP_INHIBIT` or sensor FIFO wake (PENDING E5). |
 | Screen-off application | `display` state, timers | Keeps running; timers keep firing; explicit sleep ends it (V11). |
 
 Concurrent use found no cycle: game + alarm (alarm preempts `audio_out`, game
@@ -1536,7 +1636,7 @@ app + EXIT during a request (detached), storage write + USB storage mode
 | Pointer | CST816S | CST9217 |
 | Speaker | ES8311, PA GPIO9 | ES8311, PA GPIO46 |
 | Microphones | ES7210, no driver | ES7210, no driver |
-| Motion | QMI8658, INT via R51 to GPIO8 unverified, no driver | QMI8658, INT line disputed, no driver |
+| Motion | QMI8658 polled by the `motion` sampler task (`qmi8658.c`); INT via R51 to GPIO8 unverified, unused | QMI8658, same driver, rotated axis map (assumption); INT line disputed, unused |
 | Battery | BQ27220: percent, voltage, current, temperature | AXP2101: percent, voltage, charging |
 | Time persistence | PCF85063 | none |
 | Removable storage | microSD (SDMMC), no driver | none in the audit |
@@ -1546,9 +1646,9 @@ app + EXIT during a request (detached), storage write + USB storage mode
 
 | # | Test | Kind | Status |
 |---|---|---|---|
-| T1 | Layout of every data struct identical on xtensa-esp32s3 (gcc), riscv32 ilp32 and ilp32f (gcc), x86-64 and i386 (gcc), AArch64, Armv7E-M and RV32 (clang); native tables match per pointer width | compile-only, `tests/abi4/check_abi4_layout.py` | **VERIFIED** for `include/rep/rep4.h`, `include/rep/rep4_storage.h`, `include/rep/rep4_power.h` (minor 1) and `include/rep/rep4_display.h` (8/8 targets; a mutation with a misplaced `uint64_t` fails on all targets; a wrong golden offset of the storage table, of `rep_power_battery_t.sampled_us`, or of `rep_display_state_t.flags`, fails on all 8) |
+| T1 | Layout of every data struct identical on xtensa-esp32s3 (gcc), riscv32 ilp32 and ilp32f (gcc), x86-64 and i386 (gcc), AArch64, Armv7E-M and RV32 (clang); native tables match per pointer width | compile-only, `tests/abi4/check_abi4_layout.py` | **VERIFIED** for `include/rep/rep4.h`, `include/rep/rep4_storage.h`, `include/rep/rep4_power.h` (minor 1), `include/rep/rep4_display.h` and `include/rep/rep4_motion.h` (8/8 targets; a mutation with a misplaced `uint64_t` fails on all targets; a wrong golden offset of the storage table, of `rep_power_battery_t.sampled_us`, or of `rep_display_state_t.flags`, fails on all 8) |
 | T2 | Header matrix C11/C17/C23, C++17/C++20 with gcc, clang, g++, clang++, `-Wall -Wextra -pedantic -Werror` | compile-only, same script | **VERIFIED** for `include/rep/rep4.h`, `rep4_storage.h` and `rep4_power.h` (10/10; the service headers included first, so each compiles on its own); `REP4_MANIFEST` emits byte-identical `.rep.abi` from C11/C23 and C++17/C++20 on Xtensa and host compilers; a C++ application built with `sdk/cmake/Rep4App.cmake` is accepted as ABI 4 with 0 imports (`sdk_cpp_app`, which caught the hidden entry point fixed in `fcea665`) |
-| T3 | Every public ABI 4 header added to T1/T2, with a golden layout manifest diffed in CI | compile-only | **VERIFIED** for the four public ABI 4 headers, `rep4.h`, `rep4_storage.h`, `rep4_power.h` and `rep4_display.h` (golden `EXPECTED_DATA` and pointer-width table offsets in `check_abi4_layout.py`, run by `tests/test_abi4_layout.py`; the storage completion and table, and the power reading, event and table, the lease end and the display info, state, event and table were added 2026-12-09). A later service header joins the probe and the golden manifest in the commit that adds it |
+| T3 | Every public ABI 4 header added to T1/T2, with a golden layout manifest diffed in CI | compile-only | **VERIFIED** for the five public ABI 4 headers, `rep4.h`, `rep4_storage.h`, `rep4_power.h`, `rep4_display.h` and `rep4_motion.h` (golden `EXPECTED_DATA` and pointer-width table offsets in `check_abi4_layout.py`, run by `tests/test_abi4_layout.py`; the storage completion and table, and the power reading, event and table, the lease end and the display info, state, event and table were added 2026-12-09, the motion info, sample, event and table with `motion` 1.0). A later service header joins the probe and the golden manifest in the commit that adds it |
 | T4 | Struct extension: smaller, larger (zero tail), larger (non-zero tail), non-zero reserved, unknown input flags | host unit test | **VERIFIED** for the size rules (`tests/test_rep4_struct.c`, `rep4_struct.c`); reserved fields and input flags are per-call checks, with the core v1 runtime |
 | T5 | Loader: ABI 4 ELF with any undefined symbol refused; ABI 4 metadata refused by firmware without ABI 4 (not routed to v3); v1–v3 example apps unchanged | host + target | **VERIFIED on host and by target compilation** (`tests/test_abi4_loader.py`, `tests/test_rep4_manifest.c`): `examples/rep4_probe_elf` built with Xtensa GCC 15.2.0 is accepted with 0 imports and `__udivdi3` linked in; variants with a firmware import, an ABI 3 table import, ABI 5 metadata and a manifest without core are refused, by the Xtensa and the x86-64 validator; the validator of `dce62ad` refuses the probe (`ABI-metadata`); v1–v3 host suites unchanged. The manager now loads ABI 4 through the core v1 runtime (`tests/test_elf.c`, `abi4_runtime_tests`, with the probe's real manifest and a patched REQUIRED declaration). The diagnostic application `examples/rep4_diag_elf` (public SDK only, docs/rep4-diag.md) builds for Xtensa with 0 imports (7 ELFs) and passes all 33 checks on the desktop (`test_rep4_diagnostics_pass_and_reclaim`, ASan/UBSan) and on the 1.85B (10 of 10 launches on 0.3.104, 2026-12-09, docs/rep4-diag.md). 1.75C: BLOCKED, no board. Running v1–v3 examples on the boards: PENDING (F7) |
 | T6 | Handles: stale after close, after revoke, after instance restart; forged values; idempotent release; generation retirement | host unit test | **VERIFIED** for the handle table (`tests/test_rep4_handles.c`: every single-bit forgery, 2·10⁶ random values, a full 2²⁰-generation cycle without a repeat, then retirement) |

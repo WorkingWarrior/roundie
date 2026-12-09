@@ -149,6 +149,16 @@ python3 tools/hardware_validation/run_rep4_diag.py --port /tmp/roundie.tty --log
   it with `RE1 APPDATA` and compares the recorded user level with
   `roundie_power.py status` before and after. The log line "ready for
   screen-off" only times the runner's action; no result depends on it.
+- `motion`: the motion service (docs/device-services.md §12.9), application
+  `rep4_motion` (`examples/rep4_diag_elf/motion.c`), run `--cycles` times
+  with the board at rest. It checks describe and the arguments, samples the
+  accelerometer at the minimum period (gravity, no full-scale reading, z
+  spread, sequence, intervals, latency), closes the subscription and expects
+  no event, then samples both sensors at 100 ms. After the log line "ready
+  for suspend" (timing only) the runner suspends the application for 1 s and
+  resumes it; the application checks `F_GAP`, a fresh sample and no event
+  while suspended, and writes `motion.txt`, which the runner reads with
+  `RE1 APPDATA`, followed by the reclaim checks after STOP + UNLOAD.
 
 ## Results on the Waveshare ESP32-S3-Touch-LCD-1.85B (2026-12-09)
 
