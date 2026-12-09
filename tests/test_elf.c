@@ -385,6 +385,7 @@ static struct {
     char text[8];
     rep_handle_t ops[8];
     uint32_t tokens[8];
+    uint32_t late[2];     /* mode 4: submitted detached in on_stop, on_destroy */
     uint8_t storage_data[REP_STORAGE_IO_MAX]; /* written from image memory */
     rep_handle_t storage_ops[24];
 } abi4_data;
@@ -422,6 +423,8 @@ enum {
     STORAGE_UNDECLARED,
     STORAGE_RUNNING,
     STORAGE_PUBLISH,
+    STORAGE_SAVE,     /* on_stop and on_destroy save state (section 8.3) */
+    STORAGE_RELAUNCH, /* reads what the previous instance saved */
 };
 static unsigned storage_plan;
 static const rep_storage_service_v1_t *storage_app;
@@ -554,12 +557,60 @@ static int32_t storage_start(uint32_t id)
         assert(result == REP_OK || result == REP_ERR_BUSY);
         return REP_OK;
     }
-    /* STORAGE_STOP: fill the queue; the fifth is refused. */
-    for (uint32_t i = 0; i < ROUNDIE_ELF_STORAGE4_JOBS; i++) {
-        assert(storage_write_numbered(id, 'q', i, 64) == REP_OK);
+    if (storage_plan == STORAGE_SAVE) {
+        char s0[4] = "s0";
+        assert(s->write(id, s0, text, 5, &handle) == REP_OK); /* accepted before STOP */
+        storage_track(handle);
+        return REP_OK;
     }
+    if (storage_plan == STORAGE_RELAUNCH) {
+        char state[8] = "state";
+        assert(s->read(id, state, 0, 16, &handle) == REP_OK); /* queued behind the old jobs */
+        storage_track(handle);
+        return REP_OK;
+    }
+    /* STORAGE_STOP: fill the queue (a write, a cancelled write, a read, a
+     * write); the fifth is refused. */
+    assert(storage_write_numbered(id, 'q', 0, 64) == REP_OK);
+    assert(storage_write_numbered(id, 'q', 1, 64) == REP_OK);
+    assert(s->cancel(id, abi4_data.storage_ops[1]) == REP_OK);
+    char q0[4] = "q0";
+    assert(s->read(id, q0, 0, 16, &handle) == REP_OK);
+    storage_track(handle);
+    assert(storage_write_numbered(id, 'q', 3, 64) == REP_OK);
     assert(storage_write_numbered(id, 'q', 9, 64) == REP_ERR_BUSY);
     return REP_OK;
+}
+
+/* Section 8.3: writes and removes submitted during teardown are accepted
+ * without a handle and run after the instance ended; reads are refused. */
+static void storage_teardown(uint32_t id, bool destroy)
+{
+    if (storage_plan != STORAGE_SAVE) {
+        return;
+    }
+    const rep_storage_service_v1_t *s = storage_app;
+    rep_handle_t handle = 7;
+    if (destroy) {
+        char last[8] = "last";
+        char text[8] = "bye";
+        assert(s->write(id, last, text, 3, &handle) == REP_OK && handle == 0);
+        return;
+    }
+    char state[8] = "state";
+    char s0[4] = "s0";
+    char text[8] = "saved";
+    assert(s->read(id, state, 0, 4, &handle) == REP_ERR_STOPPING && handle == 0);
+    handle = 7;
+    assert(s->write(id, state, text, 5, &handle) == REP_OK && handle == 0);
+    memcpy(text, "XXXXX", 5); /* copied at the call */
+    handle = 7;
+    assert(s->remove(id, s0, &handle) == REP_OK && handle == 0);
+    /* Checked like any call: a bad name is still refused. */
+    char bad[4] = "../";
+    assert(s->write(id, bad, text, 5, &handle) == REP_ERR_INVALID);
+    /* The queue holds four jobs: s0, state, the remove and on_destroy's. */
+    assert(s->cancel(id, abi4_data.storage_ops[0]) == REP_ERR_STALE); /* closed at STOP */
 }
 
 static int32_t storage_event(uint32_t id, const rep_event_v4_t *event)
@@ -601,7 +652,8 @@ static int32_t storage_event(uint32_t id, const rep_event_v4_t *event)
         assert(s->read(id, a_txt, 0, 4, &handle) == REP_ERR_BUSY); /* four jobs at most */
         assert(handle == 0);
     }
-    bool reads_back = storage_plan == STORAGE_BASIC || storage_plan == STORAGE_CANCEL || storage_plan == STORAGE_PUBLISH;
+    bool reads_back = storage_plan == STORAGE_BASIC || storage_plan == STORAGE_CANCEL ||
+        storage_plan == STORAGE_PUBLISH || storage_plan == STORAGE_RELAUNCH;
     if (reads_back && event->status == REP_OK &&
         storage_done[index].bytes != 0 && s->result(id, event->handle, 0, back, 0, &length) == REP_OK) {
         /* A read: copy out in two parts, into the callback's stack. */
@@ -741,6 +793,9 @@ static int32_t abi4_start(const rep_context_v4_t *context)
         if (abi4_mode == 4) {
             assert(roundie_elf_hold_acquire(id));
             assert(!roundie_elf_hold_acquire(id + 1U));
+            /* Section 8.3: detached submission only during teardown. */
+            uint32_t early = 1;
+            assert(roundie_elf_op_submit_detached(id, ABI4_TEST_SERVICE, &early) == REP_ERR_STOPPING && early == 0);
         }
         return REP_OK;
     }
@@ -845,6 +900,7 @@ static int32_t abi4_stop(const rep_context_v4_t *context)
     uint32_t id = context->instance;
     abi4_calls[5]++;
     if (abi4_mode == 6) {
+        storage_teardown(id, false);
         return REP_OK;
     }
     if (abi4_mode == 4 || abi4_mode == 5) {
@@ -852,6 +908,12 @@ static int32_t abi4_stop(const rep_context_v4_t *context)
         uint32_t token = 1;
         assert(roundie_elf_op_submit(id, ABI4_TEST_SERVICE, &refused, &token) == REP_ERR_STOPPING);
         assert(refused == 0 && token == 0 && !roundie_elf_hold_acquire(id));
+        if (abi4_mode == 4) {
+            /* Section 8.3: accepted without a handle; it runs after the end. */
+            assert(roundie_elf_op_submit_detached(id + 1U, ABI4_TEST_SERVICE, &token) == REP_ERR_INVALID);
+            assert(roundie_elf_op_submit_detached(id, ABI4_TEST_SERVICE, &abi4_data.late[0]) == REP_OK);
+            assert(abi4_data.late[0] != 0 && abi4_data.late[0] < ABI4_TOKENS);
+        }
         return REP_OK;
     }
     /* Section 8.4: handles are already closed and no new resource is granted;
@@ -871,8 +933,14 @@ static int32_t abi4_stop(const rep_context_v4_t *context)
 
 static int32_t abi4_destroy(const rep_context_v4_t *context)
 {
-    (void)context;
     abi4_calls[6]++;
+    if (abi4_mode == 6) {
+        storage_teardown(context->instance, true);
+    }
+    if (abi4_mode == 4) {
+        assert(roundie_elf_op_submit_detached(context->instance, ABI4_TEST_SERVICE, &abi4_data.late[1]) == REP_OK);
+        assert(abi4_data.late[1] != 0 && abi4_data.late[1] < ABI4_TOKENS);
+    }
     return REP_OK;
 }
 
@@ -1838,7 +1906,8 @@ static void abi4_finish(uint32_t token, int32_t result)
 
 static void abi4_work(uint32_t token, unsigned spins)
 {
-    int32_t begun = roundie_elf_op_begin(token);
+    bool detached = false;
+    int32_t begun = roundie_elf_op_begin(token, &detached);
     if (begun != REP_OK) {
         abi4_finish(token, begun == REP_ERR_STOPPING ? REP_ERR_STOPPING : REP_ERR_CANCELLED);
         return;
@@ -1900,15 +1969,23 @@ static void abi4_operation_tests(void)
     roundie_elf_step(esp_timer_get_time());
     assert(abi4_calls[2] == 2 && abi4_released[tokens[0]] + abi4_released[tokens[1]] == 1);
     abi4_work(tokens[2], 0);                            /* READY, undelivered at stop: hook */
-    assert(roundie_elf_op_begin(tokens[3]) == REP_OK);  /* RUNNING at stop: detached */
-    /* tokens[4..7] stay PENDING: detached, the worker is refused later. */
+    bool detached = true;
+    assert(roundie_elf_op_begin(tokens[3], &detached) == REP_OK && !detached); /* RUNNING at stop */
+    /* tokens[4..7] stay PENDING: detached at stop, still run (section 8.3). */
     control_step(ROUNDIE_ELF_STOP);
     assert(status.state == ROUNDIE_ELF_STOPPED && abi4_calls[5] == 1);
     assert(abi4_released[tokens[0]] == 1 && abi4_released[tokens[1]] == 1 && abi4_released[tokens[2]] == 1);
+    assert(!roundie_elf_op_should_stop(tokens[3])); /* detached, not cancelled */
     abi4_finish(tokens[3], REP_OK);
     for (uint32_t i = 4; i < ABI4_OPS; i++) {
-        abi4_work(tokens[i], 0);
+        assert(roundie_elf_op_begin(tokens[i], &detached) == REP_OK && detached);
+        abi4_finish(tokens[i], REP_OK);
     }
+    /* on_stop's detached submission: begun as detached, freed by the worker. */
+    assert(status.detached_submitted == 1);
+    assert(roundie_elf_op_begin(abi4_data.late[0], &detached) == REP_OK && detached);
+    abi4_finish(abi4_data.late[0], REP_OK);
+    assert(abi4_worker_freed[abi4_data.late[0]] == 1 && abi4_released[abi4_data.late[0]] == 0);
     abi4_freed_once();
     /* Section 8.4 step 6: unload waits up to T_ack for the hold. */
     assert(roundie_elf_control(generation, ROUNDIE_ELF_UNLOAD) == ESP_OK);
@@ -1939,6 +2016,8 @@ static void abi4_operation_tests(void)
     mock_clock += 50000;
     roundie_elf_step(esp_timer_get_time());
     assert(abi4_calls[6] == 1 && status.unload_blocked == blocked && status.holds == 0);
+    /* on_destroy's detached submission outlives the unload and reaches nobody. */
+    assert(status.detached_submitted == 2 && rep4_core_op_state(&core4, abi4_data.late[1]) == REP4_OP_DETACHED);
     /* T_ack measured from the first wait to the release, quarantine included. */
     uint32_t blocked_wait = (uint32_t)CONFIG_ROUNDIE_REP4_ACK_TIMEOUT_US + 5U * 100000U + 50000U;
     /* esp_timer_get_time() advances 1 ms per call: allow 20 calls. */
@@ -1946,6 +2025,8 @@ static void abi4_operation_tests(void)
     assert(status.ack_wait_max_us == status.ack_wait_us);
     blocked_wait = status.ack_wait_us;
     abi4_unloaded(generation);
+    abi4_work(abi4_data.late[1], 0);
+    assert(abi4_worker_freed[abi4_data.late[1]] == 1 && rep4_core_op_count(&core4) == 0);
 
     /* A hold released within T_ack: an ordinary unload. */
     abi4_load(4, fixture, fixture_size);
@@ -1963,8 +2044,10 @@ static void abi4_operation_tests(void)
     assert(status.ack_wait_max_us == blocked_wait); /* the maximum stays */
     abi4_unloaded(generation);
     for (uint32_t i = 0; i < ABI4_OPS; i++) {
-        abi4_work(abi4_data.tokens[i], 0); /* detached: all refused */
+        abi4_work(abi4_data.tokens[i], 0); /* detached: they still run, results to nobody */
     }
+    abi4_work(abi4_data.late[0], 0);
+    abi4_work(abi4_data.late[1], 0);
     abi4_freed_once();
 
     /* Real interleavings: a worker thread against delivery, STOP and unload. */
@@ -2295,16 +2378,53 @@ static void abi4_storage_tests(void)
     assert(storage_unload(generation) == 0);
 #endif
 
-    /* STOP with the queue full: no job runs, every slot and copy is freed
-     * (LeakSanitizer checks the copies at exit). */
+    /* STOP with the queue full (section 8.3): the writes accepted before STOP
+     * still run, the one cancelled before stays cancelled, the read is skipped;
+     * nothing is delivered, every slot and copy is freed (LeakSanitizer checks
+     * the copies at exit). */
     snprintf(directory, sizeof(directory), "%s/app-data/stop", root);
     roundie_elf_storage4_bind(directory);
     storage_reset(STORAGE_STOP);
     abi4_load(6, declared, fixture_size);
     generation = status.instance;
     assert(storage_count == ROUNDIE_ELF_STORAGE4_JOBS);
-    assert(storage_unload(generation) == ROUNDIE_ELF_STORAGE4_JOBS);
+    control_step(ROUNDIE_ELF_UNLOAD);
+    abi4_unloaded(generation);
+    assert(roundie_elf_storage4_pending() == ROUNDIE_ELF_STORAGE4_JOBS && storage_entries(directory) == 0);
+    unsigned drained = 0;
+    while (roundie_elf_storage4_poll()) {
+        drained++;
+    }
+    assert(drained == ROUNDIE_ELF_STORAGE4_JOBS && roundie_elf_storage4_pending() == 0);
+    assert(storage_file(directory, "q0", contents, sizeof(contents)) == 64);
+    assert(storage_file(directory, "q1", contents, sizeof(contents)) == -1);
+    assert(storage_file(directory, "q3", contents, sizeof(contents)) == 64);
+    assert(storage_entries(directory) == 2 && storage_completed == 0 && rep4_core_op_count(&core4) == 0);
+
+    /* Saving at stop: on_stop and on_destroy submit without handles; the
+     * jobs run after unload from their own copies. A relaunch queues behind
+     * them (FIFO across instances) and reads the saved state. */
+    snprintf(directory, sizeof(directory), "%s/app-data/save", root);
+    roundie_elf_storage4_bind(directory);
+    storage_reset(STORAGE_SAVE);
+    abi4_load(6, declared, fixture_size);
+    generation = status.instance;
+    control_step(ROUNDIE_ELF_UNLOAD);
+    abi4_unloaded(generation);
+    assert(status.detached_submitted == 3 && roundie_elf_storage4_pending() == 4);
     assert(storage_entries(directory) == 0 && storage_completed == 0);
+    assert(roundie_elf_storage4_poll() && storage_file(directory, "s0", contents, sizeof(contents)) == 5);
+    storage_reset(STORAGE_RELAUNCH);
+    abi4_load(6, declared, fixture_size); /* while three detached jobs still wait */
+    generation = status.instance;
+    assert(storage_count == 1 && roundie_elf_storage4_pending() == 4);
+    storage_drive();
+    assert(storage_completed == 1 && storage_status[0] == REP_OK);
+    assert(storage_back_length == 5 && memcmp(storage_back, "saved", 5) == 0);
+    assert(storage_file(directory, "s0", contents, sizeof(contents)) == -1);    /* written, then removed */
+    assert(storage_file(directory, "last", contents, sizeof(contents)) == 3);
+    assert(storage_entries(directory) == 2);
+    assert(storage_unload(generation) == 0 && roundie_elf_storage4_pending() == 0);
 
 #ifdef TEST_ELF_WRAP_IO
     /* A cancel that reaches a RUNNING write before it changed anything wins. */
@@ -2366,8 +2486,8 @@ static void abi4_storage_tests(void)
     }
     atomic_store(&worker.stop, true);
     assert(pthread_join(thread, NULL) == 0);
-    /* The last instance's detached jobs: refused by op_begin and freed. */
-    unsigned drained = 0;
+    /* The last instance's detached jobs: run or skipped, and freed. */
+    drained = 0;
     while (roundie_elf_storage4_poll()) {
         drained++;
     }

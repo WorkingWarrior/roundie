@@ -1082,6 +1082,26 @@ int32_t roundie_elf_op_submit(uint32_t instance, uint16_t service, uint32_t *han
     return result;
 }
 
+int32_t roundie_elf_op_submit_detached(uint32_t instance, uint16_t service, uint32_t *token)
+{
+    *token = 0;
+    if (!core4_caller(instance)) {
+        return REP_ERR_INVALID;
+    }
+    /* Teardown callbacks only (section 8.4 steps 5 and 7): the runtime has
+     * passed LP1 and is running on_stop or on_destroy of this instance. */
+    int32_t result = REP_ERR_STOPPING;
+    if (status.state == ROUNDIE_ELF_STOPPING || status.state == ROUNDIE_ELF_UNLOADING) {
+        roundie_lock(&lock);
+        result = rep4_core_op_submit_detached(&core4, service, token);
+        roundie_unlock(&lock);
+    }
+    if (result == REP_OK) {
+        status.detached_submitted++;
+    }
+    return result;
+}
+
 int32_t roundie_elf_op_cancel(uint32_t instance, uint16_t service, uint32_t handle)
 {
     if (!core4_caller(instance)) {
@@ -1109,10 +1129,10 @@ int32_t roundie_elf_op_find(uint32_t instance, uint16_t service, uint32_t handle
     return result;
 }
 
-int32_t roundie_elf_op_begin(uint32_t token)
+int32_t roundie_elf_op_begin(uint32_t token, bool *detached)
 {
     roundie_lock(&lock);
-    int32_t result = rep4_core_op_begin(&core4, token);
+    int32_t result = rep4_core_op_begin(&core4, token, detached);
     roundie_unlock(&lock);
     return result;
 }

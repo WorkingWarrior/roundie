@@ -26,6 +26,7 @@ static const rep4_service_t services[] = {
 };
 
 static rep4_core_t core;
+static bool detached; /* rep4_core_op_begin output */
 
 /* Deliberately not the firmware defaults: nothing may hard-code them. */
 #define TEST_TIMER_QUOTA 5U
@@ -335,8 +336,8 @@ static void test_operation_lifecycle(void)
     assert(rep4_core_op_find(&core, REP_SVC_STORAGE, handle, &found, &state) == REP_OK);
     assert(found == token && state == REP4_OP_PENDING);
     assert(rep4_core_op_find(&core, REP_SVC_HTTP, handle, &found, &state) == REP_ERR_STALE);
-    assert(rep4_core_op_begin(&core, token) == REP_OK);
-    assert(rep4_core_op_begin(&core, token) == REP_ERR_STALE);
+    assert(rep4_core_op_begin(&core, token, &detached) == REP_OK && !detached);
+    assert(rep4_core_op_begin(&core, token, &detached) == REP_ERR_STALE);
     assert(!rep4_core_op_should_stop(&core, token));
     uint8_t payload[REP_EVENT_DATA_SIZE + 1] = {7, 8, 9};
     assert(rep4_core_op_finish(&core, token, REP_OK, 41, payload, sizeof(payload), 500) == REP_ERR_INVALID);
@@ -361,7 +362,7 @@ static void test_operation_lifecycle(void)
     assert(rep4_core_op_find(&core, REP_SVC_STORAGE, handle, &found, &state) == REP_ERR_STALE);
     assert(rep4_core_op_cancel(&core, REP_SVC_STORAGE, handle) == REP_ERR_STALE);
     assert(rep4_core_op_finish(&core, token, REP_OK, 0, NULL, 0, 0) == REP_ERR_STALE);
-    assert(rep4_core_op_begin(&core, token) == REP_ERR_STALE && rep4_core_op_should_stop(&core, token));
+    assert(rep4_core_op_begin(&core, token, &detached) == REP_ERR_STALE && rep4_core_op_should_stop(&core, token));
     /* Tokens are never reused. */
     uint32_t second = 0;
     assert(rep4_core_op_submit(&core, REP_SVC_STORAGE, &handle, &second) == REP_OK && second != token);
@@ -386,14 +387,14 @@ static void test_operation_cancel(void)
     assert(rep4_core_op_cancel(&core, REP_SVC_STORAGE, handle) == REP_OK);
     assert(rep4_core_op_state(&core, token) == REP4_OP_CANCEL_REQUESTED);
     assert(rep4_core_op_should_stop(&core, token));
-    assert(rep4_core_op_begin(&core, token) == REP_ERR_CANCELLED);
+    assert(rep4_core_op_begin(&core, token, &detached) == REP_ERR_CANCELLED);
     assert(rep4_core_op_finish(&core, token, REP_ERR_CANCELLED, 0, NULL, 0, 10) == REP_OK);
     assert(rep4_core_next(&core, &event) && event.status == REP_ERR_CANCELLED);
     assert(!rep4_core_next(&core, &event));
     assert(rep4_core_handle_close(&core, handle) == REP_OK);
     /* Cancel racing a completion: the worker's result stands. */
     assert(rep4_core_op_submit(&core, REP_SVC_STORAGE, &handle, &token) == REP_OK);
-    assert(rep4_core_op_begin(&core, token) == REP_OK);
+    assert(rep4_core_op_begin(&core, token, &detached) == REP_OK);
     assert(rep4_core_op_cancel(&core, REP_SVC_STORAGE, handle) == REP_OK);
     assert(rep4_core_op_state(&core, token) == REP4_OP_CANCEL_REQUESTED);
     assert(rep4_core_op_should_stop(&core, token));
@@ -420,19 +421,50 @@ static void test_operation_detach(void)
     uint32_t token = 0;
     rep_event_v4_t event;
     assert(rep4_core_op_submit(&core, REP_SVC_STORAGE, &handle, &token) == REP_OK);
-    assert(rep4_core_op_begin(&core, token) == REP_OK);
+    assert(rep4_core_op_begin(&core, token, &detached) == REP_OK);
     assert(rep4_core_handle_close(&core, handle) == REP_OK);
     assert(rep4_core_op_state(&core, token) == REP4_OP_DETACHED && free_records() == records);
-    assert(rep4_core_op_should_stop(&core, token));
+    /* Detached is not cancelled: a running worker goes on (section 8.3). */
+    assert(!rep4_core_op_should_stop(&core, token));
+    assert(rep4_core_op_begin(&core, token, &detached) == REP_ERR_STALE); /* already begun */
     assert(rep4_core_op_cancel(&core, REP_SVC_STORAGE, handle) == REP_ERR_STALE);
     assert(rep4_core_op_finish(&core, token, REP_OK, 0, NULL, 0, 10) == REP_ERR_STOPPING);
     assert(rep4_core_op_state(&core, token) == REP4_OP_FREE && !rep4_core_next(&core, &event));
-    /* A detached PENDING operation is refused to the worker. */
+    /* A detached PENDING operation is still begun, once, marked detached. */
     assert(rep4_core_op_submit(&core, REP_SVC_STORAGE, &handle, &token) == REP_OK);
     assert(rep4_core_handle_close(&core, handle) == REP_OK);
-    assert(rep4_core_op_begin(&core, token) == REP_ERR_STOPPING);
+    assert(rep4_core_op_begin(&core, token, &detached) == REP_OK && detached);
+    assert(rep4_core_op_begin(&core, token, &detached) == REP_ERR_STALE && !detached);
+    assert(!rep4_core_op_should_stop(&core, token));
+    assert(rep4_core_op_finish(&core, token, REP_OK, 0, NULL, 0, 10) == REP_ERR_STOPPING);
+    assert(rep4_core_op_count(&core) == 0);
+    /* Cancelled, then detached: stays cancelled, pending or running. */
+    assert(rep4_core_op_submit(&core, REP_SVC_STORAGE, &handle, &token) == REP_OK);
+    assert(rep4_core_op_cancel(&core, REP_SVC_STORAGE, handle) == REP_OK);
+    assert(rep4_core_handle_close(&core, handle) == REP_OK);
+    assert(rep4_core_op_should_stop(&core, token));
+    assert(rep4_core_op_begin(&core, token, &detached) == REP_ERR_CANCELLED && !detached);
+    assert(rep4_core_op_finish(&core, token, REP_ERR_CANCELLED, 0, NULL, 0, 10) == REP_ERR_STOPPING);
+    assert(rep4_core_op_submit(&core, REP_SVC_STORAGE, &handle, &token) == REP_OK);
+    assert(rep4_core_op_begin(&core, token, &detached) == REP_OK);
+    assert(rep4_core_op_cancel(&core, REP_SVC_STORAGE, handle) == REP_OK);
+    assert(rep4_core_handle_close(&core, handle) == REP_OK);
+    assert(rep4_core_op_should_stop(&core, token));
     assert(rep4_core_op_finish(&core, token, REP_ERR_CANCELLED, 0, NULL, 0, 10) == REP_ERR_STOPPING);
     assert(rep4_core_op_count(&core) == 0);
+    /* Submitted during teardown: only while STOPPING, no handle, no record. */
+    uint32_t late = 0;
+    assert(rep4_core_op_submit_detached(&core, REP_SVC_STORAGE, &late) == REP_ERR_STOPPING && late == 0);
+    rep4_core_stop(&core);
+    records = free_records();
+    assert(rep4_core_op_submit_detached(&core, REP_SVC_STORAGE, &late) == REP_OK && late != 0);
+    assert(rep4_core_op_state(&core, late) == REP4_OP_DETACHED && free_records() == records);
+    rep4_core_end(&core);
+    assert(rep4_core_op_submit_detached(&core, REP_SVC_STORAGE, &token) == REP_ERR_STOPPING); /* IDLE */
+    assert(rep4_core_op_state(&core, late) == REP4_OP_DETACHED); /* outlives the instance */
+    assert(rep4_core_op_begin(&core, late, &detached) == REP_OK && detached);
+    assert(rep4_core_op_finish(&core, late, REP_OK, 0, NULL, 0, 10) == REP_ERR_STOPPING);
+    assert(!rep4_core_next(&core, &event) && rep4_core_op_count(&core) == 0);
 }
 
 /* Section 8.4: completion vs STOP in both orders; a detached operation
@@ -457,7 +489,7 @@ static void test_operation_stop(void)
     assert(rep4_core_op_submit(&core, REP_SVC_STORAGE, &done, &done_token) == REP_OK);
     assert(rep4_core_op_submit(&core, REP_SVC_STORAGE, &running, &running_token) == REP_OK);
     assert(rep4_core_op_submit(&core, REP_SVC_STORAGE, &pending, &pending_token) == REP_OK);
-    assert(rep4_core_op_begin(&core, running_token) == REP_OK);
+    assert(rep4_core_op_begin(&core, running_token, &detached) == REP_OK);
     assert(rep4_core_op_finish(&core, done_token, REP_OK, 0, NULL, 0, 2) == REP_OK); /* before STOP */
     assert(rep4_core_stop(&core) == 4);
     /* READY and RETIRED are freed undelivered; the others are DETACHED. */
@@ -480,9 +512,9 @@ static void test_operation_stop(void)
     rep_handle_t fresh = 0;
     uint32_t fresh_token = 0;
     assert(rep4_core_op_submit(&core, REP_SVC_STORAGE, &fresh, &fresh_token) == REP_OK);
-    assert(rep4_core_op_begin(&core, pending_token) == REP_ERR_STOPPING);
+    assert(rep4_core_op_begin(&core, pending_token, &detached) == REP_OK && detached);
     assert(rep4_core_op_finish(&core, running_token, REP_OK, 0, NULL, 0, 3) == REP_ERR_STOPPING);
-    assert(rep4_core_op_finish(&core, pending_token, REP_ERR_CANCELLED, 0, NULL, 0, 3) == REP_ERR_STOPPING);
+    assert(rep4_core_op_finish(&core, pending_token, REP_OK, 0, NULL, 0, 3) == REP_ERR_STOPPING);
     assert(!rep4_core_next(&core, &event)); /* nothing reaches the new instance */
     assert(rep4_core_op_cancel(&core, REP_SVC_STORAGE, running) == REP_ERR_STALE);
     assert(rep4_core_op_count(&core) == 1);
@@ -504,7 +536,7 @@ static void test_operation_suspend(void)
     rep_handle_t during = 0;
     uint32_t during_token = 0;
     assert(rep4_core_op_submit(&core, REP_SVC_STORAGE, &during, &during_token) == REP_OK);
-    assert(rep4_core_op_begin(&core, token) == REP_OK);
+    assert(rep4_core_op_begin(&core, token, &detached) == REP_OK);
     assert(rep4_core_op_finish(&core, token, REP_OK, 0, NULL, 0, 5) == REP_OK);
     assert(!rep4_core_next(&core, &event));
     rep4_core_resume(&core, 100);

@@ -13,12 +13,20 @@
  * successful finish until the release hook (the handle was closed or the
  * instance stopped). A job that did not finish with REP_OK is freed by the
  * worker at once. Only the executor frees a DONE job, so result() copies out
- * of it without holding the lock. */
+ * of it without holding the lock.
+ *
+ * Detached jobs (section 8.3): a write or remove whose handle is gone (closed,
+ * the instance stopped, or submitted in on_stop/on_destroy, with no handle at
+ * all) still runs, from its own copies, unless the application cancelled it
+ * first; its result goes to the log only. A detached read is skipped: nobody
+ * can read its data. */
 #include <errno.h>
+#include <inttypes.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "esp_log.h"
 #include "manager_private.h"
 #include "roundie_bounded_io.h"
 #include "roundie_platform.h"
@@ -148,6 +156,10 @@ static int32_t submit(uint32_t instance, job_kind_t kind, const char *name, uint
     uint32_t handle = 0;
     uint32_t token = 0;
     result = roundie_elf_op_submit(instance, REP_SVC_STORAGE, &handle, &token);
+    if (result == REP_ERR_STOPPING && kind != JOB_READ) {
+        /* on_stop or on_destroy: accepted with no handle (section 8.3). */
+        result = roundie_elf_op_submit_detached(instance, REP_SVC_STORAGE, &token);
+    }
     roundie_lock(&lock);
     if (result == REP_OK) {
         job->kind = (uint8_t)kind;
@@ -433,8 +445,12 @@ bool roundie_elf_storage4_poll(void)
     int64_t started_us = roundie_time_us();
     scan_us = 0;
     scan_files = 0;
-    int32_t result = roundie_elf_op_begin(job->token);
-    if (result == REP_OK) {
+    bool detached = false;
+    int32_t result = roundie_elf_op_begin(job->token, &detached);
+    bool ran = result == REP_OK && !(detached && job->kind == JOB_READ);
+    if (result == REP_OK && detached && job->kind == JOB_READ) {
+        result = REP_ERR_STOPPING; /* nobody reads it */
+    } else if (result == REP_OK) {
         if (job->kind == JOB_READ) {
             result = run_read(job, &completion);
         } else if (job->kind == JOB_WRITE) {
@@ -465,6 +481,11 @@ bool roundie_elf_storage4_poll(void)
         slowest.kind = job->kind;
     }
     int32_t finished = roundie_elf_op_finish(token, result, 0, &completion, sizeof(completion));
+    /* Detached before it began or while it ran: the log is its only report. */
+    if (ran && job->kind != JOB_READ && (detached || finished == REP_ERR_STOPPING)) {
+        ESP_LOGI("storage4", "Detached %s %s/%s: %" PRId32, job->kind == JOB_WRITE ? "write" : "remove",
+                 job->directory, job->name, result);
+    }
     uint8_t *data = NULL;
     roundie_lock(&lock);
     /* Not published (detached or stale): nobody reads it or releases it. A
@@ -477,6 +498,19 @@ bool roundie_elf_storage4_poll(void)
     roundie_unlock(&lock);
     free(data);
     return true;
+}
+
+uint32_t roundie_elf_storage4_pending(void)
+{
+    uint32_t pending = 0;
+    roundie_lock(&lock);
+    for (uint32_t i = 0; i < ROUNDIE_ELF_STORAGE4_JOBS; i++) {
+        if (jobs[i].state == JOB_RESERVED || jobs[i].state == JOB_QUEUED || jobs[i].state == JOB_RUNNING) {
+            pending++;
+        }
+    }
+    roundie_unlock(&lock);
+    return pending;
 }
 
 void roundie_elf_storage4_slowest(roundie_elf_storage4_timing_t *out)

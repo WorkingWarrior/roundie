@@ -102,6 +102,8 @@ static void op_drop_handle(rep4_core_t *core, rep4_op_t *op)
         rep4_events_release(&core->events, op->record);
     }
     if (op_unfinished(op)) {
+        op->cancelled = op->state == REP4_OP_CANCEL_REQUESTED;
+        op->begun = op->state != REP4_OP_PENDING;
         op->state = REP4_OP_DETACHED;
         op->handle = 0;
         op->record = 0;
@@ -380,6 +382,35 @@ int32_t rep4_core_op_submit(rep4_core_t *core, uint16_t service, rep_handle_t *o
     return REP_OK;
 }
 
+int32_t rep4_core_op_submit_detached(rep4_core_t *core, uint16_t service, uint32_t *token)
+{
+    *token = 0;
+    if (core->phase != REP4_PHASE_STOPPING) {
+        return REP_ERR_STOPPING;
+    }
+    rep4_op_t *op = NULL;
+    for (uint32_t i = 0; i < REP4_OP_SLOTS; i++) {
+        if (core->ops[i].state == REP4_OP_FREE) {
+            op = &core->ops[i];
+            break;
+        }
+    }
+    if (op == NULL) {
+        return REP_ERR_LIMIT;
+    }
+    core->op_serial++;
+    if (core->op_serial == 0) {
+        core->op_serial = 1;
+    }
+    memset(op, 0, sizeof(*op));
+    op->state = REP4_OP_DETACHED;
+    op->service = service;
+    op->token = core->op_serial;
+    op->instance = core->instance;
+    *token = op->token;
+    return REP_OK;
+}
+
 static rep4_op_t *live_op(rep4_core_t *core, uint16_t service, rep_handle_t handle)
 {
     uint32_t resource = 0;
@@ -418,8 +449,9 @@ int32_t rep4_core_op_find(const rep4_core_t *core, uint16_t service, rep_handle_
     return REP_OK;
 }
 
-int32_t rep4_core_op_begin(rep4_core_t *core, uint32_t token)
+int32_t rep4_core_op_begin(rep4_core_t *core, uint32_t token, bool *detached)
 {
+    *detached = false;
     rep4_op_t *op = op_by_token(core, token);
     if (op == NULL) {
         return REP_ERR_STALE;
@@ -432,7 +464,15 @@ int32_t rep4_core_op_begin(rep4_core_t *core, uint32_t token)
         return REP_ERR_CANCELLED;
     }
     if (op->state == REP4_OP_DETACHED) {
-        return REP_ERR_STOPPING;
+        if (op->cancelled) {
+            return REP_ERR_CANCELLED;
+        }
+        if (op->begun) {
+            return REP_ERR_STALE;
+        }
+        op->begun = true;
+        *detached = true;
+        return REP_OK;
     }
     return REP_ERR_STALE; /* RUNNING already, or finished */
 }
@@ -440,7 +480,8 @@ int32_t rep4_core_op_begin(rep4_core_t *core, uint32_t token)
 bool rep4_core_op_should_stop(const rep4_core_t *core, uint32_t token)
 {
     const rep4_op_t *op = op_by_token((rep4_core_t *)core, token);
-    return op == NULL || op->state == REP4_OP_CANCEL_REQUESTED || op->state == REP4_OP_DETACHED;
+    return op == NULL || op->state == REP4_OP_CANCEL_REQUESTED ||
+        (op->state == REP4_OP_DETACHED && op->cancelled);
 }
 
 int32_t rep4_core_op_finish(rep4_core_t *core, uint32_t token, int32_t status, uint32_t revision,

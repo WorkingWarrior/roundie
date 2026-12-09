@@ -510,6 +510,7 @@ void roundie_elf_command(char *line, bool discard)
         "\"resources\":[%" PRIu32 ",%" PRIu32 ",%" PRIu32 ",%" PRIu32 "],"
         "\"timer\":%" PRIu32 ",\"subscriptions\":%" PRIu32 ","
         "\"ack\":[%" PRIu32 ",%" PRIu32 ",%" PRIu32 ",%" PRIu32 "],"
+        "\"detached\":[%" PRIu32 ",%" PRIu32 "],"
         "\"control\":[%" PRIu32 ",%" PRIu32 ",%" PRId32 "]}\n",
         command.id, (int)error, permitted, roundie_app_runtime_busy(), session, received, total,
         (unsigned)current.state, current.instance, current.completed, current.abi_version, current.code_bytes, current.data_bytes,
@@ -523,6 +524,7 @@ void roundie_elf_command(char *line, bool discard)
         current.resources_released, current.resources_reclaimed, current.resources_outstanding,
         current.timer_handle, current.subscriptions,
         current.holds, current.unload_blocked, current.ack_wait_us, current.ack_wait_max_us,
+        current.detached_submitted, roundie_elf_storage4_pending(),
         current.control_submitted,
         current.control_completed, current.control_result);
     if (length > 0 && (size_t)length < sizeof(response)) {

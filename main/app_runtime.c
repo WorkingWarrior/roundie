@@ -61,15 +61,22 @@ bool roundie_app_runtime_packages_ready(void)
     return admission_conditions() && !roundie_elf_busy() && !staging_busy() && !roundie_packages_busy();
 }
 
+/* Detached storage writes count (docs/device-services.md section 8.3): a
+ * planned restart, OTA, USB storage mode or sleep waits until every accepted
+ * write is on Flash. Launches do not wait: the storage queue is FIFO across
+ * instances, so the next instance's jobs run after them. */
 bool roundie_app_runtime_busy(void)
 {
-    return staging_busy() || roundie_elf_busy() || roundie_packages_busy();
+    return staging_busy() || roundie_elf_busy() || roundie_packages_busy() || roundie_elf_storage4_pending() != 0;
 }
 
 const char *roundie_app_runtime_busy_reason(void)
 {
     if (roundie_elf_busy()) {
         return "app";
+    }
+    if (roundie_elf_storage4_pending() != 0) {
+        return "storage";
     }
     if (staging_busy()) {
         return "transfer";
@@ -108,7 +115,8 @@ static void reconcile(int64_t now_us)
 static void persist_storage(void)
 {
     size_t length;
-    if (storage_owner[0] == '\0' || !roundie_app_runtime_allowed() || roundie_app_runtime_busy() ||
+    if (storage_owner[0] == '\0' || !roundie_app_runtime_allowed() || staging_busy() || roundie_elf_busy() ||
+        roundie_packages_busy() ||
         !roundie_elf_storage_take(storage_buffer, &length)) {
         return;
     }

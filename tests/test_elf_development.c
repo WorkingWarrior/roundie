@@ -138,6 +138,8 @@ void roundie_elf_storage4_bind(const char *directory)
 {
     snprintf(storage4_directory, sizeof(storage4_directory), "%s", directory != NULL ? directory : "");
 }
+static uint32_t storage4_pending;
+uint32_t roundie_elf_storage4_pending(void) { return storage4_pending; }
 esp_err_t roundie_elf_start(uint8_t *bytes, size_t size)
 {
     return roundie_elf_submit(bytes, size);
@@ -304,6 +306,12 @@ int main(int argc, char **argv)
     boot.safe = true;
     roundie_elf_poll(clock_us);
     assert(!roundie_app_runtime_busy() && !allow);
+    /* Accepted storage writes not yet on Flash (section 8.3): restart, OTA,
+     * USB storage mode and sleep wait; nothing else about the runtime. */
+    storage4_pending = 2;
+    assert(roundie_app_runtime_busy() && strcmp(roundie_app_runtime_busy_reason(), "storage") == 0);
+    storage4_pending = 0;
+    assert(!roundie_app_runtime_busy());
     boot.safe = false;
     assert_staged_original();
     /* Deliberately corrupt bytes with original hash: integrity failure. */

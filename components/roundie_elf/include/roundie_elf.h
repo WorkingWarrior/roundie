@@ -77,6 +77,7 @@ typedef struct {
     uint32_t unload_blocked; /* UNLOAD_BLOCKED entries since boot */
     uint32_t ack_wait_us;    /* section 8.4 step 6: this unload's wait for the last hold */
     uint32_t ack_wait_max_us; /* the longest such wait since boot */
+    uint32_t detached_submitted; /* operations this instance submitted in on_stop/on_destroy (section 8.3) */
     char error[ROUNDIE_ELF_ERROR_SIZE];
     roundie_elf_memory_t before;
     roundie_elf_memory_t relocated;
@@ -102,12 +103,20 @@ bool roundie_elf_busy(void);
  * the service keeps its results for the token until released() is called for
  * it; any other result: nobody will read them, the worker frees them now.
  * Inputs are copied at submission, so a worker never touches application
- * memory and operations never delay unload (section 8.4 step 6). */
+ * memory and operations never delay unload (section 8.4 step 6).
+ *
+ * Detached operations (section 8.3): begin's *detached is true when the
+ * handle is gone (closed, the instance stopped, or submit_detached) and the
+ * operation was not cancelled; the service runs it only when its effect
+ * matters without a reader (a write, not a read). submit_detached is for
+ * the instance's on_stop and on_destroy only (REP_ERR_STOPPING otherwise): an
+ * operation with no handle whose result nobody receives. */
 int32_t roundie_elf_op_submit(uint32_t instance, uint16_t service, uint32_t *handle, uint32_t *token);
+int32_t roundie_elf_op_submit_detached(uint32_t instance, uint16_t service, uint32_t *token);
 int32_t roundie_elf_op_cancel(uint32_t instance, uint16_t service, uint32_t handle);
 int32_t roundie_elf_op_find(uint32_t instance, uint16_t service, uint32_t handle, uint32_t *token,
                             bool *finished);
-int32_t roundie_elf_op_begin(uint32_t token);
+int32_t roundie_elf_op_begin(uint32_t token, bool *detached);
 bool roundie_elf_op_should_stop(uint32_t token);
 int32_t roundie_elf_op_finish(uint32_t token, int32_t result, uint32_t revision, const void *payload,
                               uint32_t length);
@@ -136,6 +145,10 @@ bool roundie_elf_manifest_supported(const void *bytes, size_t size, char error[R
 #define ROUNDIE_APP_DATA_DIRECTORY "/storage/app-data" /* one directory per application id */
 #endif
 bool roundie_elf_storage4_poll(void);
+/* Storage jobs queued or running, of any instance (detached ones included).
+ * While nonzero an accepted write may not be on Flash yet: a planned restart,
+ * OTA, USB storage mode or sleep waits for 0 (section 8.3). Any task. */
+uint32_t roundie_elf_storage4_pending(void);
 /* Writes up to ROUNDIE_ELF_LOG_POLL_LINES queued application log lines to
  * the console; true if more remain. Called by one worker (io_worker on the
  * board): an application's log call only queues the line, because console

@@ -15,7 +15,18 @@
  *
  * Completion status: REP_OK; REP_ERR_UNAVAILABLE (no such file, or storage
  * not mounted); REP_ERR_LIMIT (the per-application quota or file count would
- * be exceeded; nothing changed); REP_ERR_CANCELLED; REP_ERR_IO. */
+ * be exceeded; nothing changed); REP_ERR_CANCELLED; REP_ERR_IO.
+ *
+ * Stop (section 8.3): writes and removes accepted before STOP and not
+ * cancelled still run after the instance ended; reads are dropped. on_stop
+ * and on_destroy may still call write and remove: the call returns REP_OK
+ * with *out_operation 0, and the job runs detached. No completion reaches an
+ * ended instance, so it cannot learn a detached result: such a write is
+ * durable only once the worker finishes it. A reset or power loss before then
+ * leaves the old file, and a failure (quota, I/O) is only logged. The system
+ * does not update or sleep, and restarts only after a bounded wait, while such
+ * jobs are pending. Closing an unfinished write's handle does not undo it:
+ * cancel it first. */
 #ifndef REP_REP4_STORAGE_H
 #define REP_REP4_STORAGE_H
 #include "rep/rep4.h"

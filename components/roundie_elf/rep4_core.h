@@ -32,9 +32,12 @@
 #define REP4_OP_SLOTS REP4_EVENT_RECORDS
 
 /* Section 8.2. RETIRED: the completion was delivered; the service keeps the
- * results for the application until it closes the handle. DETACHED: the
- * handle is gone (closed, or the instance stopped) while a worker still owns
- * the operation; it ends with no delivery and the service frees its buffers. */
+ * results for the application until it closes the handle. DETACHED: no handle
+ * (closed, the instance stopped, or submitted during teardown) while a worker
+ * still owns the operation; it ends with no delivery and the service frees its
+ * buffers. A detached operation still runs unless it was cancelled before it
+ * was detached: the service decides whether work nobody will read is worth
+ * doing (section 8.3). */
 typedef enum {
     REP4_OP_FREE = 0,
     REP4_OP_PENDING,
@@ -52,6 +55,8 @@ typedef struct {
     uint32_t instance;
     rep_handle_t handle;  /* 0 once DETACHED */
     uint32_t record;      /* TERMINAL record while PENDING..READY */
+    bool cancelled;       /* DETACHED: cancellation was requested before */
+    bool begun;           /* DETACHED: a worker has begun it */
 } rep4_op_t;
 
 typedef struct {
@@ -155,6 +160,12 @@ int32_t rep4_core_timer_set(rep4_core_t *core, int64_t now_us, rep_handle_t hand
  * the token the service gives its worker. */
 int32_t rep4_core_op_submit(rep4_core_t *core, uint16_t service, rep_handle_t *out, uint32_t *token);
 
+/* Section 8.3: an operation submitted during teardown (on_stop, on_destroy),
+ * only while STOPPING: DETACHED from the start, with no handle and no TERMINAL
+ * record. REP_ERR_STOPPING in any other phase; REP_ERR_LIMIT when the table is
+ * full. */
+int32_t rep4_core_op_submit_detached(rep4_core_t *core, uint16_t service, uint32_t *token);
+
 /* Application cancel: PENDING or RUNNING becomes CANCEL_REQUESTED; REP_OK in
  * every later state too (the completion is still delivered once).
  * REP_ERR_STALE for anything but a live operation of `service`. */
@@ -166,11 +177,14 @@ int32_t rep4_core_op_find(const rep4_core_t *core, uint16_t service, rep_handle_
                           rep4_op_state_t *state);
 
 /* Worker side (any task, under the runtime lock). begin: PENDING becomes
- * RUNNING (REP_OK); REP_ERR_CANCELLED when cancel was requested first,
- * REP_ERR_STOPPING when DETACHED, REP_ERR_STALE for an unknown token. */
-int32_t rep4_core_op_begin(rep4_core_t *core, uint32_t token);
+ * RUNNING (REP_OK, *detached false); a DETACHED operation not begun before
+ * and not cancelled is begun (REP_OK, *detached true: nobody will read its
+ * result). REP_ERR_CANCELLED when cancel was requested first, REP_ERR_STALE
+ * for an unknown token or one already begun. */
+int32_t rep4_core_op_begin(rep4_core_t *core, uint32_t token, bool *detached);
 
-/* True when the worker should stop early: cancel requested, detached or gone. */
+/* True when the worker should stop early: cancel requested (also before it
+ * was detached) or the operation is gone. */
 bool rep4_core_op_should_stop(const rep4_core_t *core, uint32_t token);
 
 /* The first terminal transition wins. PENDING, RUNNING or CANCEL_REQUESTED
@@ -217,9 +231,9 @@ void rep4_core_suspend(rep4_core_t *core);
 void rep4_core_resume(rep4_core_t *core, int64_t now_us);
 
 /* Section 8.4 steps 1, 3 and 4: STOPPING, every handle of the instance
- * closed with REP_ERR_STOPPING, unfinished operations DETACHED (cancellation
- * requested), finished ones freed, event queue cleared. Returns the handles
- * closed. */
+ * closed with REP_ERR_STOPPING, unfinished operations DETACHED (an operation
+ * the application cancelled stays cancelled; the others may finish, section
+ * 8.3), finished ones freed, event queue cleared. Returns the handles closed. */
 uint32_t rep4_core_stop(rep4_core_t *core);
 
 /* After unload: no instance. */
