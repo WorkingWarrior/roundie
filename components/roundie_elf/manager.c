@@ -129,6 +129,9 @@ static struct {
     bool shutdown;
     bool admitting;
 } mailbox;
+/* ABI 4 queue counters for roundie_elf_status(), under lock; defined with core4. */
+static void core4_event_counters(uint32_t *depth, uint32_t *dropped, uint32_t *coalesced);
+static void core4_event_counters_rebase(void);
 /* Budget counters, under lock: this instance and every instance since boot. */
 static roundie_elf_budget_t budget;
 static roundie_elf_budget_t budget_boot;
@@ -203,6 +206,9 @@ void roundie_elf_status(roundie_elf_status_t *out)
     out->control_submitted = mailbox.submitted;
     out->control_completed = mailbox.completed;
     out->control_result = mailbox.result;
+    if (out->abi_version == REP4_ABI) {
+        core4_event_counters(&out->queue_depth, &out->events_dropped, &out->events_coalesced);
+    }
     roundie_unlock(&lock);
     roundie_ui_status_t ui;
     roundie_ui_status(&ui);
@@ -239,6 +245,7 @@ bool roundie_elf_prepare(void)
     uint32_t completed = status.completed;
     memset(&status, 0, sizeof(status));
     memset(&mailbox, 0, sizeof(mailbox));
+    core4_event_counters_rebase();
     memset(&budget, 0, sizeof(budget));
     budget.instance = instance;
     budget_boot.instance = instance;
@@ -710,6 +717,29 @@ static void release_audio(void)
  * operations from other tasks (section 8.2). */
 static rep4_core_t core4;
 static bool core4_ready;
+/* The queue's totals run since boot; status reports this instance's share. */
+static uint32_t core4_dropped_base;
+static uint32_t core4_coalesced_base;
+
+static void core4_event_counters(uint32_t *depth, uint32_t *dropped, uint32_t *coalesced)
+{
+    const rep4_event_queue_t *queue = &core4.events;
+    uint32_t pending = queue->stream_count;
+    for (uint32_t i = 0; i < REP4_EVENT_RECORDS; i++) {
+        if (queue->records[i].state == REP4_RECORD_PENDING) {
+            pending++;
+        }
+    }
+    *depth = pending;
+    *dropped = queue->total_dropped - core4_dropped_base;
+    *coalesced = queue->total_coalesced - core4_coalesced_base;
+}
+
+static void core4_event_counters_rebase(void)
+{
+    core4_dropped_base = core4.events.total_dropped;
+    core4_coalesced_base = core4.events.total_coalesced;
+}
 
 #define CORE4_OP_SERVICES 4U
 static struct {
