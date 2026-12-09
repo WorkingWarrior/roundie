@@ -23,6 +23,11 @@
  *           the host then drives SUSPEND/RESUME/STOP/UNLOAD and compares the
  *           RESOURCES report with the one before START
  *
+ * Saving at stop (section 8.3): on_stop writes a counter to saved.bin; the
+ * write is accepted without a handle and runs after the instance ended. The
+ * next start reads it back ("DIAG saved-previous") and the host compares it
+ * with the value the previous instance reported ("DIAG stop-save").
+ *
  * REP4_DIAG_FAULT selects a fault-injection build that skips the phases and
  * misbehaves once, 500 ms after start (device tests only, docs/rep4-diag.md):
  *   1 over-budget callback, 2 endless loop, 3 store to NULL, 4 stack overflow,
@@ -170,6 +175,8 @@ static rep_limits_t limits;
 static const rep_storage_service_v1_t *storage;
 static rep_handle_t step;
 static uint32_t phase;
+static rep_handle_t saved_read;   /* the read of saved.bin from start */
+static uint32_t saved_value;      /* what the previous instance saved; 0 if none */
 
 static rep_handle_t timers[DIAG_MAX_TIMERS];
 static uint32_t timer_count;
@@ -988,8 +995,38 @@ static int32_t start(const rep_context_v4_t *context)
         return core->timer_start(instance, 500000U, REP_TIMER_F_ONE_SHOT, &step);
     }
     allocations();
+    saved_value = 0;
+    saved_read = 0;
+    if (storage != NULL) {
+        int32_t read = storage->read(instance, "saved.bin", 0, sizeof(saved_value), &saved_read);
+        check("saved-read-submitted", read == REP_OK, read);
+    }
     phase = PHASE_TIMING;
     return core->timer_start(instance, at_least_minimum(DIAG_STEP_US), REP_TIMER_F_ONE_SHOT, &step);
+}
+
+/* saved.bin from the previous instance: absent on the first run. */
+static void saved_completed(const rep_event_v4_t *event)
+{
+    uint32_t value = 0;
+    uint32_t length = 0;
+    int32_t status = event->status;
+    if (status == REP_OK) {
+        status = storage->result(instance, event->handle, 0, &value, sizeof(value), &length);
+        if (status == REP_OK && length != sizeof(value)) {
+            status = REP_ERR_IO;
+        }
+    }
+    if (status == REP_OK) {
+        saved_value = value;
+    }
+    (void)core->handle_close(instance, event->handle);
+    saved_read = 0;
+    line_t line = {.length = 0};
+    put(&line, "DIAG saved-previous status=");
+    put_i32(&line, status);
+    put_value(&line, "value", value);
+    emit(&line);
 }
 
 static int32_t on_event(const rep_context_v4_t *context, const rep_event_v4_t *event)
@@ -1012,7 +1049,9 @@ static int32_t on_event(const rep_context_v4_t *context, const rep_event_v4_t *e
             timer_fired(event, latency);
         }
     } else if (event->service == REP_SVC_STORAGE && event->kind == REP_EVENT_COMPLETED) {
-        if (phase == PHASE_STORAGE) {
+        if (event->handle == saved_read && saved_read != 0) {
+            saved_completed(event);
+        } else if (phase == PHASE_STORAGE) {
             storage_completed(event);
         }
         /* Later completions (the reclaim write) stay open: STOP must reclaim them. */
@@ -1049,11 +1088,23 @@ static int32_t resume(const rep_context_v4_t *context)
 }
 
 /* Leaves allocations, timers and operations open on purpose: the system must
- * reclaim them (docs/device-services.md section 8.4). */
+ * reclaim them (docs/device-services.md section 8.4). Saves a counter with a
+ * write that can no longer report back (section 8.3). */
 static int32_t stop(const rep_context_v4_t *context)
 {
     instance = context->instance;
     lifecycle_line("stop");
+    if (storage != NULL && REP4_DIAG_FAULT == 0) {
+        uint32_t value = saved_value + 1U;
+        rep_handle_t operation = 1;
+        int32_t status = storage->write(instance, "saved.bin", &value, sizeof(value), &operation);
+        line_t line = {.length = 0};
+        put(&line, "DIAG stop-save status=");
+        put_i32(&line, status);
+        put_value(&line, "handle", operation);
+        put_value(&line, "value", value);
+        emit(&line);
+    }
     return REP_OK;
 }
 

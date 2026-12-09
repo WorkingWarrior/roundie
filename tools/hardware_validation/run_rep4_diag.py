@@ -12,7 +12,9 @@ and removed afterwards; nothing erases Flash.
 Steps:
   diag   steps 2-6: install, launch, the automatic checks, five SUSPEND/RESUME
          cycles while the reclaim phase holds timers, memory and a storage
-         write, STOP, UNLOAD and the accounting; repeated --cycles times.
+         write, STOP, UNLOAD and the accounting; the write from on_stop runs
+         detached and the next cycle reads the saved counter back (section
+         8.3); repeated --cycles times.
   early  STOP and UNLOAD at a random point of the automatic phases (timers,
          storage operations and the flood in flight); --early times, at a
          uniform delay within --early-window seconds after launch.
@@ -51,6 +53,7 @@ class Runner:
         self.work.mkdir(parents=True, exist_ok=True)
         self.report = {"started": time.strftime("%Y-%m-%dT%H:%M:%S"), "steps": []}
         self.report_path = Path(args.report)
+        self.saved = None  # the counter the previous diag instance saved at stop
 
     # ---- plumbing -----------------------------------------------------------
 
@@ -216,7 +219,41 @@ class Runner:
                     account["outstanding"] == 0 and account["reclaimed"] > 0 and
                     account["acquired"] == account["released"] + account["reclaimed"] and account["error"] == "",
                     stop_unload_s=round(took, 3), stopped=STATES[stopped["state"]], **account)
+        self.saving(index, offset)
         return account
+
+    def saving(self, index, offset):
+        """Section 8.3: the on_stop write runs after the unload; the next
+        instance reads the counter the previous one saved (FIFO behind the
+        detached job). (The reclaim write has finished long before STOP, so
+        it is not detached.)"""
+        previous = re.search(r"DIAG saved-previous status=(-?\d+) value=(\d+)", self.log_since(offset))
+        saved = self.wait_log(r"DIAG stop-save status=(-?\d+) handle=(\d+) value=(\d+)", offset, 5)
+        written = {name: self.wait_log(r"Detached write \S+/" + re.escape(name) + r": (-?\d+)", offset, 10)
+                   for name in ("saved.bin",)}
+        deadline = time.monotonic() + 10
+        status = self.status()
+        while status.get("detached", [0, 0])[1] != 0 and time.monotonic() < deadline:
+            time.sleep(0.2)
+            status = self.status()
+        # The read-back line comes in the start burst, which the application
+        # log ring may drop ("log lines dropped"); the saved value is then
+        # the evidence: the application adds 1 only to a value it read.
+        if self.saved is None:
+            read_back = True
+        elif previous is not None:
+            read_back = previous.group(1) == "0" and int(previous.group(2)) == self.saved
+        else:
+            read_back = saved is not None and int(saved.group(3)) == self.saved + 1
+        self.record(f"diag[{index}] detached save", read_back and saved is not None and
+                    saved.group(1) == "0" and saved.group(2) == "0" and
+                    all(match is not None and match.group(1) == "0" for match in written.values()) and
+                    status.get("detached", [0, 1])[0] >= 1 and status["detached"][1] == 0,
+                    previous=previous.group(0) if previous else None, expected=self.saved,
+                    stop_save=saved.group(0) if saved else None,
+                    written={name: match.group(0) if match else None for name, match in written.items()},
+                    detached=status.get("detached"))
+        self.saved = int(saved.group(3)) if saved else None
 
     def diag(self, cycles):
         seconds = self.install(self.elf_dir / "rep4_diag.app.elf", DIAG_ID, "ABI4 Diagnostics")
@@ -352,8 +389,12 @@ class Runner:
             origin = record.get("origin") or ""
             named = origin.startswith("app_")
             # An application fault sets no latch: a stored cause is history.
+            # Section 8.5: a fault restarts the device; on_stop never runs.
+            stopped_after_fault = "DIAG stop" in text
+            details.update(stopped_after_fault=stopped_after_fault)
             passed = (booted is not None and expected_safe and named and blocked and marked is True and
-                      released and cleared and (at_limit or details["cause_active"] == 0))
+                      released and cleared and (at_limit or details["cause_active"] == 0) and
+                      not stopped_after_fault)
             if number == 2:
                 passed = passed and "watchdog" in text.lower()
             self.record(f"fault{number}", passed, safe_before=safe_before["safe"], **details)
@@ -382,8 +423,10 @@ class Runner:
                 passed = (status["over_budget"] > 0 and STATES[status["state"]] == "RUNNING" and
                           account["state"] == "UNLOADED" and account["alloc"] == 0)
             elif number == 5:
+                # A failed start is a result, not a fault: on_stop cleans it up.
                 passed = (status["error"] == "callback-start-or-policy" and account["state"] == "UNLOADED" and
-                          account["alloc"] == 0 and account["outstanding"] == 0)
+                          account["alloc"] == 0 and account["outstanding"] == 0 and
+                          any("DIAG stop" in l for l in diag))
             else:
                 passed = (not any(" FAIL" in l for l in diag) and any("summary" in l for l in diag) and
                           account["state"] == "UNLOADED")
