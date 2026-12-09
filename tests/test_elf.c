@@ -944,16 +944,23 @@ static int32_t abi4_destroy(const rep_context_v4_t *context)
     return REP_OK;
 }
 
-static rep_descriptor_v4_t abi4_descriptor = {
-    REP4_ABI, sizeof(abi4_descriptor), abi4_init, abi4_start, abi4_event,
-    abi4_suspend, abi4_resume, abi4_stop, abi4_destroy,
+/* The descriptor and room for a later version's appended members (§4.3). */
+static struct {
+    rep_descriptor_v4_t descriptor;
+    uint32_t tail[2];
+} abi4_image = {
+    {REP4_ABI, sizeof(rep_descriptor_v4_t), abi4_init, abi4_start, abi4_event,
+     abi4_suspend, abi4_resume, abi4_stop, abi4_destroy},
+    {0, 0},
 };
+static uint32_t abi4_descriptor_tail; /* bytes of tail the descriptor claims */
 
 static const rep_descriptor_v4_t *abi4_entry(const rep_core_v1_t *core)
 {
     abi4_core = core;
-    abi4_descriptor.struct_size = abi4_mode == 2 ? 8U : (uint32_t)sizeof(abi4_descriptor);
-    return &abi4_descriptor;
+    abi4_image.descriptor.struct_size = abi4_mode == 2 ? 8U :
+        (uint32_t)sizeof(rep_descriptor_v4_t) + abi4_descriptor_tail;
+    return &abi4_image.descriptor;
 }
 
 static void abi4_relocate(esp_elf_t *elf)
@@ -972,7 +979,7 @@ static void abi4_relocate(esp_elf_t *elf)
         }
     }
     elf->sec[ELF_SEC_TEXT] = (esp_elf_sec_t){first, last - first + 16, 0};
-    elf->sec[ELF_SEC_RODATA] = (esp_elf_sec_t){(uintptr_t)&abi4_descriptor, sizeof(abi4_descriptor), 0};
+    elf->sec[ELF_SEC_RODATA] = (esp_elf_sec_t){(uintptr_t)&abi4_image, sizeof(abi4_image), 0};
     elf->sec[ELF_SEC_DATA] = (esp_elf_sec_t){(uintptr_t)&abi4_data, sizeof(abi4_data), 0};
     typedef const rep_descriptor_v4_t *(*entry_v4_t)(const rep_core_v1_t *);
     entry_v4_t entry_v4 = abi4_entry;
@@ -2604,6 +2611,27 @@ static void abi4_runtime_tests(const char *path)
         assert(abi4_calls[i] == 0);
     }
     abi4_unloaded(generation);
+
+    /* Section 4.3 input rule: a later, larger descriptor whose appended
+     * members are zero is accepted (init runs and fails in mode 1); a
+     * non-zero appended member, one beyond the image or an unaligned size is
+     * refused before any callback. */
+    abi4_descriptor_tail = sizeof(abi4_image.tail);
+    abi4_load(1, fixture, fixture_size);
+    generation = status.instance;
+    assert(strcmp(status.error, "callback-init") == 0 && abi4_calls[0] == 1);
+    abi4_unloaded(generation);
+    const uint32_t refused_tails[] = {sizeof(abi4_image.tail), sizeof(abi4_image.tail) + 4U, 2U};
+    for (unsigned i = 0; i < 3; i++) {
+        abi4_descriptor_tail = refused_tails[i];
+        abi4_image.tail[1] = i == 0 ? 1U : 0U;
+        abi4_load(1, fixture, fixture_size);
+        generation = status.instance;
+        assert(strcmp(status.error, "application-descriptor") == 0 && abi4_calls[0] == 0);
+        abi4_unloaded(generation);
+    }
+    abi4_image.tail[1] = 0;
+    abi4_descriptor_tail = 0;
 
     /* Launch check: the optional TIME declaration made REQUIRED fails before
      * relocation, since the firmware implements no time service yet. */

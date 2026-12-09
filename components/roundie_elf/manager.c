@@ -312,6 +312,30 @@ static bool loaded_range(const void *pointer, uint32_t bytes, bool code)
     return roundie_elf_loader_contains(pointer, bytes, code ? ROUNDIE_ELF_REGION_CODE : ROUNDIE_ELF_REGION_DATA);
 }
 
+/* The descriptor is input (section 4.3): a later version may append members,
+ * which must then be zero here, so an application built against a newer SDK
+ * runs only if it needs nothing this firmware does not know. Whole words, in
+ * the image, at most REP4_DESCRIPTOR_MAX bytes. */
+#define REP4_DESCRIPTOR_MAX 256U
+static bool descriptor4_valid(const rep_descriptor_v4_t *descriptor)
+{
+    if (((uintptr_t)descriptor & 3U) != 0 || !loaded_range(descriptor, sizeof(*descriptor), false)) {
+        return false;
+    }
+    uint32_t size = descriptor->struct_size;
+    if (descriptor->abi != REP4_ABI || size < sizeof(*descriptor) || size > REP4_DESCRIPTOR_MAX ||
+        (size & 3U) != 0 || !loaded_range(descriptor, size, false)) {
+        return false;
+    }
+    const uint8_t *tail = (const uint8_t *)descriptor;
+    for (uint32_t offset = sizeof(*descriptor); offset < size; offset++) {
+        if (tail[offset] != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool owned_range(const void *pointer, uint32_t bytes)
 {
     uintptr_t address = (uintptr_t)pointer;
@@ -2057,8 +2081,7 @@ bool roundie_elf_execute(const uint8_t *bytes, size_t size)
         const rep_descriptor_v4_t *descriptor4 = entry_v4(&core_v1);
         callback_finished(started);
         callback_stack_top = 0;
-        if (((uintptr_t)descriptor4 & 3U) != 0 || !loaded_range(descriptor4, sizeof(*descriptor4), false) ||
-            descriptor4->abi != REP4_ABI || descriptor4->struct_size != sizeof(*descriptor4)) {
+        if (!descriptor4_valid(descriptor4)) {
             snprintf(status.error, sizeof(status.error), "application-descriptor");
             goto cleanup;
         }
