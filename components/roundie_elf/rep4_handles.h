@@ -19,6 +19,7 @@
 /* Resource types; 0 is never used, so a handle is never 0. */
 typedef enum {
     REP4_HANDLE_TYPE_TIMER = 1,
+    REP4_HANDLE_TYPE_OPERATION = 2,
     REP4_HANDLE_TYPE_MAX = 15,
 } rep4_handle_type_t;
 

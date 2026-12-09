@@ -11,7 +11,10 @@
  * - a fired one-shot timer stays OPEN and idle until the application closes it;
  * - at suspend timers pause; at resume a periodic timer restarts its phase and
  *   a one-shot that came due fires once with F_GAP;
- * - timer_set re-arms, changes or disarms a timer in place, keeping its handle.
+ * - timer_set re-arms, changes or disarms a timer in place, keeping its handle;
+ * - an operation (section 8.2) is a handle of type OPERATION with one reserved
+ *   TERMINAL record and a system token that outlives the handle: workers name
+ *   the operation by token, so a DETACHED operation can still finish.
  *
  * The configurable limits (timer quota and minimum period, heap quota,
  * allocation alignment, callback budget) come from the caller at init and are
@@ -25,6 +28,36 @@
 
 /* Storage for timers; the runtime quota (limits.timer_quota) is at most this. */
 #define REP4_TIMER_SLOTS 16U
+/* Operations, each with one TERMINAL record (limits.max_operations bounds both). */
+#define REP4_OP_SLOTS REP4_EVENT_RECORDS
+
+/* Section 8.2. RETIRED: the completion was delivered; the service keeps the
+ * results for the application until it closes the handle. DETACHED: the
+ * handle is gone (closed, or the instance stopped) while a worker still owns
+ * the operation; it ends with no delivery and the service frees its buffers. */
+typedef enum {
+    REP4_OP_FREE = 0,
+    REP4_OP_PENDING,
+    REP4_OP_RUNNING,
+    REP4_OP_CANCEL_REQUESTED,
+    REP4_OP_READY,
+    REP4_OP_RETIRED,
+    REP4_OP_DETACHED,
+} rep4_op_state_t;
+
+typedef struct {
+    uint8_t state;        /* rep4_op_state_t */
+    uint16_t service;
+    uint32_t token;       /* system name of the operation, never 0, never reused */
+    uint32_t instance;
+    rep_handle_t handle;  /* 0 once DETACHED */
+    uint32_t record;      /* TERMINAL record while PENDING..READY */
+} rep4_op_t;
+
+typedef struct {
+    uint16_t service;
+    uint32_t token;
+} rep4_released_t;
 
 /* One contract the firmware implements. */
 typedef struct {
@@ -67,6 +100,10 @@ typedef struct {
     rep4_event_queue_t events;
     rep_limits_t limits;
     rep4_timer_t timers[REP4_TIMER_SLOTS];
+    rep4_op_t ops[REP4_OP_SLOTS]; /* across instances: DETACHED ones outlive theirs */
+    uint32_t op_serial;
+    rep4_released_t released[REP4_OP_SLOTS]; /* finished operations freed, not yet taken */
+    uint32_t released_count;
 } rep4_core_t;
 
 /* Once per boot. `services` must outlive the core. From `limits` the core
@@ -108,8 +145,56 @@ int32_t rep4_core_timer_start(rep4_core_t *core, int64_t now_us, uint32_t period
 int32_t rep4_core_timer_set(rep4_core_t *core, int64_t now_us, rep_handle_t handle, uint32_t period_us,
                             uint32_t flags);
 
+/* Operations (section 8.2). Executor side, in a callback of the instance:
+ * submit reserves the handle and the TERMINAL record (REP_ERR_LIMIT, nothing
+ * reserved, when either is exhausted; REP_ERR_STOPPING after LP1) and returns
+ * the token the service gives its worker. */
+int32_t rep4_core_op_submit(rep4_core_t *core, uint16_t service, rep_handle_t *out, uint32_t *token);
+
+/* Application cancel: PENDING or RUNNING becomes CANCEL_REQUESTED; REP_OK in
+ * every later state too (the completion is still delivered once).
+ * REP_ERR_STALE for anything but a live operation of `service`. */
+int32_t rep4_core_op_cancel(rep4_core_t *core, uint16_t service, rep_handle_t handle);
+
+/* The token and state of a live operation handle of `service`, for the
+ * service's result calls. REP_ERR_STALE otherwise. */
+int32_t rep4_core_op_find(const rep4_core_t *core, uint16_t service, rep_handle_t handle, uint32_t *token,
+                          rep4_op_state_t *state);
+
+/* Worker side (any task, under the runtime lock). begin: PENDING becomes
+ * RUNNING (REP_OK); REP_ERR_CANCELLED when cancel was requested first,
+ * REP_ERR_STOPPING when DETACHED, REP_ERR_STALE for an unknown token. */
+int32_t rep4_core_op_begin(rep4_core_t *core, uint32_t token);
+
+/* True when the worker should stop early: cancel requested, detached or gone. */
+bool rep4_core_op_should_stop(const rep4_core_t *core, uint32_t token);
+
+/* The first terminal transition wins. PENDING, RUNNING or CANCEL_REQUESTED
+ * become READY and the completion (REP_EVENT_COMPLETED with status, revision
+ * and a service payload of at most REP_EVENT_DATA_SIZE bytes) is posted:
+ * REP_OK, the service keeps its results until the operation is freed.
+ * DETACHED: the slot is freed and REP_ERR_STOPPING tells the worker to free
+ * its buffers now. REP_ERR_STALE for a token already finished or unknown;
+ * REP_ERR_INVALID for a payload that is too long (nothing changes). */
+int32_t rep4_core_op_finish(rep4_core_t *core, uint32_t token, int32_t status, uint32_t revision,
+                            const void *payload, uint32_t length, int64_t now_us);
+
+/* REP4_OP_FREE once the operation no longer exists: the service may then free
+ * whatever it kept for the token. */
+rep4_op_state_t rep4_core_op_state(const rep4_core_t *core, uint32_t token);
+
+/* Moves out the finished operations freed since the last call (closed, or
+ * retired at stop), so their services free the results outside the lock.
+ * Returns how many were written; at most REP4_OP_SLOTS can be pending. */
+uint32_t rep4_core_take_released(rep4_core_t *core, rep4_released_t *out, uint32_t capacity);
+
+/* Operations not FREE, of any instance (DETACHED ones included). */
+uint32_t rep4_core_op_count(const rep4_core_t *core);
+
 /* Idempotent: REP_OK for a live handle and for its tombstone, REP_ERR_STALE
- * otherwise. Closing a timer discards its undelivered tick. */
+ * otherwise. Closing a timer discards its undelivered tick. Closing an
+ * operation before it is READY detaches it (no delivery); afterwards it frees
+ * it. */
 int32_t rep4_core_handle_close(rep4_core_t *core, rep_handle_t handle);
 int32_t rep4_core_handle_status(const rep4_core_t *core, rep_handle_t handle, rep_handle_status_t *out);
 
@@ -122,8 +207,10 @@ bool rep4_core_next(rep4_core_t *core, rep_event_v4_t *out);
 void rep4_core_suspend(rep4_core_t *core);
 void rep4_core_resume(rep4_core_t *core, int64_t now_us);
 
-/* Section 8.4 steps 1 and 3: STOPPING, every handle of the instance closed
- * with REP_ERR_STOPPING, event queue cleared. Returns the handles closed. */
+/* Section 8.4 steps 1, 3 and 4: STOPPING, every handle of the instance
+ * closed with REP_ERR_STOPPING, unfinished operations DETACHED (cancellation
+ * requested), finished ones freed, event queue cleared. Returns the handles
+ * closed. */
 uint32_t rep4_core_stop(rep4_core_t *core);
 
 /* After unload: no instance. */

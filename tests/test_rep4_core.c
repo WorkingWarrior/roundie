@@ -305,6 +305,249 @@ static void test_timer_set(void)
     }
 }
 
+
+static uint32_t free_records(void)
+{
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < REP4_EVENT_RECORDS; i++) {
+        if (core.events.records[i].state == REP4_RECORD_FREE) {
+            count++;
+        }
+    }
+    return count;
+}
+
+/* Section 8.2: submit, run, complete, deliver once, read, close. */
+static void test_operation_lifecycle(void)
+{
+    boot();
+    roundie_elf_manifest_t manifest = default_manifest();
+    rep4_core_begin(&core, 1, &manifest);
+    rep_handle_t handle = 0;
+    uint32_t token = 0;
+    rep_event_v4_t event;
+    uint32_t records = free_records();
+    assert(rep4_core_op_submit(&core, REP_SVC_STORAGE, &handle, &token) == REP_OK);
+    assert(handle != 0 && token != 0 && free_records() == records - 1U);
+    assert(rep4_core_op_state(&core, token) == REP4_OP_PENDING && rep4_core_op_count(&core) == 1);
+    uint32_t found = 0;
+    rep4_op_state_t state = REP4_OP_FREE;
+    assert(rep4_core_op_find(&core, REP_SVC_STORAGE, handle, &found, &state) == REP_OK);
+    assert(found == token && state == REP4_OP_PENDING);
+    assert(rep4_core_op_find(&core, REP_SVC_HTTP, handle, &found, &state) == REP_ERR_STALE);
+    assert(rep4_core_op_begin(&core, token) == REP_OK);
+    assert(rep4_core_op_begin(&core, token) == REP_ERR_STALE);
+    assert(!rep4_core_op_should_stop(&core, token));
+    uint8_t payload[REP_EVENT_DATA_SIZE + 1] = {7, 8, 9};
+    assert(rep4_core_op_finish(&core, token, REP_OK, 41, payload, sizeof(payload), 500) == REP_ERR_INVALID);
+    assert(rep4_core_op_state(&core, token) == REP4_OP_RUNNING);
+    assert(rep4_core_op_finish(&core, token, REP_OK, 41, payload, 3, 500) == REP_OK);
+    /* The first terminal transition wins. */
+    assert(rep4_core_op_finish(&core, token, REP_ERR_IO, 42, NULL, 0, 600) == REP_ERR_STALE);
+    assert(rep4_core_op_state(&core, token) == REP4_OP_READY);
+    assert(rep4_core_next(&core, &event));
+    assert(event.service == REP_SVC_STORAGE && event.kind == REP_EVENT_COMPLETED && event.handle == handle);
+    assert(event.flags == (REP_EVENT_F_GUARANTEED | REP_EVENT_F_TERMINAL));
+    assert(event.status == REP_OK && event.revision == 41 && event.payload_length == 3);
+    assert(event.data[0] == 7 && event.data[2] == 9 && event.monotonic_us == 500);
+    assert(!rep4_core_next(&core, &event));
+    /* Delivered: the record is free again; the results stay until close. */
+    assert(rep4_core_op_state(&core, token) == REP4_OP_RETIRED && free_records() == records);
+    assert(rep4_core_op_cancel(&core, REP_SVC_STORAGE, handle) == REP_OK);
+    assert(rep4_core_op_state(&core, token) == REP4_OP_RETIRED);
+    assert(rep4_core_handle_close(&core, handle) == REP_OK);
+    assert(rep4_core_op_state(&core, token) == REP4_OP_FREE && rep4_core_op_count(&core) == 0);
+    assert(rep4_core_handle_close(&core, handle) == REP_OK);
+    assert(rep4_core_op_find(&core, REP_SVC_STORAGE, handle, &found, &state) == REP_ERR_STALE);
+    assert(rep4_core_op_cancel(&core, REP_SVC_STORAGE, handle) == REP_ERR_STALE);
+    assert(rep4_core_op_finish(&core, token, REP_OK, 0, NULL, 0, 0) == REP_ERR_STALE);
+    assert(rep4_core_op_begin(&core, token) == REP_ERR_STALE && rep4_core_op_should_stop(&core, token));
+    /* Tokens are never reused. */
+    uint32_t second = 0;
+    assert(rep4_core_op_submit(&core, REP_SVC_STORAGE, &handle, &second) == REP_OK && second != token);
+    /* Foreign handles: another type, another instance. */
+    rep_handle_t timer = 0;
+    assert(rep4_core_timer_start(&core, 0, 50000, 0, &timer) == REP_OK);
+    assert(rep4_core_op_cancel(&core, REP_SVC_CORE, timer) == REP_ERR_STALE);
+    assert(rep4_core_op_cancel(&core, REP_SVC_STORAGE, 0) == REP_ERR_STALE);
+}
+
+/* Cancellation is a request; the completion still comes exactly once. */
+static void test_operation_cancel(void)
+{
+    boot();
+    roundie_elf_manifest_t manifest = default_manifest();
+    rep4_core_begin(&core, 1, &manifest);
+    rep_handle_t handle = 0;
+    uint32_t token = 0;
+    rep_event_v4_t event;
+    /* Cancelled before the worker took it. */
+    assert(rep4_core_op_submit(&core, REP_SVC_STORAGE, &handle, &token) == REP_OK);
+    assert(rep4_core_op_cancel(&core, REP_SVC_STORAGE, handle) == REP_OK);
+    assert(rep4_core_op_state(&core, token) == REP4_OP_CANCEL_REQUESTED);
+    assert(rep4_core_op_should_stop(&core, token));
+    assert(rep4_core_op_begin(&core, token) == REP_ERR_CANCELLED);
+    assert(rep4_core_op_finish(&core, token, REP_ERR_CANCELLED, 0, NULL, 0, 10) == REP_OK);
+    assert(rep4_core_next(&core, &event) && event.status == REP_ERR_CANCELLED);
+    assert(!rep4_core_next(&core, &event));
+    assert(rep4_core_handle_close(&core, handle) == REP_OK);
+    /* Cancel racing a completion: the worker's result stands. */
+    assert(rep4_core_op_submit(&core, REP_SVC_STORAGE, &handle, &token) == REP_OK);
+    assert(rep4_core_op_begin(&core, token) == REP_OK);
+    assert(rep4_core_op_cancel(&core, REP_SVC_STORAGE, handle) == REP_OK);
+    assert(rep4_core_op_state(&core, token) == REP4_OP_CANCEL_REQUESTED);
+    assert(rep4_core_op_should_stop(&core, token));
+    assert(rep4_core_op_finish(&core, token, REP_OK, 0, NULL, 0, 20) == REP_OK);
+    assert(rep4_core_op_cancel(&core, REP_SVC_STORAGE, handle) == REP_OK); /* after READY */
+    assert(rep4_core_next(&core, &event) && event.status == REP_OK && event.handle == handle);
+    assert(!rep4_core_next(&core, &event));
+    assert(rep4_core_handle_close(&core, handle) == REP_OK);
+    /* Closing a READY operation discards the undelivered completion. */
+    assert(rep4_core_op_submit(&core, REP_SVC_STORAGE, &handle, &token) == REP_OK);
+    assert(rep4_core_op_finish(&core, token, REP_OK, 0, NULL, 0, 30) == REP_OK);
+    assert(rep4_core_handle_close(&core, handle) == REP_OK);
+    assert(!rep4_core_next(&core, &event) && rep4_core_op_count(&core) == 0);
+}
+
+/* Closing an unfinished operation detaches it: no delivery, the worker frees. */
+static void test_operation_detach(void)
+{
+    boot();
+    roundie_elf_manifest_t manifest = default_manifest();
+    rep4_core_begin(&core, 1, &manifest);
+    uint32_t records = free_records();
+    rep_handle_t handle = 0;
+    uint32_t token = 0;
+    rep_event_v4_t event;
+    assert(rep4_core_op_submit(&core, REP_SVC_STORAGE, &handle, &token) == REP_OK);
+    assert(rep4_core_op_begin(&core, token) == REP_OK);
+    assert(rep4_core_handle_close(&core, handle) == REP_OK);
+    assert(rep4_core_op_state(&core, token) == REP4_OP_DETACHED && free_records() == records);
+    assert(rep4_core_op_should_stop(&core, token));
+    assert(rep4_core_op_cancel(&core, REP_SVC_STORAGE, handle) == REP_ERR_STALE);
+    assert(rep4_core_op_finish(&core, token, REP_OK, 0, NULL, 0, 10) == REP_ERR_STOPPING);
+    assert(rep4_core_op_state(&core, token) == REP4_OP_FREE && !rep4_core_next(&core, &event));
+    /* A detached PENDING operation is refused to the worker. */
+    assert(rep4_core_op_submit(&core, REP_SVC_STORAGE, &handle, &token) == REP_OK);
+    assert(rep4_core_handle_close(&core, handle) == REP_OK);
+    assert(rep4_core_op_begin(&core, token) == REP_ERR_STOPPING);
+    assert(rep4_core_op_finish(&core, token, REP_ERR_CANCELLED, 0, NULL, 0, 10) == REP_ERR_STOPPING);
+    assert(rep4_core_op_count(&core) == 0);
+}
+
+/* Section 8.4: completion vs STOP in both orders; a detached operation
+ * finishing after the instance ended reaches nobody. */
+static void test_operation_stop(void)
+{
+    boot();
+    roundie_elf_manifest_t manifest = default_manifest();
+    rep4_core_begin(&core, 1, &manifest);
+    rep_handle_t done = 0;
+    rep_handle_t running = 0;
+    rep_handle_t pending = 0;
+    rep_handle_t delivered = 0;
+    uint32_t done_token = 0;
+    uint32_t running_token = 0;
+    uint32_t pending_token = 0;
+    uint32_t delivered_token = 0;
+    rep_event_v4_t event;
+    assert(rep4_core_op_submit(&core, REP_SVC_STORAGE, &delivered, &delivered_token) == REP_OK);
+    assert(rep4_core_op_finish(&core, delivered_token, REP_OK, 0, NULL, 0, 1) == REP_OK);
+    assert(rep4_core_next(&core, &event) && event.handle == delivered);
+    assert(rep4_core_op_submit(&core, REP_SVC_STORAGE, &done, &done_token) == REP_OK);
+    assert(rep4_core_op_submit(&core, REP_SVC_STORAGE, &running, &running_token) == REP_OK);
+    assert(rep4_core_op_submit(&core, REP_SVC_STORAGE, &pending, &pending_token) == REP_OK);
+    assert(rep4_core_op_begin(&core, running_token) == REP_OK);
+    assert(rep4_core_op_finish(&core, done_token, REP_OK, 0, NULL, 0, 2) == REP_OK); /* before STOP */
+    assert(rep4_core_stop(&core) == 4);
+    /* READY and RETIRED are freed undelivered; the others are DETACHED. */
+    assert(rep4_core_op_state(&core, done_token) == REP4_OP_FREE);
+    assert(rep4_core_op_state(&core, delivered_token) == REP4_OP_FREE);
+    assert(rep4_core_op_state(&core, running_token) == REP4_OP_DETACHED);
+    assert(rep4_core_op_state(&core, pending_token) == REP4_OP_DETACHED);
+    assert(!rep4_core_next(&core, &event));
+    rep_handle_t refused = 9;
+    uint32_t refused_token = 9;
+    assert(rep4_core_op_submit(&core, REP_SVC_STORAGE, &refused, &refused_token) == REP_ERR_STOPPING);
+    assert(refused == 0 && refused_token == 0);
+    rep_handle_status_t status;
+    assert(rep4_core_handle_status(&core, running, &status) == REP_OK && status.state == REP_HANDLE_CLOSED);
+    assert(status.final_status == REP_ERR_STOPPING);
+    rep4_core_end(&core);
+    /* Detached operations outlive the instance and bind the next one's quota. */
+    assert(rep4_core_op_count(&core) == 2);
+    rep4_core_begin(&core, 2, &manifest);
+    rep_handle_t fresh = 0;
+    uint32_t fresh_token = 0;
+    assert(rep4_core_op_submit(&core, REP_SVC_STORAGE, &fresh, &fresh_token) == REP_OK);
+    assert(rep4_core_op_begin(&core, pending_token) == REP_ERR_STOPPING);
+    assert(rep4_core_op_finish(&core, running_token, REP_OK, 0, NULL, 0, 3) == REP_ERR_STOPPING);
+    assert(rep4_core_op_finish(&core, pending_token, REP_ERR_CANCELLED, 0, NULL, 0, 3) == REP_ERR_STOPPING);
+    assert(!rep4_core_next(&core, &event)); /* nothing reaches the new instance */
+    assert(rep4_core_op_cancel(&core, REP_SVC_STORAGE, running) == REP_ERR_STALE);
+    assert(rep4_core_op_count(&core) == 1);
+    assert(rep4_core_op_finish(&core, fresh_token, REP_OK, 0, NULL, 0, 4) == REP_OK);
+    assert(rep4_core_next(&core, &event) && event.handle == fresh);
+}
+
+/* Completions are held while suspended and delivered with F_GAP. */
+static void test_operation_suspend(void)
+{
+    boot();
+    roundie_elf_manifest_t manifest = default_manifest();
+    rep4_core_begin(&core, 1, &manifest);
+    rep_handle_t handle = 0;
+    uint32_t token = 0;
+    rep_event_v4_t event;
+    assert(rep4_core_op_submit(&core, REP_SVC_STORAGE, &handle, &token) == REP_OK);
+    rep4_core_suspend(&core);
+    rep_handle_t during = 0;
+    uint32_t during_token = 0;
+    assert(rep4_core_op_submit(&core, REP_SVC_STORAGE, &during, &during_token) == REP_OK);
+    assert(rep4_core_op_begin(&core, token) == REP_OK);
+    assert(rep4_core_op_finish(&core, token, REP_OK, 0, NULL, 0, 5) == REP_OK);
+    assert(!rep4_core_next(&core, &event));
+    rep4_core_resume(&core, 100);
+    assert(rep4_core_next(&core, &event) && event.handle == handle);
+    assert((event.flags & REP_EVENT_F_GAP) != 0 && (event.flags & REP_EVENT_F_GUARANTEED) != 0);
+    assert(rep4_core_op_finish(&core, during_token, REP_OK, 0, NULL, 0, 200) == REP_OK);
+    assert(rep4_core_next(&core, &event) && event.handle == during && (event.flags & REP_EVENT_F_GAP) == 0);
+}
+
+/* Admission: operations and timers share the records; a refused submit
+ * leaves nothing reserved. */
+static void test_operation_limits(void)
+{
+    boot();
+    roundie_elf_manifest_t manifest = default_manifest();
+    rep4_core_begin(&core, 1, &manifest);
+    /* One spare entry: the refused submit still clears its outputs. */
+    rep_handle_t handles[REP4_OP_SLOTS + 1U];
+    uint32_t tokens[REP4_OP_SLOTS + 1U];
+    uint32_t submitted = 0;
+    while (rep4_core_op_submit(&core, REP_SVC_STORAGE, &handles[submitted], &tokens[submitted]) == REP_OK) {
+        submitted++;
+        assert(submitted <= REP4_OP_SLOTS);
+    }
+    /* The handle table (32 slots) or the records (32) run out first. */
+    assert(submitted == REP4_HANDLE_SLOTS && submitted == REP4_EVENT_RECORDS);
+    rep_handle_t timer = 7;
+    assert(rep4_core_timer_start(&core, 0, 50000, 0, &timer) == REP_ERR_LIMIT && timer == 0);
+    assert(rep4_core_handle_close(&core, handles[0]) == REP_OK); /* detaches it */
+    /* A detached operation still holds its slot until the worker finishes. */
+    rep_handle_t refused = 0;
+    uint32_t refused_token = 0;
+    assert(rep4_core_op_submit(&core, REP_SVC_STORAGE, &refused, &refused_token) == REP_ERR_LIMIT);
+    assert(rep4_core_op_finish(&core, tokens[0], REP_OK, 0, NULL, 0, 1) == REP_ERR_STOPPING);
+    assert(rep4_core_op_submit(&core, REP_SVC_STORAGE, &handles[0], &tokens[0]) == REP_OK);
+    assert(rep4_core_stop(&core) == REP4_OP_SLOTS);
+    for (uint32_t i = 0; i < REP4_OP_SLOTS; i++) {
+        assert(rep4_core_op_finish(&core, tokens[i], REP_OK, 0, NULL, 0, 1) == REP_ERR_STOPPING);
+    }
+    rep4_core_end(&core);
+    assert(rep4_core_op_count(&core) == 0 && free_records() == REP4_EVENT_RECORDS);
+}
+
 /* Ticks of several timers are delivered in production order. */
 static void test_timer_order(void)
 {
@@ -445,6 +688,12 @@ int main(void)
     test_suspend_resume();
     test_stop_and_restart();
     test_churn();
+    test_operation_lifecycle();
+    test_operation_cancel();
+    test_operation_detach();
+    test_operation_stop();
+    test_operation_suspend();
+    test_operation_limits();
     puts("rep4 core: OK");
     return 0;
 }

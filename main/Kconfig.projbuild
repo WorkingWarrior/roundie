@@ -41,6 +41,15 @@ config ROUNDIE_REP4_CALLBACK_BUDGET_US
         The run-to-completion budget reported by core limits(). Callbacks over
         it are counted in the executor budget statistics.
 
+config ROUNDIE_REP4_ACK_TIMEOUT_US
+    int "Teardown acknowledgement timeout (T_ack) in microseconds"
+    range 10000 10000000
+    default 200000
+    help
+        Section 8.4 step 6: how long unload waits for owners that may still
+        read application memory before the instance enters UNLOAD_BLOCKED
+        and its memory is quarantined.
+
 endmenu
 
 config ROUNDIE_POWER

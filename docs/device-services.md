@@ -547,6 +547,36 @@ while SUSPENDED it waits in the operation table.
 | ACTIVE | suspend | REVOKED(`SUSPENDED`) | not restored; the app requests again after resume |
 | ACTIVE | `close` / STOPPING | CLOSED | — |
 
+#### 8.2.1 Operation table (IMPLEMENTED, verified on host only)
+
+`rep4_core` keeps one table of `REP4_OP_SLOTS` (32) operations across
+instances. An operation is a handle of type OPERATION with one reserved
+TERMINAL record and a system **token** (a nonzero per-boot serial, never
+reused) that outlives the handle. The application side (`submit`, `cancel`,
+`find`) runs on the executor; workers name the operation only by token, from
+any task, through the internal service API in `roundie_elf.h` (not REP ABI):
+`roundie_elf_op_begin`, `_should_stop` and `_finish`, all under the runtime
+lock.
+
+- `finish` is the single terminal transition (the first wins). It returns
+  `REP_OK` when the completion was posted; the service then keeps its results
+  until its registered `released(token)` hook runs (the application closed the
+  handle, or the instance stopped). Any other result means nobody will read
+  them: the worker frees them at once. Each result buffer is therefore freed
+  exactly once, by the worker or by the hook.
+- A completion is `REP_EVENT_COMPLETED` with `F_GUARANTEED | F_TERMINAL`,
+  the final status, the service revision and up to 24 bytes of service payload.
+  Delivery moves the operation to RETIRED: its record is free again and the
+  handle stays open for reading results until it is closed.
+- Closing the handle of an unfinished operation, or stopping the instance,
+  DETACHES it: its record is released, nothing is delivered, and the slot stays
+  occupied (bounding the next instance's quota) until the worker finishes.
+- Inputs are copied at submission, so a worker never reads application memory
+  and operations never delay unload.
+- Decision (reversible, recorded here): the table is shared by all
+  instances rather than per instance, because DETACHED operations must outlive
+  theirs; the handle table and the 32 records bound the live ones.
+
 ### 8.3 Lifecycle behaviour (SPECIFIED)
 
 | Class | SUSPENDED | STOPPING | After UNLOADED |
@@ -605,6 +635,18 @@ timers, reads and UI changes.
 
 Today's order differs (V9: timer detach before `on_stop`, UI wait without bound,
 audio proceeding after 200 ms). §17 lists aligning it.
+
+Implementation of step 6 (verified on host only): an owner that may still
+read application-visible memory calls `roundie_elf_hold_acquire(instance)`
+(refused once the instance is stopping) and `roundie_elf_hold_release`, from
+any task. Unload waits for the holds before `on_destroy` for up to
+`CONFIG_ROUNDIE_REP4_ACK_TIMEOUT_US` (placeholder 200 ms, to be measured, F8),
+without blocking the executor; it then enters `ROUNDIE_ELF_UNLOAD_BLOCKED`:
+`on_destroy` is not called, the ELF image, SDK blocks and submitted input stay
+allocated, `roundie_elf_prepare` refuses new launches, the instance id cannot
+acquire new holds, and `status.unload_blocked` counts the event. A late
+release completes the unload. Scheduling a restart from UNLOAD_BLOCKED is not
+wired yet (PENDING: needs the main integration and a Flash-idle signal).
 
 ### 8.5 Faults (SPECIFIED, from V8)
 
@@ -1141,7 +1183,7 @@ app + EXIT during a request (detached), storage write + USB storage mode
 | T4 | Struct extension: smaller, larger (zero tail), larger (non-zero tail), non-zero reserved, unknown input flags | host unit test | **VERIFIED** for the size rules (`tests/test_rep4_struct.c`, `rep4_struct.c`); reserved fields and input flags are per-call checks, with the core v1 runtime |
 | T5 | Loader: ABI 4 ELF with any undefined symbol refused; ABI 4 metadata refused by firmware without ABI 4 (not routed to v3); v1–v3 example apps unchanged | host + target | **VERIFIED on host and by target compilation** (`tests/test_abi4_loader.py`, `tests/test_rep4_manifest.c`): `examples/rep4_probe_elf` built with Xtensa GCC 15.2.0 is accepted with 0 imports and `__udivdi3` linked in; variants with a firmware import, an ABI 3 table import, ABI 5 metadata and a manifest without core are refused, by the Xtensa and the x86-64 validator; the validator of `dce62ad` refuses the probe (`ABI-metadata`); v1–v3 host suites unchanged. The manager now loads ABI 4 through the core v1 runtime (`tests/test_elf.c`, `abi4_runtime_tests`, with the probe's real manifest and a patched REQUIRED declaration). Running v1–v3 examples on the board: PENDING (F7) |
 | T6 | Handles: stale after close, after revoke, after instance restart; forged values; idempotent release; generation retirement | host unit test | **VERIFIED** for the handle table (`tests/test_rep4_handles.c`: every single-bit forgery, 2·10⁶ random values, a full 2²⁰-generation cycle without a repeat, then retirement) |
-| T7 | Teardown order and linearization: completion vs STOP race, cancel vs complete, revoke during a callback, detached write finishing after unload | host (fake workers) + target | PARTIAL: the §8.4 order for core resources is VERIFIED on host (`tests/test_elf.c`: handles closed with `REP_ERR_STOPPING` before `on_stop`, no new resource in `on_stop`, `on_destroy` after a failed `init`, SDK memory reclaimed, the table refusing the unloaded instance, mutation-checked). No service has workers yet, so the races, `UNLOAD_BLOCKED` and detached operations remain SPECIFIED |
+| T7 | Teardown order and linearization: completion vs STOP race, cancel vs complete, revoke during a callback, detached write finishing after unload | host (fake workers) + target | PARTIAL: the §8.4 order for core resources is VERIFIED on host (`tests/test_elf.c`: handles closed with `REP_ERR_STOPPING` before `on_stop`, no new resource in `on_stop`, `on_destroy` after a failed `init`, SDK memory reclaimed, the table refusing the unloaded instance, mutation-checked). Operations (§8.2.1) and step 6 VERIFIED on host with fake workers (`tests/test_rep4_core.c`: cancel vs complete, close vs complete, completion before and after STOP, detached completion after the next instance began, suspend holding a completion, admission limits; `tests/test_elf.c`: results freed exactly once by the worker or the release hook, T_ack wait, UNLOAD_BLOCKED quarantine and late release, 300 rounds of a worker thread against delivery, STOP and unload; mutation-checked). Pending: a real service worker (storage), revoke during a callback, target runs |
 | T8 | Event classes: FIFO overflow drops only stream events; completions and terminal notices exactly once; order by sequence | host | VERIFIED on host (`tests/test_rep4_events.c`, c11 and c2x, ASan/UBSan, mutation-checked); wired for core timers and verified through the manager on host (delivery, `F_GAP` after resume, events cleared at STOP) |
 | T9 | No foreign access: workers and GUI never dereference application ranges (instrumented build asserting addresses) | target | SPECIFIED |
 | T10 | Lease caps, expiry, user override, low battery | host + device | SPECIFIED / PENDING thresholds |
@@ -1154,7 +1196,7 @@ app + EXIT during a request (detached), storage write + USB storage mode
 | F1 | Foundation types (§4, §9.1, `core` v1) reviewed and published as headers passing T1–T3 | **MET** (`include/rep/rep4.h`, `dce62ad`; T1–T3 verified) |
 | F2 | Loader dispatch table, zero-import validator for ABI 4, negative tests T5 | **MET on host and in target compilation** (T5); board part in F7 |
 | F3 | Handle scheme, tombstones and idempotent release (T6) implemented in the runtime | **MET on host**: the manager's core v1 uses the table for timers; stale handles across instances and idempotent close verified through the manager (`tests/test_elf.c`) |
-| F4 | Teardown aligned with §8.4, including UNLOAD_BLOCKED and detached operations (T7) | PARTIAL: the §8.4 order is implemented and verified on host for core resources (T7); `UNLOAD_BLOCKED` and detached operations wait for the first service with workers |
+| F4 | Teardown aligned with §8.4, including UNLOAD_BLOCKED and detached operations (T7) | PARTIAL: the §8.4 order, the operation table with cancel/detach/retire and step 6 (holds, T_ack, UNLOAD_BLOCKED quarantine) are implemented and verified on host (T7). Pending: restart scheduling from UNLOAD_BLOCKED, T_ack measured on the board, the first real service on it, target runs |
 | F5 | Event classes and dispatcher (T8) implemented: reserved terminal records outside the FIFO, wake-on-post, revoked-not-stale handles; suspend no longer discards completions or terminal notices | PARTIAL: dispatcher implemented and T8 verified on host; revoked-not-stale in the handle table (T6); wired into the manager for core timers; wake-on-post waits for the first cross-task producer (no ABI 4 service posts from another task yet) |
 | F6 | RPK2 `requires`/`uses`/`permissions` fields and checks at install and launch | PARTIAL: the launch check of the ELF manifest (REQUIRED services, majors, minors, features, install-time permissions) is implemented and verified on host; the RPK2 install-time fields and checks are not implemented |
 | F7 | One device run of the EABI gate on both boards with an ABI 4 stopwatch and sound app | PENDING |

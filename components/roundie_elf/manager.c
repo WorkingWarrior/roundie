@@ -32,6 +32,9 @@
 #ifndef CONFIG_ROUNDIE_REP4_HEAP_QUOTA_BYTES
 #define CONFIG_ROUNDIE_REP4_HEAP_QUOTA_BYTES 4096
 #endif
+#ifndef CONFIG_ROUNDIE_REP4_ACK_TIMEOUT_US
+#define CONFIG_ROUNDIE_REP4_ACK_TIMEOUT_US 200000
+#endif
 #ifndef CONFIG_ROUNDIE_REP4_CALLBACK_BUDGET_US
 #define CONFIG_ROUNDIE_REP4_CALLBACK_BUDGET_US 100000
 #endif
@@ -41,6 +44,12 @@
 #define CORE4_BLOCK_HEADER 16U
 
 static roundie_lock_t lock = ROUNDIE_LOCK_INITIALIZER;
+
+/* Section 8.4 step 6, under the lock. */
+static uint32_t holds;
+static uint32_t holds_instance;
+static int64_t ack_deadline_us; /* executor only; 0 while not waiting */
+static uint32_t unload_blocked_total;
 static roundie_elf_status_t status;
 static roundie_elf_status_t snapshot;
 static atomic_bool allowed;
@@ -232,6 +241,7 @@ bool roundie_elf_prepare(void)
     budget_boot.instance = instance;
     status.instance = instance;
     status.completed = completed;
+    status.unload_blocked = unload_blocked_total;
     status.state = ROUNDIE_ELF_LOADING;
     snapshot = status;
     roundie_unlock(&lock);
@@ -692,8 +702,32 @@ static void release_audio(void)
  * REP_ERR_INVALID. The state behind it is rep4_core.c. Pointer arguments are
  * 4-byte aligned (log text excepted) and lie in the loaded image or an SDK
  * allocation, never on the executor stack. */
+/* Executor-side calls change core4 under the lock, because workers finish
+ * operations from other tasks (section 8.2). */
 static rep4_core_t core4;
 static bool core4_ready;
+
+#define CORE4_OP_SERVICES 4U
+static struct {
+    uint16_t service;
+    void (*released)(uint32_t token);
+} op_services[CORE4_OP_SERVICES];
+
+/* Executor only, outside the lock: lets services free retired results. */
+static void core4_released(void)
+{
+    rep4_released_t released[REP4_OP_SLOTS];
+    roundie_lock(&lock);
+    uint32_t count = rep4_core_take_released(&core4, released, REP4_OP_SLOTS);
+    roundie_unlock(&lock);
+    for (uint32_t i = 0; i < count; i++) {
+        for (uint32_t j = 0; j < CORE4_OP_SERVICES; j++) {
+            if (op_services[j].released != NULL && op_services[j].service == released[i].service) {
+                op_services[j].released(released[i].token);
+            }
+        }
+    }
+}
 static roundie_elf_manifest_t manifest4;
 static rep_descriptor_v4_t lifecycle4;
 static char firmware_version[32];
@@ -890,7 +924,9 @@ static int32_t core4_timer_start(uint32_t instance, uint32_t period_us, uint32_t
     rep_handle_t handle = 0;
     int32_t result = REP_ERR_STOPPING;
     if (!core4_stopping()) {
+        roundie_lock(&lock);
         result = rep4_core_timer_start(&core4, roundie_time_us(), period_us, flags, &handle);
+        roundie_unlock(&lock);
     }
     memcpy(out, &handle, sizeof(handle));
     status.api_calls++;
@@ -907,7 +943,9 @@ static int32_t core4_timer_set(uint32_t instance, rep_handle_t timer, uint32_t p
     }
     int32_t result = REP_ERR_STOPPING;
     if (!core4_stopping()) {
+        roundie_lock(&lock);
         result = rep4_core_timer_set(&core4, roundie_time_us(), timer, period_us, flags);
+        roundie_unlock(&lock);
     }
     status.api_calls++;
     return result;
@@ -918,11 +956,15 @@ static int32_t core4_handle_close(uint32_t instance, rep_handle_t handle)
     if (!core4_caller(instance)) {
         return REP_ERR_INVALID;
     }
+    roundie_lock(&lock);
     uint32_t before = rep4_handles_count(&core4.handles, instance);
     int32_t result = rep4_core_handle_close(&core4, handle);
-    if (rep4_handles_count(&core4.handles, instance) < before) {
+    uint32_t after = rep4_handles_count(&core4.handles, instance);
+    roundie_unlock(&lock);
+    if (after < before) {
         status.resources_released++;
     }
+    core4_released();
     status.api_calls++;
     return result;
 }
@@ -933,12 +975,129 @@ static int32_t core4_handle_status(uint32_t instance, rep_handle_t handle, rep_h
         return REP_ERR_INVALID;
     }
     rep_handle_status_t known;
+    roundie_lock(&lock);
     int32_t result = rep4_core_handle_status(&core4, handle, &known);
+    roundie_unlock(&lock);
     status.api_calls++;
     if (result != REP_OK) {
         return result;
     }
     return rep4_struct_write(out, sizeof(known), &known, sizeof(known));
+}
+
+int32_t roundie_elf_op_submit(uint32_t instance, uint16_t service, uint32_t *handle, uint32_t *token)
+{
+    *handle = 0;
+    *token = 0;
+    if (!core4_caller(instance)) {
+        return REP_ERR_INVALID;
+    }
+    int32_t result = REP_ERR_STOPPING;
+    if (!core4_stopping()) {
+        rep_handle_t opened = 0;
+        roundie_lock(&lock);
+        result = rep4_core_op_submit(&core4, service, &opened, token);
+        roundie_unlock(&lock);
+        *handle = opened;
+    }
+    if (result == REP_OK) {
+        status.resources_acquired++;
+    }
+    return result;
+}
+
+int32_t roundie_elf_op_cancel(uint32_t instance, uint16_t service, uint32_t handle)
+{
+    if (!core4_caller(instance)) {
+        return REP_ERR_INVALID;
+    }
+    roundie_lock(&lock);
+    int32_t result = rep4_core_op_cancel(&core4, service, handle);
+    roundie_unlock(&lock);
+    return result;
+}
+
+int32_t roundie_elf_op_find(uint32_t instance, uint16_t service, uint32_t handle, uint32_t *token,
+                            bool *finished)
+{
+    *token = 0;
+    *finished = false;
+    if (!core4_caller(instance)) {
+        return REP_ERR_INVALID;
+    }
+    rep4_op_state_t found = REP4_OP_FREE;
+    roundie_lock(&lock);
+    int32_t result = rep4_core_op_find(&core4, service, handle, token, &found);
+    roundie_unlock(&lock);
+    *finished = found == REP4_OP_READY || found == REP4_OP_RETIRED;
+    return result;
+}
+
+int32_t roundie_elf_op_begin(uint32_t token)
+{
+    roundie_lock(&lock);
+    int32_t result = rep4_core_op_begin(&core4, token);
+    roundie_unlock(&lock);
+    return result;
+}
+
+bool roundie_elf_op_should_stop(uint32_t token)
+{
+    roundie_lock(&lock);
+    bool stop = rep4_core_op_should_stop(&core4, token);
+    roundie_unlock(&lock);
+    return stop;
+}
+
+int32_t roundie_elf_op_finish(uint32_t token, int32_t result, uint32_t revision, const void *payload,
+                              uint32_t length)
+{
+    int64_t now = roundie_time_us();
+    roundie_lock(&lock);
+    int32_t finished = rep4_core_op_finish(&core4, token, result, revision, payload, length, now);
+    roundie_unlock(&lock);
+    return finished;
+}
+
+bool roundie_elf_op_register(uint16_t service, void (*released)(uint32_t token))
+{
+    if (released == NULL) {
+        return false;
+    }
+    for (uint32_t i = 0; i < CORE4_OP_SERVICES; i++) {
+        if (op_services[i].released == NULL) {
+            op_services[i].service = service;
+            op_services[i].released = released;
+            return true;
+        }
+        if (op_services[i].service == service) {
+            return false;
+        }
+    }
+    return false;
+}
+
+bool roundie_elf_hold_acquire(uint32_t instance)
+{
+    roundie_lock(&lock);
+    bool admitted = instance != 0 && atomic_load(&allowed) && core4.instance == instance &&
+        (core4.phase == REP4_PHASE_ACTIVE || core4.phase == REP4_PHASE_SUSPENDED) &&
+        holds != UINT32_MAX;
+    if (admitted) {
+        holds++;
+        holds_instance = instance;
+    }
+    roundie_unlock(&lock);
+    return admitted;
+}
+
+void roundie_elf_hold_release(uint32_t instance)
+{
+    roundie_lock(&lock);
+    if (holds != 0 && instance == holds_instance) {
+        holds--;
+    }
+    roundie_unlock(&lock);
 }
 
 static const rep_core_v1_t core_v1 = {
@@ -1166,7 +1325,11 @@ static bool stop_lifecycle(void)
         if (status.abi_version == REP4_ABI) {
             /* Section 8.4 steps 1 and 3: handles closed and events cleared
              * before on_stop, which may still release and read state. */
-            status.resources_reclaimed += rep4_core_stop(&core4);
+            roundie_lock(&lock);
+            uint32_t closed = rep4_core_stop(&core4);
+            roundie_unlock(&lock);
+            status.resources_reclaimed += closed;
+            core4_released();
         }
         if (ui_owned) {
             roundie_ui_close_admission(status.instance);
@@ -1190,10 +1353,55 @@ static bool stop_lifecycle(void)
     return true;
 }
 
+/* Section 8.4 step 6, executor only: true once no hold is outstanding.
+ * Waits up to T_ack, then quarantines (UNLOAD_BLOCKED) until the last release;
+ * memory is never freed on the timeout. */
+static bool acknowledged(void)
+{
+    roundie_lock(&lock);
+    uint32_t outstanding = holds;
+    roundie_unlock(&lock);
+    status.holds = outstanding;
+    if (outstanding == 0) {
+        ack_deadline_us = 0;
+        if (strcmp(status.error, "ack-pending") == 0) {
+            status.error[0] = '\0';
+        }
+        return true;
+    }
+    if (status.state == ROUNDIE_ELF_UNLOAD_BLOCKED) {
+        return false;
+    }
+    int64_t now = roundie_time_us();
+    if (ack_deadline_us == 0) {
+        ack_deadline_us = now + CONFIG_ROUNDIE_REP4_ACK_TIMEOUT_US;
+    }
+    if (now < ack_deadline_us) {
+        if (status.error[0] == '\0') {
+            snprintf(status.error, sizeof(status.error), "ack-pending");
+        }
+        state(ROUNDIE_ELF_UNLOADING);
+        return false;
+    }
+    snprintf(status.error, sizeof(status.error), "unload-blocked");
+    unload_blocked_total++;
+    status.unload_blocked = unload_blocked_total;
+    ESP_LOGE("elf", "Instance %" PRIu32 " unload blocked: %" PRIu32 " holds; memory quarantined",
+             status.instance, outstanding);
+    state(ROUNDIE_ELF_UNLOAD_BLOCKED);
+    return false;
+}
+
 static void unload(void)
 {
-    clear_events();
-    if (status.abi_version >= 2 && !stop_lifecycle()) {
+    /* A waiting or blocked unload resumes at step 6 without repeating the stop. */
+    if (ack_deadline_us == 0) {
+        clear_events();
+        if (status.abi_version >= 2 && !stop_lifecycle()) {
+            return;
+        }
+    }
+    if (!acknowledged()) {
         return;
     }
     int64_t started = roundie_time_us();
@@ -1206,7 +1414,10 @@ static void unload(void)
     }
     lifecycle_initialized = false;
     if (status.abi_version == REP4_ABI && core4_ready) {
+        roundie_lock(&lock);
         rep4_core_end(&core4); /* after on_destroy, the last application code */
+        roundie_unlock(&lock);
+        core4_released();
     }
     if (ui_owned) {
         if (!roundie_ui_retire(status.instance)) {
@@ -1382,10 +1593,10 @@ esp_err_t roundie_elf_post(uint32_t instance, uint32_t value)
  * against control requests under the lock. */
 static void step4(int64_t now_us)
 {
-    rep4_core_tick(&core4, now_us);
     rep_event_v4_t event;
     bool dispatch = false;
     roundie_lock(&lock);
+    rep4_core_tick(&core4, now_us);
     if (mailbox.admitting && atomic_load(&allowed)) {
         dispatch = rep4_core_next(&core4, &event);
     }
@@ -1436,7 +1647,7 @@ void roundie_elf_step(int64_t now_us)
     roundie_ui_status_t ui;
     roundie_ui_status(&ui);
     if ((ui_owned && ui.error != 0) || status.state == ROUNDIE_ELF_STOPPING ||
-        status.state == ROUNDIE_ELF_UNLOADING) {
+        status.state == ROUNDIE_ELF_UNLOADING || status.state == ROUNDIE_ELF_UNLOAD_BLOCKED) {
         if (status.error[0] == '\0') {
             snprintf(status.error, sizeof(status.error), "ui-gui-failure");
         }
@@ -1458,7 +1669,9 @@ void roundie_elf_step(int64_t now_us)
         clear_events();
         if (status.abi_version == REP4_ABI) {
             /* Stream events are dropped; completions and state are held. */
+            roundie_lock(&lock);
             rep4_core_suspend(&core4);
+            roundie_unlock(&lock);
         }
         if (ui_owned && !roundie_ui_transition(status.instance, ROUNDIE_UI_HIDE)) {
             result = -1;
@@ -1468,7 +1681,9 @@ void roundie_elf_step(int64_t now_us)
         state(ROUNDIE_ELF_RESUMING);
         int64_t started = roundie_time_us();
         if (status.abi_version == REP4_ABI) {
+            roundie_lock(&lock);
             rep4_core_resume(&core4, now_us);
+            roundie_unlock(&lock);
             result = invoke4(lifecycle4.resume);
         } else {
             result = invoke(lifecycle.resume);
@@ -1668,7 +1883,9 @@ bool roundie_elf_execute(const uint8_t *bytes, size_t size)
         clock_app = false;
         clock_sent = false;
         clock_check_us = 0;
+        roundie_lock(&lock);
         rep4_core_begin(&core4, status.instance, &manifest4);
+        roundie_unlock(&lock);
         callback_stack_top = (uintptr_t)__builtin_frame_address(0);
         callback_state(true);
         const rep_descriptor_v4_t *descriptor4 = entry_v4(&core_v1);

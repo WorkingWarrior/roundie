@@ -1,5 +1,6 @@
 #include <assert.h>
 #include <elf.h>
+#include <pthread.h>
 #include <setjmp.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -369,7 +370,22 @@ static struct {
     uint32_t event_count;
     uint32_t words[4];
     char text[8];
+    rep_handle_t ops[8];
+    uint32_t tokens[8];
 } abi4_data;
+
+/* Mode 4 holds the instance from on_start (section 8.4 step 6); modes 4 and
+ * 5 submit operations as a service function would, from the callback. */
+#define ABI4_OPS 8U
+#define ABI4_TOKENS 8192U
+static _Atomic unsigned abi4_released[ABI4_TOKENS];   /* by the release hook */
+static _Atomic unsigned abi4_worker_freed[ABI4_TOKENS]; /* by the worker */
+
+static void abi4_release_hook(uint32_t token)
+{
+    assert(token < ABI4_TOKENS);
+    abi4_released[token]++;
+}
 
 static int32_t abi4_init(const rep_context_v4_t *context)
 {
@@ -461,6 +477,17 @@ static int32_t abi4_start(const rep_context_v4_t *context)
     rep_handle_t *timers = abi4_data.timers;
     abi4_calls[1]++;
     const uint32_t min_period = abi4_data.limits.timer_min_period_us;
+    if (abi4_mode == 4 || abi4_mode == 5) {
+        for (uint32_t i = 0; i < ABI4_OPS; i++) {
+            assert(roundie_elf_op_submit(id, REP_SVC_STORAGE, &abi4_data.ops[i], &abi4_data.tokens[i]) == REP_OK);
+            assert(abi4_data.tokens[i] < ABI4_TOKENS);
+        }
+        if (abi4_mode == 4) {
+            assert(roundie_elf_hold_acquire(id));
+            assert(!roundie_elf_hold_acquire(id + 1U));
+        }
+        return REP_OK;
+    }
     if (abi4_mode == 3) {
         assert(core->timer_start(id, 60000, 0, &timers[0]) == REP_OK);
         return REP_OK;
@@ -501,6 +528,18 @@ static int32_t abi4_start(const rep_context_v4_t *context)
 static int32_t abi4_event(const rep_context_v4_t *context, const rep_event_v4_t *event)
 {
     abi4_calls[2]++;
+    if (abi4_mode == 4 || abi4_mode == 5) {
+        assert(event->kind == REP_EVENT_COMPLETED && event->service == REP_SVC_STORAGE);
+        uint32_t token = 0;
+        bool finished = false;
+        assert(roundie_elf_op_find(context->instance, REP_SVC_STORAGE, event->handle, &token, &finished) == REP_OK);
+        assert(finished && token != 0);
+        if ((token & 1U) == 0) {
+            assert(abi4_core->handle_close(context->instance, event->handle) == REP_OK);
+            assert(abi4_released[token] == 1);
+        }
+        return REP_OK;
+    }
     assert(abi4_data.event_count < sizeof(abi4_data.events) / sizeof(abi4_data.events[0]));
     abi4_data.events[abi4_data.event_count] = *event;
     abi4_data.event_count++;
@@ -541,6 +580,13 @@ static int32_t abi4_stop(const rep_context_v4_t *context)
     const rep_core_v1_t *core = abi4_core;
     uint32_t id = context->instance;
     abi4_calls[5]++;
+    if (abi4_mode == 4 || abi4_mode == 5) {
+        rep_handle_t refused = 1;
+        uint32_t token = 1;
+        assert(roundie_elf_op_submit(id, REP_SVC_STORAGE, &refused, &token) == REP_ERR_STOPPING);
+        assert(refused == 0 && token == 0 && !roundie_elf_hold_acquire(id));
+        return REP_OK;
+    }
     /* Section 8.4: handles are already closed and no new resource is granted;
      * reading state, closing and releasing still work. */
     abi4_data.handle.struct_size = sizeof(abi4_data.handle);
@@ -1444,6 +1490,161 @@ static uint32_t abi4_expirations(const rep_event_v4_t *event)
     return tick.expirations;
 }
 
+
+/* A worker finishing an operation (section 8.2): results freed exactly once,
+ * by the worker when nobody will read them, else by the release hook. */
+static void abi4_finish(uint32_t token, int32_t result)
+{
+    if (roundie_elf_op_finish(token, result, 7, &token, sizeof(token)) != REP_OK) {
+        abi4_worker_freed[token]++;
+    }
+}
+
+static void abi4_work(uint32_t token, unsigned spins)
+{
+    int32_t begun = roundie_elf_op_begin(token);
+    if (begun != REP_OK) {
+        abi4_finish(token, begun == REP_ERR_STOPPING ? REP_ERR_STOPPING : REP_ERR_CANCELLED);
+        return;
+    }
+    for (unsigned i = 0; i < spins; i++) {
+        if (roundie_elf_op_should_stop(token)) {
+            abi4_finish(token, REP_ERR_CANCELLED);
+            return;
+        }
+    }
+    abi4_finish(token, REP_OK);
+}
+
+static void abi4_freed_once(void)
+{
+    for (uint32_t i = 0; i < ABI4_OPS; i++) {
+        uint32_t token = abi4_data.tokens[i];
+        assert(abi4_released[token] + abi4_worker_freed[token] == 1);
+    }
+    assert(rep4_core_op_count(&core4) == 0);
+}
+
+typedef struct {
+    uint32_t tokens[ABI4_OPS];
+    unsigned seed;
+} abi4_race_t;
+
+static void *abi4_race_worker(void *argument)
+{
+    abi4_race_t *race = argument;
+    for (uint32_t i = 0; i < ABI4_OPS; i++) {
+        race->seed = race->seed * 1103515245U + 12345U;
+        abi4_work(race->tokens[i], (race->seed >> 16) % 400U);
+    }
+    return NULL;
+}
+
+static void abi4_operation_tests(void)
+{
+    assert(roundie_elf_op_register(REP_SVC_STORAGE, abi4_release_hook));
+    assert(!roundie_elf_op_register(REP_SVC_STORAGE, abi4_release_hook));
+    assert(!roundie_elf_op_register(REP_SVC_HTTP, NULL));
+    /* Outside a callback of the instance, nothing is admitted. */
+    rep_handle_t handle = 1;
+    uint32_t token = 1;
+    assert(roundie_elf_op_submit(status.instance, REP_SVC_STORAGE, &handle, &token) == REP_ERR_INVALID);
+    assert(handle == 0 && token == 0);
+
+    /* Deterministic: one per path, then STOP with a hold outstanding. */
+    abi4_load(4, fixture, fixture_size);
+    uint32_t generation = status.instance;
+    assert(status.state == ROUNDIE_ELF_RUNNING && status.error[0] == '\0');
+    uint32_t *tokens = abi4_data.tokens;
+    /* tokens[0] and [1] are delivered; the even one is closed in on_event
+     * (hook at once), the odd one is kept until stop. */
+    abi4_work(tokens[0], 0);
+    abi4_work(tokens[1], 0);
+    abi4_work(tokens[2], 0);                            /* READY, undelivered at stop: hook */
+    assert(roundie_elf_op_begin(tokens[3]) == REP_OK);  /* RUNNING at stop: detached */
+    /* tokens[4..7] stay PENDING: detached, the worker is refused later. */
+    roundie_elf_step(esp_timer_get_time());
+    roundie_elf_step(esp_timer_get_time());
+    assert(abi4_calls[2] == 2 && abi4_released[tokens[0]] + abi4_released[tokens[1]] == 1);
+    control_step(ROUNDIE_ELF_STOP);
+    assert(status.state == ROUNDIE_ELF_STOPPED && abi4_calls[5] == 1);
+    assert(abi4_released[tokens[0]] == 1 && abi4_released[tokens[1]] == 1 && abi4_released[tokens[2]] == 1);
+    abi4_finish(tokens[3], REP_OK);
+    for (uint32_t i = 4; i < ABI4_OPS; i++) {
+        abi4_work(tokens[i], 0);
+    }
+    abi4_freed_once();
+    /* Section 8.4 step 6: unload waits up to T_ack for the hold. */
+    assert(roundie_elf_control(generation, ROUNDIE_ELF_UNLOAD) == ESP_OK);
+    roundie_elf_step(esp_timer_get_time());
+    assert(status.state == ROUNDIE_ELF_UNLOADING && strcmp(status.error, "ack-pending") == 0);
+    assert(abi4_calls[6] == 0 && status.holds == 1 && !roundie_elf_prepare());
+    mock_clock += CONFIG_ROUNDIE_REP4_ACK_TIMEOUT_US;
+    roundie_elf_step(esp_timer_get_time());
+    assert(status.state == ROUNDIE_ELF_UNLOAD_BLOCKED && strcmp(status.error, "unload-blocked") == 0);
+    unsigned blocked = status.unload_blocked;
+    assert(blocked >= 1);
+    /* Quarantine: no destroy, no free, no launch, the image stays loaded. */
+    size_t quarantined = live_bytes;
+    for (unsigned i = 0; i < 5; i++) {
+        mock_clock += 100000;
+        roundie_elf_step(esp_timer_get_time());
+    }
+    assert(status.state == ROUNDIE_ELF_UNLOAD_BLOCKED && abi4_calls[6] == 0 && live_bytes == quarantined);
+    assert(quarantined != 0 && loader_initialized && !roundie_elf_prepare());
+    assert(roundie_elf_control(generation, ROUNDIE_ELF_UNLOAD) == ESP_ERR_INVALID_STATE);
+    assert(!roundie_elf_hold_acquire(generation));
+    roundie_elf_hold_release(generation + 1U); /* another id: ignored */
+    roundie_elf_step(esp_timer_get_time());
+    assert(status.state == ROUNDIE_ELF_UNLOAD_BLOCKED);
+    /* The late release finishes the unload. */
+    roundie_elf_hold_release(generation);
+    roundie_elf_hold_release(generation); /* extra: ignored */
+    roundie_elf_step(esp_timer_get_time());
+    assert(abi4_calls[6] == 1 && status.unload_blocked == blocked && status.holds == 0);
+    abi4_unloaded(generation);
+
+    /* A hold released within T_ack: an ordinary unload. */
+    abi4_load(4, fixture, fixture_size);
+    generation = status.instance;
+    assert(status.unload_blocked == blocked);
+    control_step(ROUNDIE_ELF_STOP);
+    assert(roundie_elf_control(generation, ROUNDIE_ELF_UNLOAD) == ESP_OK);
+    roundie_elf_step(esp_timer_get_time());
+    assert(status.state == ROUNDIE_ELF_UNLOADING && abi4_calls[6] == 0);
+    roundie_elf_hold_release(generation);
+    roundie_elf_step(esp_timer_get_time());
+    assert(abi4_calls[6] == 1 && status.error[0] == '\0');
+    abi4_unloaded(generation);
+    for (uint32_t i = 0; i < ABI4_OPS; i++) {
+        abi4_work(abi4_data.tokens[i], 0); /* detached: all refused */
+    }
+    abi4_freed_once();
+
+    /* Real interleavings: a worker thread against delivery, STOP and unload. */
+    for (unsigned round = 0; round < 300; round++) {
+        abi4_load(5, fixture, fixture_size);
+        generation = status.instance;
+        abi4_race_t race;
+        memcpy(race.tokens, abi4_data.tokens, sizeof(race.tokens));
+        race.seed = round * 2654435761U + 1U;
+        pthread_t worker;
+        assert(pthread_create(&worker, NULL, abi4_race_worker, &race) == 0);
+        for (unsigned i = 0; i < round % 7U; i++) {
+            roundie_elf_step(esp_timer_get_time());
+        }
+        if ((round & 1U) == 0) {
+            control_step(ROUNDIE_ELF_STOP);
+        }
+        assert(roundie_elf_control(generation, ROUNDIE_ELF_UNLOAD) == ESP_OK);
+        roundie_elf_step(esp_timer_get_time());
+        assert(pthread_join(worker, NULL) == 0);
+        abi4_unloaded(generation);
+        abi4_freed_once();
+    }
+    puts("ABI4 operations: cancel/detach/retire, T_ack, UNLOAD_BLOCKED quarantine, 300 worker races PASS; host only");
+}
+
 static void abi4_runtime_tests(const char *path)
 {
     FILE *source = fopen(path, "rb");
@@ -1561,6 +1762,7 @@ static void abi4_runtime_tests(const char *path)
     }
     abi4_unloaded(generation);
     free(patched);
+    abi4_operation_tests();
     puts("ABI4 core v1 lifecycle/timers/suspend/stop order/stale handles/launch check PASS; host only");
 }
 

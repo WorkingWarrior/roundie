@@ -10,6 +10,9 @@ typedef enum {
     ROUNDIE_ELF_RUNNING, ROUNDIE_ELF_STOPPING, ROUNDIE_ELF_UNLOADING,
     ROUNDIE_ELF_INITIALIZED, ROUNDIE_ELF_STARTING, ROUNDIE_ELF_SUSPENDING,
     ROUNDIE_ELF_SUSPENDED, ROUNDIE_ELF_RESUMING, ROUNDIE_ELF_STOPPED,
+    /* Section 8.4 step 6 timed out: the ELF and its memory are quarantined
+     * until every hold is released; launching is refused meanwhile. */
+    ROUNDIE_ELF_UNLOAD_BLOCKED,
 } roundie_elf_state_t;
 
 #define ROUNDIE_ELF_EVENT_CAPACITY 8U
@@ -69,6 +72,8 @@ typedef struct {
     uint32_t control_submitted;
     uint32_t control_completed;
     int32_t control_result;
+    uint32_t holds;          /* ABI 4 owners that may still read application memory */
+    uint32_t unload_blocked; /* UNLOAD_BLOCKED entries since boot */
     char error[ROUNDIE_ELF_ERROR_SIZE];
     roundie_elf_memory_t before;
     roundie_elf_memory_t relocated;
@@ -85,6 +90,35 @@ esp_err_t roundie_elf_start(uint8_t *bytes, size_t size);
 esp_err_t roundie_elf_control(uint32_t instance, roundie_elf_control_t operation);
 esp_err_t roundie_elf_post(uint32_t instance, uint32_t value);
 bool roundie_elf_busy(void);
+
+/* ABI 4 asynchronous operations (spec section 8.2; internal service API, not
+ * REP ABI). Executor side, from a service function called by the instance:
+ * submit, cancel and find. A worker names the operation by its token from any
+ * task: begin before the work (anything but REP_OK means do not start), poll
+ * should_stop between bounded steps, then finish exactly once. finish REP_OK:
+ * the service keeps its results for the token until released() is called for
+ * it; any other result: nobody will read them, the worker frees them now.
+ * Inputs are copied at submission, so a worker never touches application
+ * memory and operations never delay unload (section 8.4 step 6). */
+int32_t roundie_elf_op_submit(uint32_t instance, uint16_t service, uint32_t *handle, uint32_t *token);
+int32_t roundie_elf_op_cancel(uint32_t instance, uint16_t service, uint32_t handle);
+int32_t roundie_elf_op_find(uint32_t instance, uint16_t service, uint32_t handle, uint32_t *token,
+                            bool *finished);
+int32_t roundie_elf_op_begin(uint32_t token);
+bool roundie_elf_op_should_stop(uint32_t token);
+int32_t roundie_elf_op_finish(uint32_t token, int32_t result, uint32_t revision, const void *payload,
+                              uint32_t length);
+/* At most one per service, before the first submit; called on the executor,
+ * outside the runtime lock, when a finished operation is freed. */
+bool roundie_elf_op_register(uint16_t service, void (*released)(uint32_t token));
+
+/* Section 8.4 step 6: an owner that may read application-visible memory
+ * (a lent buffer, a session) holds the instance from any task. Unload waits
+ * up to CONFIG_ROUNDIE_REP4_ACK_TIMEOUT_US for the holds, then enters
+ * ROUNDIE_ELF_UNLOAD_BLOCKED and never frees that memory until the last
+ * release. acquire fails unless the instance is ABI 4 and not stopping. */
+bool roundie_elf_hold_acquire(uint32_t instance);
+void roundie_elf_hold_release(uint32_t instance);
 
 /* Executor stack guard across light sleep (M8-B; internal Core API, not REP
  * ABI). The power manager calls recheck before every light sleep; the

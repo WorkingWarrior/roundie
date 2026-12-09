@@ -55,6 +55,61 @@ static void post_tick(rep4_core_t *core, rep4_timer_t *timer, uint32_t expiratio
     (void)rep4_events_post_state(&core->events, timer->record, &event);
 }
 
+static rep4_op_t *op_by_token(rep4_core_t *core, uint32_t token)
+{
+    if (token == 0) {
+        return NULL;
+    }
+    for (uint32_t i = 0; i < REP4_OP_SLOTS; i++) {
+        if (core->ops[i].state != REP4_OP_FREE && core->ops[i].token == token) {
+            return &core->ops[i];
+        }
+    }
+    return NULL;
+}
+
+static rep4_op_t *op_by_handle(rep4_core_t *core, rep_handle_t handle)
+{
+    if (handle == 0) {
+        return NULL;
+    }
+    for (uint32_t i = 0; i < REP4_OP_SLOTS; i++) {
+        if (core->ops[i].state != REP4_OP_FREE && core->ops[i].handle == handle) {
+            return &core->ops[i];
+        }
+    }
+    return NULL;
+}
+
+static bool op_unfinished(const rep4_op_t *op)
+{
+    return op->state == REP4_OP_PENDING || op->state == REP4_OP_RUNNING ||
+        op->state == REP4_OP_CANCEL_REQUESTED;
+}
+
+/* The operation's handle is gone (closed by the application or at stop): an
+ * unfinished operation is DETACHED, a finished one is freed. The TERMINAL
+ * record is released either way; nothing will be delivered. */
+static void op_drop_handle(rep4_core_t *core, rep4_op_t *op)
+{
+    if (op->state != REP4_OP_RETIRED) {
+        rep4_events_release(&core->events, op->record);
+    }
+    if (op_unfinished(op)) {
+        op->state = REP4_OP_DETACHED;
+        op->handle = 0;
+        op->record = 0;
+        return;
+    }
+    /* Callers take the list after every close and stop, so it cannot fill. */
+    if (core->released_count < REP4_OP_SLOTS) {
+        core->released[core->released_count].service = op->service;
+        core->released[core->released_count].token = op->token;
+        core->released_count++;
+    }
+    memset(op, 0, sizeof(*op));
+}
+
 /* Releases a timer whose handle the table has just closed. */
 static void free_timer(rep4_core_t *core, rep4_timer_t *timer)
 {
@@ -253,6 +308,7 @@ int32_t rep4_core_timer_set(rep4_core_t *core, int64_t now_us, rep_handle_t hand
 int32_t rep4_core_handle_close(rep4_core_t *core, rep_handle_t handle)
 {
     rep4_timer_t *timer = timer_of(core, handle);
+    rep4_op_t *op = op_by_handle(core, handle);
     uint32_t resource = 0;
     bool was_live = false;
     int32_t result = rep4_handles_close(&core->handles, core->instance, handle, REP_OK, &resource, &was_live);
@@ -261,8 +317,181 @@ int32_t rep4_core_handle_close(rep4_core_t *core, rep_handle_t handle)
         if (timer != NULL) {
             free_timer(core, timer);
         }
+        if (op != NULL) {
+            op_drop_handle(core, op);
+        }
     }
     return result;
+}
+
+int32_t rep4_core_op_submit(rep4_core_t *core, uint16_t service, rep_handle_t *out, uint32_t *token)
+{
+    *out = 0;
+    *token = 0;
+    if (core->phase == REP4_PHASE_STOPPING || core->phase == REP4_PHASE_IDLE) {
+        return REP_ERR_STOPPING;
+    }
+    rep4_op_t *op = NULL;
+    uint32_t index = 0;
+    for (uint32_t i = 0; i < REP4_OP_SLOTS; i++) {
+        if (core->ops[i].state == REP4_OP_FREE) {
+            op = &core->ops[i];
+            index = i;
+            break;
+        }
+    }
+    if (op == NULL) {
+        return REP_ERR_LIMIT;
+    }
+    uint32_t record = 0;
+    if (rep4_events_reserve(&core->events, REP4_RECORD_TERMINAL, &record) != REP_OK) {
+        return REP_ERR_LIMIT;
+    }
+    rep_handle_t handle = 0;
+    if (rep4_handles_open(&core->handles, core->instance, REP4_HANDLE_TYPE_OPERATION, service, index,
+                          &handle) != REP_OK) {
+        rep4_events_release(&core->events, record);
+        return REP_ERR_LIMIT;
+    }
+    core->op_serial++;
+    if (core->op_serial == 0) {
+        core->op_serial = 1; /* 2^32 operations per boot: tokens of freed slots only */
+    }
+    op->state = REP4_OP_PENDING;
+    op->service = service;
+    op->token = core->op_serial;
+    op->instance = core->instance;
+    op->handle = handle;
+    op->record = record;
+    *out = handle;
+    *token = op->token;
+    return REP_OK;
+}
+
+static rep4_op_t *live_op(rep4_core_t *core, uint16_t service, rep_handle_t handle)
+{
+    uint32_t resource = 0;
+    if (rep4_handles_lookup(&core->handles, core->instance, handle, REP4_HANDLE_TYPE_OPERATION, &resource) !=
+        REP_OK || resource >= REP4_OP_SLOTS) {
+        return NULL;
+    }
+    rep4_op_t *op = &core->ops[resource];
+    if (op->state == REP4_OP_FREE || op->handle != handle || op->service != service) {
+        return NULL;
+    }
+    return op;
+}
+
+int32_t rep4_core_op_cancel(rep4_core_t *core, uint16_t service, rep_handle_t handle)
+{
+    rep4_op_t *op = live_op(core, service, handle);
+    if (op == NULL) {
+        return REP_ERR_STALE;
+    }
+    if (op->state == REP4_OP_PENDING || op->state == REP4_OP_RUNNING) {
+        op->state = REP4_OP_CANCEL_REQUESTED;
+    }
+    return REP_OK;
+}
+
+int32_t rep4_core_op_find(const rep4_core_t *core, uint16_t service, rep_handle_t handle, uint32_t *token,
+                          rep4_op_state_t *state)
+{
+    rep4_op_t *op = live_op((rep4_core_t *)core, service, handle);
+    if (op == NULL) {
+        return REP_ERR_STALE;
+    }
+    *token = op->token;
+    *state = (rep4_op_state_t)op->state;
+    return REP_OK;
+}
+
+int32_t rep4_core_op_begin(rep4_core_t *core, uint32_t token)
+{
+    rep4_op_t *op = op_by_token(core, token);
+    if (op == NULL) {
+        return REP_ERR_STALE;
+    }
+    if (op->state == REP4_OP_PENDING) {
+        op->state = REP4_OP_RUNNING;
+        return REP_OK;
+    }
+    if (op->state == REP4_OP_CANCEL_REQUESTED) {
+        return REP_ERR_CANCELLED;
+    }
+    if (op->state == REP4_OP_DETACHED) {
+        return REP_ERR_STOPPING;
+    }
+    return REP_ERR_STALE; /* RUNNING already, or finished */
+}
+
+bool rep4_core_op_should_stop(const rep4_core_t *core, uint32_t token)
+{
+    const rep4_op_t *op = op_by_token((rep4_core_t *)core, token);
+    return op == NULL || op->state == REP4_OP_CANCEL_REQUESTED || op->state == REP4_OP_DETACHED;
+}
+
+int32_t rep4_core_op_finish(rep4_core_t *core, uint32_t token, int32_t status, uint32_t revision,
+                            const void *payload, uint32_t length, int64_t now_us)
+{
+    if (length > REP_EVENT_DATA_SIZE || (length != 0 && payload == NULL)) {
+        return REP_ERR_INVALID;
+    }
+    rep4_op_t *op = op_by_token(core, token);
+    if (op == NULL) {
+        return REP_ERR_STALE;
+    }
+    if (op->state == REP4_OP_DETACHED) {
+        memset(op, 0, sizeof(*op));
+        return REP_ERR_STOPPING;
+    }
+    if (!op_unfinished(op)) {
+        return REP_ERR_STALE;
+    }
+    rep_event_v4_t event;
+    memset(&event, 0, sizeof(event));
+    event.service = op->service;
+    event.kind = REP_EVENT_COMPLETED;
+    event.flags = REP_EVENT_F_TERMINAL;
+    event.handle = op->handle;
+    event.revision = revision;
+    event.payload_length = length;
+    event.monotonic_us = (uint64_t)now_us;
+    event.status = status;
+    if (length != 0) {
+        memcpy(event.data, payload, length);
+    }
+    if (rep4_events_post_terminal(&core->events, op->record, &event) != REP_OK) {
+        return REP_ERR_INVALID; /* cannot happen: the record is reserved and unposted */
+    }
+    op->state = REP4_OP_READY;
+    return REP_OK;
+}
+
+rep4_op_state_t rep4_core_op_state(const rep4_core_t *core, uint32_t token)
+{
+    const rep4_op_t *op = op_by_token((rep4_core_t *)core, token);
+    return op == NULL ? REP4_OP_FREE : (rep4_op_state_t)op->state;
+}
+
+uint32_t rep4_core_take_released(rep4_core_t *core, rep4_released_t *out, uint32_t capacity)
+{
+    uint32_t count = core->released_count < capacity ? core->released_count : capacity;
+    memcpy(out, core->released, count * sizeof(*out));
+    memmove(core->released, &core->released[count], (core->released_count - count) * sizeof(*out));
+    core->released_count -= count;
+    return count;
+}
+
+uint32_t rep4_core_op_count(const rep4_core_t *core)
+{
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < REP4_OP_SLOTS; i++) {
+        if (core->ops[i].state != REP4_OP_FREE) {
+            count++;
+        }
+    }
+    return count;
 }
 
 int32_t rep4_core_handle_status(const rep4_core_t *core, rep_handle_t handle, rep_handle_status_t *out)
@@ -306,6 +535,14 @@ bool rep4_core_next(rep4_core_t *core, rep_event_v4_t *out)
         if (timer != NULL) {
             timer->pending = 0;
         }
+    } else if (out->kind == REP_EVENT_COMPLETED) {
+        rep4_op_t *op = op_by_handle(core, out->handle);
+        if (op != NULL && op->state == REP4_OP_READY) {
+            /* Delivered once: the record is free again; the results stay until close. */
+            op->state = REP4_OP_RETIRED;
+            rep4_events_release(&core->events, op->record);
+            op->record = 0;
+        }
     }
     return true;
 }
@@ -346,6 +583,12 @@ uint32_t rep4_core_stop(rep4_core_t *core)
         return 0;
     }
     core->phase = REP4_PHASE_STOPPING;
+    for (uint32_t i = 0; i < REP4_OP_SLOTS; i++) {
+        rep4_op_t *op = &core->ops[i];
+        if (op->state != REP4_OP_FREE && op->state != REP4_OP_DETACHED && op->instance == core->instance) {
+            op_drop_handle(core, op);
+        }
+    }
     uint32_t closed = 0;
     rep_handle_t handle = 0;
     while (rep4_handles_next_owned(&core->handles, core->instance, &handle)) {
