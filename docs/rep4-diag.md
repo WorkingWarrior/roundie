@@ -127,6 +127,16 @@ python3 tools/hardware_validation/run_rep4_diag.py --port /tmp/roundie.tty --log
   late release. The status reply carries `"ack": [holds, unload_blocked,
   ack_wait_us, ack_wait_max_us]`.
 - `fault`: step 7.
+- `power`: the power service application `rep4_power`
+  (`examples/rep4_diag_elf/power.c`, docs/device-services.md §12.10), run
+  `--cycles` times. It checks discovery, the reading and its events for 12 s
+  and writes `power.txt` (key=value lines) to its private storage. The runner
+  reads that file with `RE1 APPDATA <package-id> <name>` (development images
+  only; at most 640 bytes, returned as hex; names `[A-Za-z0-9._-]`, no
+  leading dot, so no path leaves the package's directory), checks `pass`,
+  `fail` and `done=1` for the current instance, and compares the reading with
+  `roundie_gauge.py battery` (voltage ±60 mV, percent ±2, charging and
+  presence equal). The result never depends on a log line.
 
 ## Results on the Waveshare ESP32-S3-Touch-LCD-1.85B (2026-12-09)
 

@@ -78,6 +78,8 @@ Instalacja weryfikuje pełny SHA-256 i ELF w stagingu, zapisuje nowy artefakt i 
 
 **Wpięcie.** Nagłówki i runtime REP, oba walidatory ELF, PackageManager, integracja storage w firmware i na Linuksie, Manager, builder, USB i CI. Przebudować istniejące przykłady. `package-format.md` opisuje nowy format. Tarcze RWF zachowują własny format i katalog.
 
+**Usługi urządzenia — stan (2026-12-09).** `power` 1.0 zaimplementowana: odczyt baterii, zdarzenia zmian z histerezą i strefami martwymi, wykrywalne cechy płytki, mechanizm subskrypcji w rdzeniu ABI 4 bez zmiany `rep4.h`. Fakt: 1.85B, `0.3.113-eabi`, 21/21 PASS aplikacji `rep4_power` (tylko publiczne SDK) i diagnostyki, odczyt zgodny z gaugem, przepustowość i opóźnienia executora bez zmian, −432 B wewnętrznego heapu. PENDING: zdarzenia przy podłączaniu i odłączaniu USB oraz pomiar prądu na baterii. 1.75C: BLOCKED (brak płytki). Szczegóły: [device-services.md](device-services.md) §12.10.
+
 **Bramka.** Na 1.85B i 1.75C stoper instaluje się, działa i wyładowuje, przykład dźwiękowy potwierdza PCM, a `watch` odczytuje nowo zapisany motyw po usunięciu i reinstalacji. Uruchomienie i skan z wpisem `OBSOLETE` zachowują jego pliki. Osobne próby potwierdzają zastąpienie i `REMOVE`, ochronę wpisów spoza CI bez `--prune`, zachowanie danych przy obu flagach oraz odporność atomowego commitu na przerwanie. Ogólny przypadek złego magic lub wersji daje odmowę instalacji i wykonania. Weryfikacja bramki OTA obejmuje brak operacji kasowania i przenoszenia przy starcie. Raport zawiera deltę E0.
 
 **Zależności i nakład.** Po E0, **M** w dolnej części zakresu. Główny koszt to migracja kodu i narzędzi, w tym normalna ścieżka instalacji i wyładowania. Wypadają koszty przenoszenia zapisów i automatycznego resetu rejestru.

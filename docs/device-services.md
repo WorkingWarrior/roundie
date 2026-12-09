@@ -1174,8 +1174,93 @@ subscription (system or application) is active.
 
 `battery`: percent with validity, flags (`PRESENT`, `CHARGING`,
 `EXTERNAL_POWER`, `FULL`, `LOW`, `CRITICAL`), voltage (`F_VOLTAGE`), current
-(`F_CURRENT`), temperature (`F_TEMPERATURE`); 1.85B offers all three, 1.75C
-voltage only. Change events with hysteresis. Leases per §11.
+(`F_CURRENT`), temperature (`F_TEMPERATURE`), the power source (`F_SOURCE`)
+and charge completion (`F_FULL`). Change events with hysteresis. Leases per
+§11.
+
+**Status: power 1.0 IMPLEMENTED** (EXPERIMENTAL; `include/rep/rep4_power.h`,
+`components/roundie_elf/power4.c`, `power4_state.c`). Leases are a later minor.
+
+- Table: `battery(out)` returns a copy of the latest sample and never touches
+  the hardware; `subscribe(REP_POWER_TOPIC_BATTERY, 0, &handle)` delivers
+  `REP_POWER_EVENT_BATTERY` as a state event. Each reading carries a
+  `*_VALID` flag; what the device can report at all is in `features[0]` of
+  `service_info`. The application never learns the chip or the board.
+- Source (decision): the existing sensor task in `main.c` samples the battery
+  every 5 s, as before; it passes a board-neutral `roundie_elf_power_sample_t`
+  to `roundie_elf_power4_update()`. The service adds no I²C transaction, task,
+  timer or wake-up. A board declares its senses in
+  `ROUNDIE_BOARD_BATTERY_SENSES` (`roundie_board_config.h`); `main.c` maps
+  them to feature bits once, before the core is built.
+- Per board:
+  - 1.85B (BQ27220): features `BATTERY | PERCENT | VOLTAGE | CURRENT |
+    TEMPERATURE` (31). Verified fact (2026-12-09, `roundie_gauge.py battery`
+    on USB): 4105 mV, 32 %, 0 mA, `charging = 0`, FC not set. The board has no
+    VBUS sense and no reliable charge-complete bit, so `F_SOURCE` and
+    `F_FULL` are absent; without `F_SOURCE`, `EXTERNAL_POWER` is reported only
+    while `CHARGING` (header rule).
+  - 1.75C (AXP2101): `BATTERY | PERCENT | VOLTAGE | SOURCE | FULL` (0x67);
+    the percent is the PMIC's estimate (`ESTIMATED`). VBUS good is register
+    0x00 bit 5 and charge done register 0x01 bits 2..0 == 4 (register dumps
+    from the board audit; `tests/test_board_1_75c.c`). On the board:
+    **BLOCKED** (no board).
+- Semantics: `LOW` at or below 15 %, `CRITICAL` at or below 5 %, each cleared
+  at or above threshold + 3 %. An event follows a change of any flag or of
+  the percent, or a move by the dead band (20 mV, 20 mA, 0.5 °C) from the
+  last *reported* value; `battery()` returns the latest sample with the
+  revision of the last reported change. A chip that stops answering makes
+  `battery()` return `REP_ERR_UNAVAILABLE` (struct zeroed) without an event;
+  its return is reported even with unchanged values.
+- Event time (decision after measurement): the event's `monotonic_us` is the
+  time it was posted; the sample time is `battery().sampled_us`. With the
+  sample time, the executor's delivery-latency statistic read 38–63 s on the
+  1.85B (0.3.111), because a reported sample can be minutes old.
+- Subscriptions are a core mechanism, not a power one (`rep4_core.c`
+  `rep4_core_sub_*`), for later state topics: up to `REP4_SUB_SLOTS` (8) per
+  instance, each holding one handle and one STATE record from the shared 32;
+  `REP_ERR_LIMIT` when either is exhausted. The current state follows a new
+  subscription at once. While suspended, the latest update waits and arrives
+  with `REP_EVENT_F_GAP`; STOP closes them with `REP_ERR_STOPPING` and they
+  count as reclaimed resources. Lock order: the power lock, then the runtime
+  lock; a subscription's first event and a newer update are posted under the
+  power lock, so an old state never overwrites a newer one.
+- Contract: no change to the ABI 4 foundation (`rep4.h`) was needed: the
+  table, the state-event class and the handle types sufficed.
+- Tests (host): `tests/test_rep4_power.c` (flags, hysteresis, dead bands,
+  source with and without a sense line, loss and return, event record; C11
+  and C2x, ASan/UBSan); `test_subscriptions` in `tests/test_rep4_core.c`
+  (coalescing, topic filter, close, suspend, limits, stop, next instance);
+  mode 7 in `tests/test_elf.c` through the manager (declaration, arguments,
+  first event, dead band, coalescing, close in a callback, late subscription,
+  suspend, loss, stop, limits, accounting). Mutation: 37 mutants of
+  `power4_state.c`, `power4.c` and the core subscription code; 34 killed at
+  first, one more after a test for "back with unchanged values"; 3
+  equivalent (the phase checks in `sub_post`/`sub_post_handle` and the
+  `open` test in `sub_of`: STOP and the end of an instance zero the slots,
+  so no open subscription exists outside ACTIVE and SUSPENDED; the checks
+  stay as defence). T1–T3 cover `rep4_power.h`.
+- Board (1.85B, `0.3.113-eabi`, 2026-12-09): `run_rep4_diag.py --only
+  power,diag --cycles 3`, 21/21 PASS. The application `rep4_power`
+  (`examples/rep4_diag_elf/power.c`, public SDK only) writes `power.txt`
+  through the storage service; the runner reads it with `RE1 APPDATA`
+  (development builds), so no log line decides the result. Per cycle: 30
+  checks, 0 failures; the reading equals the gauge's own report (4105 mV,
+  32 %, not charging, present); `battery()` 5.4–6.0 µs per call; first event
+  300–404 µs after `subscribe`; limit 8 discovered at run time; STOP + UNLOAD
+  44 ms, nothing outstanding. Executor: flood and timer figures unchanged
+  against 0.3.110 (flood latency 40.06 ms, timer latency at most 72 µs, 13
+  coalesced, 0 dropped). Internal heap free before launch: 110191 B against
+  110623 B on 0.3.110 (−432 B: subscription slots in the core, the power
+  state, the service entry); the largest block is unchanged (36864 B).
+  A first build kept the `APPDATA` buffers static (−2416 B, largest block
+  −2 KiB, 0.3.111–0.3.112); they are now allocated in PSRAM per command.
+- Energy: no extra sampling or wake-up by design; an event wakes the executor
+  only when the reported state changes (one event in 12 s at a steady
+  battery on the board). Current draw not measured: the board ran on USB.
+  **PENDING**: a battery-only run.
+- **PENDING (physical interaction)**: change events on the board when USB is
+  plugged and unplugged, a charging transition, and a `LOW` crossing. The
+  logic is host-tested; the board run saw only the first event.
 
 ### 12.11 `time` and `deadline`
 
@@ -1364,9 +1449,9 @@ app + EXIT during a request (detached), storage write + USB storage mode
 
 | # | Test | Kind | Status |
 |---|---|---|---|
-| T1 | Layout of every data struct identical on xtensa-esp32s3 (gcc), riscv32 ilp32 and ilp32f (gcc), x86-64 and i386 (gcc), AArch64, Armv7E-M and RV32 (clang); native tables match per pointer width | compile-only, `tests/abi4/check_abi4_layout.py` | **VERIFIED** for `include/rep/rep4.h` and `include/rep/rep4_storage.h` (8/8 targets; a mutation with a misplaced `uint64_t` fails on all targets; a wrong golden offset of the storage table fails on all 8) |
-| T2 | Header matrix C11/C17/C23, C++17/C++20 with gcc, clang, g++, clang++, `-Wall -Wextra -pedantic -Werror` | compile-only, same script | **VERIFIED** for `include/rep/rep4.h` and `rep4_storage.h` (10/10; the storage header included first, so it compiles on its own); `REP4_MANIFEST` emits byte-identical `.rep.abi` from C11/C23 and C++17/C++20 on Xtensa and host compilers; a C++ application built with `sdk/cmake/Rep4App.cmake` is accepted as ABI 4 with 0 imports (`sdk_cpp_app`, which caught the hidden entry point fixed in `fcea665`) |
-| T3 | Every public ABI 4 header added to T1/T2, with a golden layout manifest diffed in CI | compile-only | **VERIFIED** for the two public ABI 4 headers, `rep4.h` and `rep4_storage.h` (golden `EXPECTED_DATA` and pointer-width table offsets in `check_abi4_layout.py`, run by `tests/test_abi4_layout.py`; the storage completion and table were added 2026-12-09). A later service header joins the probe and the golden manifest in the commit that adds it |
+| T1 | Layout of every data struct identical on xtensa-esp32s3 (gcc), riscv32 ilp32 and ilp32f (gcc), x86-64 and i386 (gcc), AArch64, Armv7E-M and RV32 (clang); native tables match per pointer width | compile-only, `tests/abi4/check_abi4_layout.py` | **VERIFIED** for `include/rep/rep4.h`, `include/rep/rep4_storage.h` and `include/rep/rep4_power.h` (8/8 targets; a mutation with a misplaced `uint64_t` fails on all targets; a wrong golden offset of the storage table, or of `rep_power_battery_t.sampled_us`, fails on all 8) |
+| T2 | Header matrix C11/C17/C23, C++17/C++20 with gcc, clang, g++, clang++, `-Wall -Wextra -pedantic -Werror` | compile-only, same script | **VERIFIED** for `include/rep/rep4.h`, `rep4_storage.h` and `rep4_power.h` (10/10; the service headers included first, so each compiles on its own); `REP4_MANIFEST` emits byte-identical `.rep.abi` from C11/C23 and C++17/C++20 on Xtensa and host compilers; a C++ application built with `sdk/cmake/Rep4App.cmake` is accepted as ABI 4 with 0 imports (`sdk_cpp_app`, which caught the hidden entry point fixed in `fcea665`) |
+| T3 | Every public ABI 4 header added to T1/T2, with a golden layout manifest diffed in CI | compile-only | **VERIFIED** for the three public ABI 4 headers, `rep4.h`, `rep4_storage.h` and `rep4_power.h` (golden `EXPECTED_DATA` and pointer-width table offsets in `check_abi4_layout.py`, run by `tests/test_abi4_layout.py`; the storage completion and table, and the power reading, event and table were added 2026-12-09). A later service header joins the probe and the golden manifest in the commit that adds it |
 | T4 | Struct extension: smaller, larger (zero tail), larger (non-zero tail), non-zero reserved, unknown input flags | host unit test | **VERIFIED** for the size rules (`tests/test_rep4_struct.c`, `rep4_struct.c`); reserved fields and input flags are per-call checks, with the core v1 runtime |
 | T5 | Loader: ABI 4 ELF with any undefined symbol refused; ABI 4 metadata refused by firmware without ABI 4 (not routed to v3); v1–v3 example apps unchanged | host + target | **VERIFIED on host and by target compilation** (`tests/test_abi4_loader.py`, `tests/test_rep4_manifest.c`): `examples/rep4_probe_elf` built with Xtensa GCC 15.2.0 is accepted with 0 imports and `__udivdi3` linked in; variants with a firmware import, an ABI 3 table import, ABI 5 metadata and a manifest without core are refused, by the Xtensa and the x86-64 validator; the validator of `dce62ad` refuses the probe (`ABI-metadata`); v1–v3 host suites unchanged. The manager now loads ABI 4 through the core v1 runtime (`tests/test_elf.c`, `abi4_runtime_tests`, with the probe's real manifest and a patched REQUIRED declaration). The diagnostic application `examples/rep4_diag_elf` (public SDK only, docs/rep4-diag.md) builds for Xtensa with 0 imports (7 ELFs) and passes all 33 checks on the desktop (`test_rep4_diagnostics_pass_and_reclaim`, ASan/UBSan) and on the 1.85B (10 of 10 launches on 0.3.104, 2026-12-09, docs/rep4-diag.md). 1.75C: BLOCKED, no board. Running v1–v3 examples on the boards: PENDING (F7) |
 | T6 | Handles: stale after close, after revoke, after instance restart; forged values; idempotent release; generation retirement | host unit test | **VERIFIED** for the handle table (`tests/test_rep4_handles.c`: every single-bit forgery, 2·10⁶ random values, a full 2²⁰-generation cycle without a repeat, then retirement) |
