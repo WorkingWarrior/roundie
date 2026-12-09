@@ -11,7 +11,7 @@
 /* ROUNDIE_BOARD_CAP_* bits from roundie_board.h. */
 #define ROUNDIE_BOARD_CAPABILITIES \
     (ROUNDIE_BOARD_CAP_TOUCH | ROUNDIE_BOARD_CAP_SPEAKER | ROUNDIE_BOARD_CAP_ROUND_DISPLAY | \
-     ROUNDIE_BOARD_CAP_RTC)
+     ROUNDIE_BOARD_CAP_RTC | ROUNDIE_BOARD_CAP_MOTION)
 /* BQ27220 gauge; no VBUS sense, and its FC flag is not set with a charged
  * cell on USB (2026-12-09: 4105 mV, 0 mA, BatteryStatus 0x5028). */
 #define ROUNDIE_BOARD_BATTERY_SENSES \

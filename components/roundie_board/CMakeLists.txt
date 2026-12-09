@@ -1,9 +1,9 @@
 # The public API (include/) is board-independent; one board implementation
 # under boards/ is compiled, chosen by CONFIG_ROUNDIE_BOARD_DIR. Requirements
 # cannot depend on Kconfig, so they are the union of all boards' needs.
-set(srcs "gauge_learning.c" "gauge_restore.c" "rtc_time.c")
+set(srcs "gauge_learning.c" "gauge_restore.c" "rtc_time.c" "qmi8658.c")
 set(includes "include")
-set(priv_includes "")
+set(priv_includes ".")
 if(NOT CMAKE_BUILD_EARLY_EXPANSION)
     set(board_dir "boards/${CONFIG_ROUNDIE_BOARD_DIR}")
     if(NOT CONFIG_ROUNDIE_BOARD_DIR OR NOT EXISTS "${CMAKE_CURRENT_LIST_DIR}/${board_dir}/board.cmake")

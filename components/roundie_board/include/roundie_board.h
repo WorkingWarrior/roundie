@@ -6,6 +6,7 @@
 #include "esp_codec_dev.h"
 #include "esp_err.h"
 #include "roundie_gauge.h"
+#include "roundie_motion.h"
 #include "roundie_rtc_time.h"
 
 /* Board support boundary (docs/board-support.md). Firmware outside
@@ -32,6 +33,7 @@
 #define ROUNDIE_BOARD_CAP_ROUND_DISPLAY (1U << 2) /* circular glass: the round UI needs it */
 #define ROUNDIE_BOARD_CAP_RTC (1U << 3)           /* battery-backed RTC behind roundie_board_rtc_*() */
 #define ROUNDIE_BOARD_CAP_EMISSIVE_DISPLAY (1U << 4) /* OLED: dark pixels draw less current */
+#define ROUNDIE_BOARD_CAP_MOTION (1U << 5)           /* IMU behind roundie_board_motion_*() */
 
 /* What the board's battery reading can contain (ROUNDIE_BOARD_BATTERY_SENSES);
  * whether a value is valid now is in each sample. */
@@ -117,6 +119,7 @@ typedef struct {
     esp_err_t touch;
     esp_err_t rtc;
     esp_err_t gauge;
+    esp_err_t motion;
     uint8_t lcd_variant;
 } roundie_board_status_t;
 
@@ -196,6 +199,17 @@ esp_err_t roundie_board_rtc_set_trusted(roundie_board_t *board,
                                         const roundie_rtc_time_t *time);
 void roundie_board_battery_read(roundie_board_t *board,
                                 roundie_battery_sample_t *sample);
+
+/* Motion sensor (ROUNDIE_BOARD_CAP_MOTION), polled on the shared I2C master.
+ * Readings are in the screen's frame: +x right, +y towards the top of the
+ * displayed image, +z out of the screen. Off until started; stop disables
+ * the sensors. One caller (the motion sampler). Without the capability or
+ * the chip, start returns ESP_ERR_NOT_SUPPORTED. */
+/* False when the board has no working motion sensor. */
+bool roundie_board_motion_limits(roundie_board_t *board, roundie_motion_limits_t *out);
+esp_err_t roundie_board_motion_start(roundie_board_t *board, bool gyro, uint32_t period_us);
+esp_err_t roundie_board_motion_read(roundie_board_t *board, roundie_motion_reading_t *out);
+esp_err_t roundie_board_motion_stop(roundie_board_t *board);
 
 /* Gauge capacity configuration (1.85B BQ27220 CEDV profile 1; types in
  * roundie_gauge.h). Read only reads flags and Data Memory; it sends no

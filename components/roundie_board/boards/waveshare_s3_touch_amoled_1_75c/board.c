@@ -20,6 +20,12 @@
 #include "esp_timer.h"
 #include "board_logic.h"
 #include "board_pins.h"
+#include "qmi8658.h"
+
+/* From the board audit (docs/hardware-audit-1.75c.md, IMU): on the image's
+ * bottom edge the chip read +1 g on x, on its left edge -1 g on y, screen up
+ * +1 g on z. So screen x = -chip y, screen y = chip x, screen z = chip z. */
+static const qmi8658_axes_t motion_axes = {{1, 0, 2}, {-1, 1, 1}};
 
 #define LCD_WIDTH ROUNDIE_BOARD_DISPLAY_WIDTH
 #define LCD_HEIGHT ROUNDIE_BOARD_DISPLAY_HEIGHT
@@ -72,6 +78,7 @@ struct roundie_board {
     roundie_board_draw_done_t draw_done;
     void *draw_done_context;
     const audio_codec_ctrl_if_t *codec_control;
+    qmi8658_t motion;
 };
 
 static esp_err_t read_register(i2c_master_dev_handle_t device, uint8_t address,
@@ -164,6 +171,8 @@ static esp_err_t start_i2c(roundie_board_t *board, roundie_board_status_t *statu
     } else if (status->gauge == ESP_OK) {
         start_pmic(board);
     }
+    status->motion = qmi8658_attach(&board->motion, board->i2c_bus, BOARD_I2C_DEVICE_HZ, &motion_axes);
+    ESP_LOGI(TAG, "QMI8658 0x6B: %s", esp_err_to_name(status->motion));
     return ESP_OK;
 }
 
@@ -324,6 +333,7 @@ static esp_err_t start_board(roundie_board_t **out_board,
     status->touch = ESP_ERR_NOT_FOUND;
     status->rtc = ESP_ERR_NOT_FOUND; /* no RTC chip on this board */
     status->gauge = ESP_ERR_NOT_FOUND;
+    status->motion = ESP_ERR_NOT_FOUND;
 
     roundie_board_t *board = calloc(1, sizeof(*board));
     if (board == NULL) {
@@ -396,6 +406,7 @@ void roundie_board_stop(roundie_board_t *board)
     if (board->touch_io != NULL) {
         log_cleanup_error("touch IO", esp_lcd_panel_io_del(board->touch_io));
     }
+    qmi8658_detach(&board->motion);
     if (board->pmic != NULL) {
         log_cleanup_error("PMIC I2C device", i2c_master_bus_rm_device(board->pmic));
     }
@@ -831,4 +842,42 @@ esp_err_t roundie_board_gauge_capacity_set(roundie_board_t *board, uint16_t capa
     (void)capacity_mah;
     (void)full_mah;
     return roundie_board_gauge_capacity_read(board, capacity);
+}
+
+bool roundie_board_motion_limits(roundie_board_t *board, roundie_motion_limits_t *out)
+{
+    memset(out, 0, sizeof(*out));
+    if (board == NULL || !board->motion.present) {
+        return false;
+    }
+    out->gyro = true;
+    out->period_min_us = QMI8658_PERIOD_MIN_US;
+    out->period_max_us = QMI8658_PERIOD_MAX_US;
+    out->accel_range_mg = QMI8658_ACCEL_RANGE_MG;
+    out->gyro_range_dps = QMI8658_GYRO_RANGE_DPS;
+    return true;
+}
+
+esp_err_t roundie_board_motion_start(roundie_board_t *board, bool gyro, uint32_t period_us)
+{
+    if (board == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    return qmi8658_start(&board->motion, gyro, period_us);
+}
+
+esp_err_t roundie_board_motion_read(roundie_board_t *board, roundie_motion_reading_t *out)
+{
+    if (board == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    return qmi8658_read(&board->motion, out);
+}
+
+esp_err_t roundie_board_motion_stop(roundie_board_t *board)
+{
+    if (board == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    return qmi8658_stop(&board->motion);
 }
