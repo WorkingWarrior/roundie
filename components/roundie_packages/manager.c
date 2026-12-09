@@ -107,6 +107,32 @@ static bool inspect_file(const char *path, const uint8_t digest[32],
     return valid && closed == 0;
 }
 
+/* RPK2: whether this firmware provides what the .rep.abi copy requires
+ * (section 3.5). The registry reports a package it would refuse to launch as
+ * INCOMPATIBLE, as for an unsupported ABI or target. */
+static bool requirements_supported(const char *path, const roundie_package_metadata_t *metadata)
+{
+    if (metadata->format != 2) {
+        return true;
+    }
+    if (metadata->requirements_size > ROUNDIE_PACKAGE_REQUIREMENTS_MAX) {
+        return false;
+    }
+    int file = roundie_io_open(path, O_RDONLY, 0);
+    if (file < 0) {
+        return false;
+    }
+    static uint8_t requirements[ROUNDIE_PACKAGE_REQUIREMENTS_MAX];
+    bool read = roundie_io_lseek(file, ROUNDIE_PACKAGE_PREFIX, SEEK_SET) == ROUNDIE_PACKAGE_PREFIX &&
+        roundie_io_read_exact(file, requirements, metadata->requirements_size);
+    int closed = roundie_io_close(file);
+    if (!read || closed != 0) {
+        return false;
+    }
+    char error[ROUNDIE_ELF_ERROR_SIZE];
+    return roundie_elf_manifest_supported(requirements, metadata->requirements_size, error);
+}
+
 /* Validation returns a separately owned ELF buffer. It never retains package
  * bytes or passes a pointer into an envelope to the executor. */
 static uint8_t *validate_file(const char *path, const uint8_t digest[32],
@@ -348,8 +374,8 @@ esp_err_t roundie_packages_scan(void)
             roundie_package_metadata_t metadata;
             if (inspect_file(path, record->digest, &metadata) && strcmp(metadata.id, entry->d_name) == 0) {
                 record->metadata = metadata;
-                record->health = roundie_package_compatible(&metadata) ?
-                    ROUNDIE_PACKAGE_OK : ROUNDIE_PACKAGE_INCOMPATIBLE;
+                bool compatible = roundie_package_compatible(&metadata) && requirements_supported(path, &metadata);
+                record->health = compatible ? ROUNDIE_PACKAGE_OK : ROUNDIE_PACKAGE_INCOMPATIBLE;
             }
         }
         errno = 0;

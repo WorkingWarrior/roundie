@@ -386,10 +386,16 @@ int main(int argc, char **argv)
     assert(roundie_packages_launch("org.roundie.probe") == ESP_OK && executed_abi == 4);
     unload();
     manifest_unsupported = true; /* e.g. a firmware without a required service */
-    assert(roundie_packages_launch("org.roundie.probe") != ESP_OK &&
-           strncmp(status.error, "manifest-unsupported:", 21) == 0 && !runtime_busy);
+    roundie_package_record_t probe;
+    assert(roundie_packages_scan() == ESP_OK);
+    assert(roundie_packages_find("org.roundie.probe", &probe) == ESP_OK && probe.health == ROUNDIE_PACKAGE_INCOMPATIBLE);
+    /* The registry reports it, so launch refuses it before reading the ELF. */
+    assert(roundie_packages_launch("org.roundie.probe") == ESP_ERR_INVALID_STATE &&
+           strcmp(status.error, "launch-unhealthy-package") == 0 && !runtime_busy);
     assert(stage() != ESP_OK && strncmp(status.error, "manifest-unsupported:", 21) == 0);
     manifest_unsupported = false;
+    assert(roundie_packages_scan() == ESP_OK);
+    assert(roundie_packages_find("org.roundie.probe", &probe) == ESP_OK && probe.health == ROUNDIE_PACKAGE_OK);
     assert(roundie_packages_remove("org.roundie.probe") == ESP_OK && status.count == 0 && allocations == 0);
     group("RPK2: ABI 4 staged, installed, launched; requirements refused at staging and launch");
     package[ROUNDIE_PACKAGE_PREFIX + 12] ^= 0x01; /* the copy's permissions: not the ELF's */

@@ -95,6 +95,10 @@ Checks, each with its reason in the package status:
   (service, major, minimum minor, feature bits, install-time permissions):
   `manifest-unsupported:0xSS` or `manifest-denied:0xSS`. The runtime repeats
   the same check (`roundie_elf_manifest_supported()`) when it loads the ELF.
+- Registry: an installed RPK2 package whose requirements this firmware does
+  not meet (for example after an update that removed a service) is listed as
+  INCOMPATIBLE, like one with an unsupported ABI or target, and its launch is
+  refused as `launch-unhealthy-package`.
 - Host tools (`tools/roundie_package.py`, `tools/validate_package.c`) check the
   structure and the copy; only the device knows which services it has.
   Roundie Manager parses RPK2 envelopes; refusing a transfer before upload
