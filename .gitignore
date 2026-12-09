@@ -27,4 +27,7 @@ __pycache__/
 /examples/usb_msc_ramdisk_probe/sdkconfig.old
 /build-desktop*/
 /build-ci/
+/build-trace/
+/trace-archive/
+/build-cal/
 /ci-reports/

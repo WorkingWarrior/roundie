@@ -43,8 +43,26 @@ set(ROUNDIE_EXTRA_DEFAULTS "" CACHE STRING "sdkconfig defaults files appended af
 if(ROUNDIE_EXTRA_DEFAULTS)
     list(APPEND SDKCONFIG_DEFAULTS ${ROUNDIE_EXTRA_DEFAULTS})
 endif()
+# Diagnostic tracing build (docs/performance-tracing.md): SEGGER SystemView
+# over JTAG. Off by default; production and CI builds contain none of it.
+option(ROUNDIE_TRACE "SystemView tracing build (diagnostics only)" OFF)
+if(ROUNDIE_TRACE)
+    list(APPEND SDKCONFIG_DEFAULTS sdkconfig.trace.defaults)
+    list(APPEND EXTRA_COMPONENT_DIRS "${CMAKE_SOURCE_DIR}/tools/trace/component")
+endif()
+# Calibration task (diagnostics only): what the instrumentation and kernel
+# primitives cost. Always in a trace build; -DROUNDIE_CALIBRATE=ON adds it to
+# a build without SystemView, as the reference.
+option(ROUNDIE_CALIBRATE "Calibration task (diagnostics only)" OFF)
+if(ROUNDIE_TRACE OR ROUNDIE_CALIBRATE)
+    list(APPEND EXTRA_COMPONENT_DIRS "${CMAKE_SOURCE_DIR}/tools/trace/calibrate")
+endif()
 
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
+if(ROUNDIE_TRACE)
+    idf_build_set_property(COMPILE_DEFINITIONS "ROUNDIE_TRACE=1" APPEND)
+    idf_build_set_property(DEPENDENCIES_LOCK "${CMAKE_SOURCE_DIR}/dependencies.trace.lock")
+endif()
 # LVGL's default font is Google Sans Flex Medium with Polish letters
 # (components/roundie_fonts); LVGL's Kconfig cannot name a custom default.
 idf_build_set_property(COMPILE_DEFINITIONS "LV_FONT_CUSTOM_DECLARE=LV_FONT_DECLARE(roundie_font_14)" APPEND)
@@ -53,6 +71,14 @@ if(NOT DEFINED PROJECT_VER)
     set(PROJECT_VER "0.3.8")
 endif()
 project(${ROUNDIE_PROJECT_NAME})
+if(ROUNDIE_TRACE)
+    # A trace buffer the host has not drained yet makes app_trace print
+    # "Failed to swap to new block" with esp_rom_printf, into the serial
+    # protocol's responses (a corrupted package upload, 0.3.143-trace). The
+    # loss is recorded in the trace as an overflow event; the print is off.
+    idf_component_get_property(ROUNDIE_APPTRACE_LIB app_trace COMPONENT_LIB)
+    target_compile_definitions(${ROUNDIE_APPTRACE_LIB} PRIVATE "LOG_LOCAL_LEVEL=ESP_LOG_NONE")
+endif()
 # ESP-IDF v6.1 leaves the project's own Kconfig files out of CMake's configure
 # dependencies (none is in build.ninja), so an incremental build kept an old
 # sdkconfig.h after an option was added and manager.c used its fallback.

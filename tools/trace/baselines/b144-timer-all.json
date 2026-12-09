@@ -1,0 +1,159 @@
+{
+ "span_s": 20.0,
+ "overflows": 64,
+ "marks": {
+  "calibrate": {
+   "count": 300,
+   "mean": 5.2,
+   "median": 5,
+   "p90": 5,
+   "p99": 12,
+   "max": 13
+  },
+  "callback": {
+   "count": 906,
+   "mean": 6.1,
+   "median": 6,
+   "p90": 7,
+   "p99": 11,
+   "max": 11
+  },
+  "motion_lock": {
+   "count": 778,
+   "mean": 21.9,
+   "median": 24,
+   "p90": 25,
+   "p99": 30,
+   "max": 36
+  },
+  "motion_read": {
+   "count": 775,
+   "mean": 2492.2,
+   "median": 2462,
+   "p90": 2470,
+   "p99": 2598,
+   "max": 15759
+  },
+  "step": {
+   "count": 1275,
+   "mean": 78.4,
+   "median": 87,
+   "p90": 114,
+   "p99": 126,
+   "max": 1424
+  }
+ },
+ "wake": {
+  "esp_timer / already ready": {
+   "count": 2,
+   "mean": 150.5,
+   "median": 244,
+   "p90": 244,
+   "p99": 244,
+   "max": 244
+  },
+  "esp_timer / made ready": {
+   "count": 637,
+   "mean": 57.2,
+   "median": 34,
+   "p90": 42,
+   "p99": 439,
+   "max": 1351
+  },
+  "motion / already ready": {
+   "count": 4,
+   "mean": 128.8,
+   "median": 55,
+   "p90": 357,
+   "p99": 357,
+   "max": 357
+  },
+  "motion / made ready": {
+   "count": 640,
+   "mean": 85.1,
+   "median": 60,
+   "p90": 80,
+   "p99": 366,
+   "max": 473
+  }
+ },
+ "ready": {
+  "esp_timer": {
+   "count": 665,
+   "mean": 50.5,
+   "median": 27,
+   "p90": 39,
+   "p99": 426,
+   "max": 1344
+  },
+  "io_worker": {
+   "count": 575,
+   "mean": 64.3,
+   "median": 53,
+   "p90": 57,
+   "p99": 341,
+   "max": 364
+  },
+  "irq:SYSTIMER_TARGET0": {
+   "count": 1,
+   "mean": 465.0,
+   "median": 465,
+   "p90": 465,
+   "p99": 465,
+   "max": 465
+  },
+  "irq:USB_SERIAL_JTAG": {
+   "count": 1,
+   "mean": 70.0,
+   "median": 70,
+   "p90": 70,
+   "p99": 70,
+   "max": 70
+  },
+  "main": {
+   "count": 28,
+   "mean": 317.6,
+   "median": 343,
+   "p90": 359,
+   "p99": 391,
+   "max": 391
+  },
+  "system_worker": {
+   "count": 5,
+   "mean": 197.8,
+   "median": 115,
+   "p90": 424,
+   "p99": 424,
+   "max": 424
+  },
+  "trace_cal": {
+   "count": 2,
+   "mean": 337.5,
+   "median": 386,
+   "p90": 386,
+   "p99": 386,
+   "max": 386
+  }
+ },
+ "dispatch": {
+  "run_to_callback": {
+   "count": 785,
+   "mean": 129.3,
+   "median": 127,
+   "p90": 135,
+   "p99": 155,
+   "max": 1459
+  },
+  "callback_to_step_end": {
+   "count": 785,
+   "mean": 24.9,
+   "median": 26,
+   "p90": 27,
+   "p99": 31,
+   "max": 35
+  }
+ },
+ "discarded": {
+  "wake": 2
+ }
+}

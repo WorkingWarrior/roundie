@@ -35,6 +35,7 @@
 #include "recovery_diagnostics.h"
 #include "app_runtime.h"
 #include "roundie_elf.h"
+#include "roundie_trace.h"
 #include "roundie_elf_power.h"
 #include "roundie_elf_motion.h"
 #include "roundie_elf_audio.h"
@@ -241,7 +242,9 @@ static void motion_sampler(void *argument)
             continue;
         }
         roundie_motion_reading_t reading;
+        ROUNDIE_TRACE_BEGIN(ROUNDIE_TRACE_MOTION_READ);
         esp_err_t error = roundie_board_motion_read(board, &reading);
+        ROUNDIE_TRACE_END(ROUNDIE_TRACE_MOTION_READ);
         if (error == ESP_OK) {
             roundie_elf_motion_sample_t sample = {
                 .accel_valid = reading.accel_valid,

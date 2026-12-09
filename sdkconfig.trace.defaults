@@ -1,0 +1,27 @@
+# Diagnostic tracing build (-DROUNDIE_TRACE=ON, docs/performance-tracing.md):
+# SEGGER SystemView over JTAG app_trace, read by OpenOCD while the USB
+# serial console keeps working. Never in production or CI firmware.
+CONFIG_ESP_TRACE_LIB_EXTERNAL=y
+CONFIG_ESP_TRACE_TRANSPORT_APPTRACE=y
+CONFIG_APPTRACE_DEST_JTAG=y
+CONFIG_ESP_TRACE_TS_SOURCE_ESP_TIMER=y
+# Never wait for room in the trace buffer. SystemView writes under its lock
+# with interrupts disabled; with the default 500 us wait a saturated JTAG
+# link (about 40 KiB/s here) stalled both cores for 60-700 ms at a time
+# (0.3.142-trace, motion latency_max 347 ms against 238 us in production).
+# A full buffer now drops events and records an overflow event instead;
+# tools/trace/analyze.py discards measurements that span one.
+CONFIG_SEGGER_SYSVIEW_BUF_WAIT_TMO=0
+CONFIG_SEGGER_SYSVIEW_EVT_OVERFLOW_ENABLE=y
+CONFIG_SEGGER_SYSVIEW_EVT_ISR_ENTER_ENABLE=y
+CONFIG_SEGGER_SYSVIEW_EVT_ISR_EXIT_ENABLE=y
+CONFIG_SEGGER_SYSVIEW_EVT_ISR_TO_SCHED_ENABLE=y
+CONFIG_SEGGER_SYSVIEW_EVT_TASK_START_EXEC_ENABLE=y
+CONFIG_SEGGER_SYSVIEW_EVT_TASK_STOP_EXEC_ENABLE=y
+CONFIG_SEGGER_SYSVIEW_EVT_TASK_START_READY_ENABLE=y
+CONFIG_SEGGER_SYSVIEW_EVT_TASK_STOP_READY_ENABLE=y
+CONFIG_SEGGER_SYSVIEW_EVT_TASK_CREATE_ENABLE=y
+CONFIG_SEGGER_SYSVIEW_EVT_TASK_TERMINATE_ENABLE=y
+CONFIG_SEGGER_SYSVIEW_EVT_IDLE_ENABLE=y
+CONFIG_SEGGER_SYSVIEW_EVT_TIMER_ENTER_ENABLE=y
+CONFIG_SEGGER_SYSVIEW_EVT_TIMER_EXIT_ENABLE=y

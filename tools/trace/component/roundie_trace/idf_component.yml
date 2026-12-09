@@ -1,0 +1,4 @@
+# Only in builds with -DROUNDIE_TRACE=ON; their lock is
+# dependencies.trace.lock, so production builds never resolve this.
+dependencies:
+  espressif/esp_sysview: "==1.1.2"
