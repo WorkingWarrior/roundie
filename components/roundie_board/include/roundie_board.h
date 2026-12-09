@@ -31,6 +31,7 @@
 #define ROUNDIE_BOARD_CAP_SPEAKER (1U << 1)       /* roundie_board_speaker_start() */
 #define ROUNDIE_BOARD_CAP_ROUND_DISPLAY (1U << 2) /* circular glass: the round UI needs it */
 #define ROUNDIE_BOARD_CAP_RTC (1U << 3)           /* battery-backed RTC behind roundie_board_rtc_*() */
+#define ROUNDIE_BOARD_CAP_EMISSIVE_DISPLAY (1U << 4) /* OLED: dark pixels draw less current */
 
 /* What the board's battery reading can contain (ROUNDIE_BOARD_BATTERY_SENSES);
  * whether a value is valid now is in each sample. */

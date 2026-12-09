@@ -101,6 +101,7 @@ firmware code reads it:
 | `ROUNDIE_BOARD_CAP_TOUCH` | `main.c` | No LVGL pointer device |
 | `ROUNDIE_BOARD_CAP_SPEAKER` | `main.c` | `roundie_audio_init` is not called; `rep_audio_v1` reports no audio |
 | `ROUNDIE_BOARD_CAP_ROUND_DISPLAY` | `main.c` (static assert) | Build fails: the launcher and round UI need a round panel |
+| `ROUNDIE_BOARD_CAP_EMISSIVE_DISPLAY` | `main.c` | The ABI 4 display service reports no `EMISSIVE` flag (set on the 1.75C AMOLED, not on the 1.85B LCD) |
 | `ROUNDIE_BOARD_CAP_RTC` | `main.c` | The system clock alone keeps time after an explicit sync ([details](rtc-time-sync.md#boards-without-an-external-rtc)) |
 
 The fuel gauge and wake sources have no bit. Their absence is reported
