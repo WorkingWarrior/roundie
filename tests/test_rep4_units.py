@@ -22,6 +22,7 @@ UNITS = {
               "components/roundie_elf/display4_state.c"),
     "motion": ("tests/test_rep4_motion.c", "components/roundie_elf/motion4_state.c",
                "components/roundie_board/qmi8658.c"),
+    "audio": ("tests/test_rep4_audio.c", "components/roundie_elf/audio4_state.c"),
 }
 
 
@@ -34,6 +35,7 @@ class Rep4UnitTests(unittest.TestCase):
                                 "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
                                 "-I" + str(ROOT / "include"), "-I" + str(ROOT / "components/roundie_elf/include"),
                                 "-I" + str(ROOT / "components/roundie_board/include"),
+                                "-I" + str(ROOT / "components/roundie_audio/include"),
                                 *(str(ROOT / source) for source in UNITS[name]), "-o", str(output)], check=True)
                 subprocess.run([str(output)], check=True, timeout=60)
 
@@ -60,6 +62,9 @@ class Rep4UnitTests(unittest.TestCase):
 
     def test_motion(self):
         self.run_unit("motion")
+
+    def test_audio(self):
+        self.run_unit("audio")
 
 
 if __name__ == "__main__":

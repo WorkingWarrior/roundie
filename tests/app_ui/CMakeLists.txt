@@ -50,6 +50,8 @@ add_executable(ui_tests ../test_app_ui.c
     "${ROOT}/components/roundie_elf/display4_state.c"
     "${ROOT}/components/roundie_elf/motion4.c"
     "${ROOT}/components/roundie_elf/motion4_state.c"
+    "${ROOT}/components/roundie_elf/audio4.c"
+    "${ROOT}/components/roundie_elf/audio4_state.c"
     "${ROOT}/examples/ui_elf/ui.c")
 target_compile_options(ui_tests PRIVATE -Wall -Wextra -Werror)
 # As tests/test_elf.py: small storage quotas, so the ELF regression reaches them.
@@ -73,6 +75,8 @@ add_executable(round_tests ../test_app_round.c
     "${ROOT}/components/roundie_elf/display4_state.c"
     "${ROOT}/components/roundie_elf/motion4.c"
     "${ROOT}/components/roundie_elf/motion4_state.c"
+    "${ROOT}/components/roundie_elf/audio4.c"
+    "${ROOT}/components/roundie_elf/audio4_state.c"
     "${ROOT}/components/roundie_storage/bounded_io.c"
     "${ROOT}/examples/round_elf/round.c"
     "${ROOT}/examples/watch_elf/watch.c"

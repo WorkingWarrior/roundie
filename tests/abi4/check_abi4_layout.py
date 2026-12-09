@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """ABI 4 foundation layout conformance (include/rep/rep4.h, rep4_storage.h, rep4_power.h, rep4_display.h,
-rep4_motion.h,
+rep4_motion.h, rep4_audio_out.h,
 docs/device-services.md §4, T1-T3).
 
 Compiles layout_probe.c with every available target toolchain, extracts the
@@ -31,7 +31,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 PROBE = os.path.join(HERE, "layout_probe.c")
 INCLUDE = os.path.join(os.path.dirname(os.path.dirname(HERE)), "include")
 HEADERS = [os.path.join(INCLUDE, "rep", name) for name in ("rep4.h", "rep4_storage.h", "rep4_power.h", "rep4_display.h",
-                                                                    "rep4_motion.h")]
+                                                                    "rep4_motion.h", "rep4_audio_out.h")]
 ESP_TOOLS = os.path.expanduser("~/.espressif/tools")
 
 FIELDS = [
@@ -63,6 +63,10 @@ FIELDS = [
     "motion_sample.size", "motion_sample.period_us", "motion_sample.accel_mg", "motion_sample.gyro_ddps",
     "motion_sample.sampled_us", "motion_event.size", "motion_event.gyro_ddps", "motion_event.flags",
     "motion_event.period_us", "motion.size", "motion.latest",
+    "audio_info.size", "audio_info.channels_max", "audio_info.prebuffer_ms", "audio_info.buffer_bytes",
+    "audio_state.size", "audio_state.phase", "audio_state.buffered_bytes", "audio_state.underruns",
+    "audio_end.size", "audio_end.underruns", "audio_event.size", "audio_event.underruns",
+    "audio.size", "audio.write", "audio.subscribe",
 ]
 # Data-struct fields must agree on every target, except alignment of structs
 # holding uint64_t, which may be 4 on i386 without changing any offset.
@@ -70,7 +74,8 @@ NATIVE = {"magic", "pointer_size", "uint64_align", "event.align",
           "core.size", "core.service_info", "core.handle_status",
           "descriptor.size", "descriptor.on_event", "descriptor.destroy",
           "storage.size", "storage.write", "storage.result", "power.size", "power.subscribe", "power.renew_lease",
-          "display.size", "display.subscribe", "motion.size", "motion.latest"}
+          "display.size", "display.subscribe", "motion.size", "motion.latest", "audio.size", "audio.write",
+          "audio.subscribe"}
 EXPECTED_DATA = {
     "service_info.size": 32, "service_info.features": 20,
     "event.size": 64, "event.monotonic_us": 24, "event.data": 40,
@@ -95,6 +100,10 @@ EXPECTED_DATA = {
     "motion_info.gyro_range_dps": 18, "motion_sample.size": 40, "motion_sample.period_us": 12,
     "motion_sample.accel_mg": 16, "motion_sample.gyro_ddps": 22, "motion_sample.sampled_us": 32,
     "motion_event.size": 20, "motion_event.gyro_ddps": 6, "motion_event.flags": 12, "motion_event.period_us": 16,
+    "audio_info.size": 20, "audio_info.channels_max": 8, "audio_info.prebuffer_ms": 10,
+    "audio_info.buffer_bytes": 12, "audio_state.size": 24, "audio_state.phase": 4,
+    "audio_state.buffered_bytes": 8, "audio_state.underruns": 16, "audio_end.size": 8, "audio_end.underruns": 4,
+    "audio_event.size": 8, "audio_event.underruns": 4,
 }
 
 
@@ -117,6 +126,9 @@ def native_expected(pointer_size):
         "display.subscribe": header + 2 * pointer_size,
         "motion.size": header + 3 * pointer_size,
         "motion.latest": header + 2 * pointer_size,
+        "audio.size": header + 6 * pointer_size,
+        "audio.write": header + 2 * pointer_size,
+        "audio.subscribe": header + 5 * pointer_size,
     }
 
 

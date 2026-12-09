@@ -1,5 +1,6 @@
 /* Layout probe for the public ABI 4 headers (include/rep/rep4.h and
- * rep4_storage.h, rep4_power.h, rep4_display.h, rep4_motion.h). Compiled,
+ * rep4_storage.h, rep4_power.h, rep4_display.h, rep4_motion.h,
+ * rep4_audio_out.h). Compiled,
  * never run: the numbers land in a dedicated section that
  * check_abi4_layout.py extracts with objcopy, so cross toolchains need no
  * target to execute. The manifest macro is expanded too, so its layout is
@@ -9,6 +10,7 @@
 #include "rep/rep4_power.h"
 #include "rep/rep4_display.h"
 #include "rep/rep4_motion.h"
+#include "rep/rep4_audio_out.h"
 
 #define FIELD(type, member) (uint32_t)offsetof(type, member)
 
@@ -99,4 +101,19 @@ __attribute__((used, section(".rep_layout"))) const uint32_t rep4_layout[] = {
     FIELD(rep_motion_sample_event_t, period_us),
     (uint32_t)sizeof(rep_motion_service_v1_t),
     FIELD(rep_motion_service_v1_t, latest),
+    (uint32_t)sizeof(rep_audio_out_info_t),
+    FIELD(rep_audio_out_info_t, channels_max),
+    FIELD(rep_audio_out_info_t, prebuffer_ms),
+    FIELD(rep_audio_out_info_t, buffer_bytes),
+    (uint32_t)sizeof(rep_audio_out_state_t),
+    FIELD(rep_audio_out_state_t, phase),
+    FIELD(rep_audio_out_state_t, buffered_bytes),
+    FIELD(rep_audio_out_state_t, underruns),
+    (uint32_t)sizeof(rep_audio_out_end_t),
+    FIELD(rep_audio_out_end_t, underruns),
+    (uint32_t)sizeof(rep_audio_out_state_event_t),
+    FIELD(rep_audio_out_state_event_t, underruns),
+    (uint32_t)sizeof(rep_audio_out_service_v1_t),
+    FIELD(rep_audio_out_service_v1_t, write),
+    FIELD(rep_audio_out_service_v1_t, subscribe),
 };

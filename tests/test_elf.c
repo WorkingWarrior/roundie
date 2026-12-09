@@ -14,6 +14,9 @@
  * IDF/loader backend. No Xtensa code is executed on the host. */
 #include "../components/roundie_elf/manager.c"
 #include "roundie_elf_motion.h"
+#include "roundie_elf_audio.h"
+#include "../components/roundie_elf/audio4_state.h"
+#include "roundie_stream.h"
 #include "../components/roundie_elf/rep4_core.c"
 #include "../components/roundie_elf/rep4_events.c"
 #include "../components/roundie_elf/rep4_handles.c"
@@ -39,17 +42,40 @@ static struct {
     uint32_t closes;
     uint32_t drained;
     uint32_t releases;
+    const roundie_audio_client_t *client; /* ABI 4 session (audio4.c) */
+    uint32_t context;
+    uint32_t ends;
+    uint32_t last_reason;
+    bool busy; /* a system sound holds the speaker */
 } mock_audio = {.ready = true};
+/* The audio task's end of a client stream: once, with no lock held. */
+static void mock_audio_ended(uint32_t reason)
+{
+    const roundie_audio_client_t *client = mock_audio.client;
+    uint32_t context = mock_audio.context;
+    mock_audio.handle = 0;
+    mock_audio.client = NULL;
+    mock_audio.ends++;
+    mock_audio.last_reason = reason;
+    if (client != NULL) {
+        client->ended(context, reason, 0);
+    }
+}
+bool roundie_audio_busy(void)
+{
+    return mock_audio.busy || mock_audio.handle != 0;
+}
 void roundie_audio_status(roundie_audio_status_t *out)
 {
     memset(out, 0, sizeof(*out));
     out->initialized = mock_audio.ready;
 }
-roundie_audio_stream_t roundie_audio_stream_open(uint32_t owner, uint32_t sample_rate, uint8_t channels,
-                                                 uint8_t volume_percent)
+roundie_audio_stream_t roundie_audio_stream_open_client(uint32_t owner, uint32_t sample_rate, uint8_t channels,
+                                                        uint8_t volume_percent, const roundie_audio_client_t *client,
+                                                        uint32_t context)
 {
     (void)volume_percent;
-    if (!mock_audio.ready || mock_audio.handle != 0 || (channels != 1 && channels != 2)) {
+    if (!mock_audio.ready || mock_audio.busy || mock_audio.handle != 0 || (channels != 1 && channels != 2)) {
         return 0;
     }
     mock_audio.handle = ++mock_audio.next;
@@ -60,7 +86,31 @@ roundie_audio_stream_t roundie_audio_stream_open(uint32_t owner, uint32_t sample
     mock_audio.total = 0;
     mock_audio.peak = 0;
     mock_audio.opens++;
+    mock_audio.client = client;
+    mock_audio.context = context;
     return mock_audio.handle;
+}
+roundie_audio_stream_t roundie_audio_stream_open(uint32_t owner, uint32_t sample_rate, uint8_t channels,
+                                                 uint8_t volume_percent)
+{
+    return roundie_audio_stream_open_client(owner, sample_rate, channels, volume_percent, NULL, 0);
+}
+void roundie_audio_stream_end(roundie_audio_stream_t stream, uint32_t reason)
+{
+    if (stream != 0 && stream == mock_audio.handle) {
+        mock_audio_ended(reason);
+    }
+}
+bool roundie_audio_stream_info(roundie_audio_stream_t stream, roundie_audio_stream_info_t *out)
+{
+    memset(out, 0, sizeof(*out));
+    if (stream == 0 || stream != mock_audio.handle) {
+        return false;
+    }
+    out->phase = mock_audio.buffered != 0 ? ROUNDIE_PLAYBACK_PLAYING : ROUNDIE_PLAYBACK_WAITING;
+    out->buffered = mock_audio.buffered;
+    out->writable = ROUNDIE_AUDIO_RING_BYTES - mock_audio.buffered;
+    return true;
 }
 int32_t roundie_audio_stream_writable(roundie_audio_stream_t stream)
 {
@@ -88,17 +138,21 @@ int32_t roundie_audio_stream_write(roundie_audio_stream_t stream, const void *pc
 void roundie_audio_stream_close(roundie_audio_stream_t stream, bool drain)
 {
     if (stream != 0 && stream == mock_audio.handle) {
-        mock_audio.handle = 0;
         mock_audio.closes++;
         mock_audio.drained += drain;
+        if (mock_audio.client != NULL) {
+            /* A client stream drains on the audio task: the test ends it. */
+            return;
+        }
+        mock_audio.handle = 0;
     }
 }
 bool roundie_audio_release_owner(uint32_t owner, uint32_t timeout_ms)
 {
     (void)timeout_ms;
     if (mock_audio.handle != 0 && mock_audio.owner == owner) {
-        mock_audio.handle = 0;
         mock_audio.releases++;
+        mock_audio_ended(ROUNDIE_AUDIO_END_CLOSED);
     }
     return true;
 }
@@ -398,6 +452,11 @@ static struct {
     rep_motion_info_t motion_info;
     rep_motion_sample_t motion_latest;
     rep_handle_t motion_subs[2];
+    rep_audio_out_info_t audio_info;
+    rep_audio_out_state_t audio_state;
+    rep_handle_t audio_sub;
+    rep_handle_t audio_sessions[6];
+    int16_t audio_pcm[32];
 } abi4_data;
 
 /* Mode 4 holds the instance from on_start (section 8.4 step 6); modes 4 and
@@ -1079,6 +1138,144 @@ static int32_t motion_event(uint32_t id, const rep_event_v4_t *event)
     return REP_OK;
 }
 
+/* ABI 4 audio_out through the manager (mode 10); the mocked roundie_audio
+ * plays the audio task. */
+static const rep_audio_out_service_v1_t *audio_app;
+static rep_event_v4_t audio_events[16];
+static uint32_t audio_event_count;
+static uint32_t audio_session_count;
+enum { AUDIO_ACT_NONE, AUDIO_ACT_FINISH, AUDIO_ACT_CLOSE, AUDIO_ACT_OPEN };
+static int audio_action;
+
+static rep_audio_out_end_t audio_end_payload(uint32_t index)
+{
+    rep_audio_out_end_t end;
+    assert(audio_events[index].payload_length == sizeof(end));
+    memcpy(&end, audio_events[index].data, sizeof(end));
+    return end;
+}
+
+static void audio_open_session(uint32_t id)
+{
+    assert(audio_session_count < 6U);
+    rep_handle_t *session = &abi4_data.audio_sessions[audio_session_count];
+    assert(audio_app->open(id, 16000, 1, 80, session) == REP_OK && *session != 0);
+    audio_session_count++;
+}
+
+static int32_t audio_start(uint32_t id)
+{
+    const void *table = NULL;
+    abi4_data.info.struct_size = sizeof(abi4_data.info);
+    assert(abi4_core->service_info(id, REP_SVC_AUDIO_OUT, &abi4_data.info) == REP_OK);
+    assert(abi4_data.info.state == REP_SVC_PRESENT && abi4_data.info.major_max == 1);
+    assert(abi4_data.info.features[0] == REP_AUDIO_OUT_F_PCM16);
+    assert(abi4_core->service_get(id, REP_SVC_AUDIO_OUT, 1, 0, &table) == REP_OK && table != NULL);
+    audio_app = table;
+    const rep_audio_out_service_v1_t *a = audio_app;
+    assert(a->header.service == REP_SVC_AUDIO_OUT && a->header.struct_size == sizeof(*a));
+    rep_audio_out_info_t *info = &abi4_data.audio_info;
+    memset(info, 0xA5, sizeof(*info));
+    info->struct_size = sizeof(*info);
+    assert(a->describe(id, info) == REP_OK);
+    assert(info->rates == 0x1F && info->channels_max == 2 && info->reserved == 0);
+    assert(info->prebuffer_ms == ROUNDIE_AUDIO_PREBUFFER_MS && info->buffer_bytes == ROUNDIE_AUDIO_RING_BYTES);
+    assert(a->describe(id + 1, info) == REP_ERR_INVALID);
+
+    /* Arguments. */
+    rep_handle_t *session = &abi4_data.audio_sessions[0];
+    *session = 9;
+    assert(a->open(id, 44100, 1, 50, session) == REP_ERR_INVALID && *session == 0);
+    assert(a->open(id, 16000, 0, 50, session) == REP_ERR_INVALID);
+    assert(a->open(id, 16000, 3, 50, session) == REP_ERR_INVALID);
+    assert(a->open(id, 16000, 1, 101, session) == REP_ERR_INVALID);
+    assert(a->open(id, 16000, 1, 50, NULL) == REP_ERR_INVALID);
+    assert(a->open(id + 1, 16000, 1, 50, session) == REP_ERR_INVALID);
+    assert(mock_audio.opens == 0);
+    /* A system sound holds the speaker. */
+    mock_audio.busy = true;
+    assert(a->open(id, 16000, 1, 50, session) == REP_ERR_BUSY && *session == 0);
+    mock_audio.busy = false;
+    /* The output failed. */
+    mock_audio.ready = false;
+    assert(a->open(id, 16000, 1, 50, session) == REP_ERR_UNAVAILABLE);
+    mock_audio.ready = true;
+    assert(a->subscribe(id, 2, 0, &abi4_data.audio_sub) == REP_ERR_INVALID);
+    assert(a->subscribe(id, REP_AUDIO_OUT_TOPIC_STATE, 1, &abi4_data.audio_sub) == REP_ERR_INVALID);
+    assert(a->subscribe(id, REP_AUDIO_OUT_TOPIC_STATE, 0, &abi4_data.audio_sub) == REP_OK);
+
+    /* A session: writes copy whole frames; one session in the device. */
+    audio_open_session(id);
+    assert(mock_audio.client != NULL && mock_audio.context != 0 && mock_audio.owner == id);
+    assert(mock_audio.rate == 16000 && mock_audio.channels == 1);
+    rep_handle_t *second = &abi4_data.audio_sessions[1];
+    assert(a->open(id, 16000, 1, 50, second) == REP_ERR_BUSY && *second == 0);
+    int16_t *pcm = abi4_data.audio_pcm;
+    for (uint32_t i = 0; i < 32U; i++) {
+        pcm[i] = (int16_t)(i * 100);
+    }
+    assert(a->write(id, *session, pcm, 0) == 0);
+    assert(a->write(id, *session, NULL, 8) == REP_ERR_INVALID);
+    assert(a->write(id, *session, (const void *)(uintptr_t)64, 8) == REP_ERR_INVALID); /* not the app's */
+    assert(a->write(id, *session + 1, pcm, 8) == REP_ERR_STALE);
+    assert(a->write(id, *session, pcm, 63) == 62);
+    rep_audio_out_state_t *state = &abi4_data.audio_state;
+    state->struct_size = sizeof(*state);
+    assert(a->state(id, *session, state) == REP_OK);
+    assert(state->phase == REP_AUDIO_OUT_PLAYING && state->buffered_bytes == 62);
+    assert(state->writable_bytes == ROUNDIE_AUDIO_RING_BYTES - 62 && state->underruns == 0);
+    return REP_OK;
+}
+
+static int32_t audio_event(uint32_t id, const rep_event_v4_t *event)
+{
+    if (event->service != REP_SVC_AUDIO_OUT) {
+        return REP_OK;
+    }
+    assert(audio_event_count < 16U);
+    audio_events[audio_event_count] = *event;
+    audio_event_count++;
+    const rep_audio_out_service_v1_t *a = audio_app;
+    rep_handle_t current = abi4_data.audio_sessions[audio_session_count - 1U];
+    if (event->kind == REP_EVENT_COMPLETED) {
+        /* A session's own (after a resume, an older one than the current). */
+        rep_handle_t ended = event->handle;
+        bool known = false;
+        for (uint32_t i = 0; i < audio_session_count; i++) {
+            known = known || abi4_data.audio_sessions[i] == ended;
+        }
+        assert(known && (event->flags & REP_EVENT_F_TERMINAL) != 0);
+        /* Ended: no more writes; the handle stays until closed. */
+        assert(a->write(id, ended, abi4_data.audio_pcm, 8) == REP_ERR_UNAVAILABLE);
+        abi4_data.audio_state.struct_size = sizeof(abi4_data.audio_state);
+        assert(a->state(id, ended, &abi4_data.audio_state) == REP_ERR_UNAVAILABLE);
+        assert(abi4_data.audio_state.phase == 0);
+        assert(a->finish(id, ended) == REP_ERR_UNAVAILABLE);
+        assert(abi4_core->handle_close(id, ended) == REP_OK);
+    } else {
+        assert(event->kind == REP_AUDIO_OUT_EVENT_STATE && event->handle == abi4_data.audio_sub);
+        assert(event->payload_length == sizeof(rep_audio_out_state_event_t));
+    }
+    if (audio_action == AUDIO_ACT_FINISH) {
+        assert(a->finish(id, current) == REP_OK);
+        assert(a->finish(id, current) == REP_OK); /* again: nothing more */
+        assert(a->write(id, current, abi4_data.audio_pcm, 8) == REP_ERR_INVALID);
+        abi4_data.audio_state.struct_size = sizeof(abi4_data.audio_state);
+        assert(a->state(id, current, &abi4_data.audio_state) == REP_OK);
+        assert(abi4_data.audio_state.phase == REP_AUDIO_OUT_DRAINING);
+        assert(abi4_data.audio_state.writable_bytes == 0);
+    } else if (audio_action == AUDIO_ACT_CLOSE) {
+        assert(abi4_core->handle_close(id, current) == REP_OK);
+        /* The speaker is free once the audio task ended the stream. */
+        rep_handle_t *next = &abi4_data.audio_sessions[audio_session_count];
+        assert(a->open(id, 16000, 1, 50, next) == REP_ERR_BUSY && *next == 0);
+    } else if (audio_action == AUDIO_ACT_OPEN) {
+        audio_open_session(id);
+    }
+    audio_action = AUDIO_ACT_NONE;
+    return REP_OK;
+}
+
 static int32_t abi4_init(const rep_context_v4_t *context)
 {
     const rep_core_v1_t *core = abi4_core;
@@ -1183,6 +1380,9 @@ static int32_t abi4_start(const rep_context_v4_t *context)
     if (abi4_mode == 9) {
         return motion_start(id);
     }
+    if (abi4_mode == 10) {
+        return audio_start(id);
+    }
     if (abi4_mode == 4 || abi4_mode == 5) {
         for (uint32_t i = 0; i < ABI4_OPS; i++) {
             assert(roundie_elf_op_submit(id, ABI4_TEST_SERVICE, &abi4_data.ops[i], &abi4_data.tokens[i]) == REP_OK);
@@ -1249,6 +1449,9 @@ static int32_t abi4_event(const rep_context_v4_t *context, const rep_event_v4_t 
     if (abi4_mode == 9) {
         return motion_event(context->instance, event);
     }
+    if (abi4_mode == 10) {
+        return audio_event(context->instance, event);
+    }
     if (abi4_mode == 4 || abi4_mode == 5) {
         assert(event->kind == REP_EVENT_COMPLETED && event->service == ABI4_TEST_SERVICE);
         uint32_t token = 0;
@@ -1286,6 +1489,9 @@ static int32_t abi4_event(const rep_context_v4_t *context, const rep_event_v4_t 
 static int32_t abi4_suspend(const rep_context_v4_t *context)
 {
     abi4_calls[3]++;
+    if (abi4_mode == 10) {
+        return REP_OK; /* suspended repeatedly: no timers */
+    }
     /* Comes due while suspended: fires once with F_GAP at resume. */
     assert(abi4_core->timer_start(context->instance, 100000, REP_TIMER_F_ONE_SHOT, &abi4_data.timers[4]) ==
            REP_OK);
@@ -1295,6 +1501,14 @@ static int32_t abi4_suspend(const rep_context_v4_t *context)
 static int32_t abi4_resume(const rep_context_v4_t *context)
 {
     abi4_calls[4]++;
+    if (abi4_mode == 10) {
+        /* Resources may be acquired again after RESUME. */
+        if (audio_action == AUDIO_ACT_OPEN) {
+            audio_open_session(context->instance);
+            audio_action = AUDIO_ACT_NONE;
+        }
+        return REP_OK;
+    }
     /* Resources may be acquired again after RESUME. */
     assert(abi4_core->timer_start(context->instance, 300000, REP_TIMER_F_ONE_SHOT, &abi4_data.timers[5]) ==
            REP_OK);
@@ -1308,6 +1522,14 @@ static int32_t abi4_stop(const rep_context_v4_t *context)
     abi4_calls[5]++;
     if (abi4_mode == 6) {
         storage_teardown(id, false);
+        return REP_OK;
+    }
+    if (abi4_mode == 10) {
+        /* The session's handle is closed before on_stop. */
+        rep_handle_t current = abi4_data.audio_sessions[audio_session_count - 1U];
+        assert(audio_app->write(id, current, abi4_data.audio_pcm, 8) == REP_ERR_STALE);
+        rep_handle_t *next = &abi4_data.audio_sessions[audio_session_count];
+        assert(audio_app->open(id, 16000, 1, 50, next) == REP_ERR_STOPPING && *next == 0);
         return REP_OK;
     }
     if (abi4_mode == 9) {
@@ -2774,6 +2996,7 @@ static void power_drive(void)
 static void abi4_lease_tests(const unsigned char *declared);
 static void abi4_display_tests(void);
 static void abi4_motion_tests(void);
+static void abi4_audio_tests(void);
 
 /* Section 12.10 through the manager: declaration, arguments, first event,
  * coalescing, dead band, close, late subscription, suspend, stop, limits. */
@@ -2918,6 +3141,7 @@ static void abi4_power_tests(void)
     free(declared);
     abi4_display_tests();
     abi4_motion_tests();
+    abi4_audio_tests();
 }
 
 /* The timer fires and on_event runs the action. */
@@ -3295,6 +3519,134 @@ static void abi4_motion_tests(void)
     assert(motion_event_count == 6);
     free(declared);
     puts("ABI4 motion: arguments, demand, samples, coalescing, suspend gap, close, stop PASS; host only");
+}
+
+/* The audio task: a phase change of the current stream. */
+static void audio_phase(uint8_t phase, uint32_t underruns)
+{
+    assert(mock_audio.client != NULL);
+    mock_audio.client->phase(mock_audio.context, phase, underruns);
+}
+
+static rep_audio_out_state_event_t audio_state_payload(uint32_t index)
+{
+    rep_audio_out_state_event_t payload;
+    assert(audio_events[index].payload_length == sizeof(payload));
+    memcpy(&payload, audio_events[index].data, sizeof(payload));
+    return payload;
+}
+
+static void abi4_audio_tests(void)
+{
+    unsigned char *declared = malloc(fixture_size);
+    assert(declared != NULL);
+    memcpy(declared, fixture, fixture_size);
+    roundie_elf_info_t info;
+    char error[ROUNDIE_ELF_ERROR_SIZE];
+    assert(roundie_elf_validate(declared, fixture_size, &info, error));
+    size_t offset = info.manifest_offset + sizeof(rep4_manifest_header_t) + sizeof(rep4_service_decl_t);
+    rep4_service_decl_t declaration;
+    memcpy(&declaration, declared + offset, sizeof(declaration));
+    assert(declaration.service == REP_SVC_TIME);
+    declaration.service = REP_SVC_AUDIO_OUT;
+    memcpy(declared + offset, &declaration, sizeof(declaration));
+    memset(&mock_audio, 0, sizeof(mock_audio));
+    mock_audio.ready = true;
+    audio_event_count = 0;
+    audio_session_count = 0;
+    audio_action = AUDIO_ACT_NONE;
+
+    abi4_load(10, declared, fixture_size);
+    uint32_t generation = status.instance;
+    assert(status.state == ROUNDIE_ELF_RUNNING);
+    power_drive();
+    assert(audio_event_count == 0);
+
+    /* Phase changes reach the subscription; two before a step coalesce. */
+    audio_phase(ROUNDIE_PLAYBACK_PLAYING, 0);
+    power_drive();
+    assert(audio_event_count == 1 && audio_state_payload(0).phase == REP_AUDIO_OUT_PLAYING);
+    uint32_t revision = audio_events[0].revision;
+    audio_phase(ROUNDIE_PLAYBACK_UNDERRUN, 1);
+    audio_phase(ROUNDIE_PLAYBACK_PAUSED, 1);
+    power_drive();
+    assert(audio_event_count == 2 && (audio_events[1].flags & REP_EVENT_F_COALESCED) != 0);
+    assert(audio_state_payload(1).phase == REP_AUDIO_OUT_PAUSED && audio_state_payload(1).underruns == 1);
+    assert(audio_events[1].revision == revision + 2);
+
+    /* finish(): DRAINING, then DRAINED completes with REP_OK. */
+    audio_action = AUDIO_ACT_FINISH;
+    audio_phase(ROUNDIE_PLAYBACK_PLAYING, 1);
+    power_drive();
+    assert(audio_event_count == 3 && mock_audio.drained == 1 && mock_audio.handle != 0);
+    audio_phase(ROUNDIE_PLAYBACK_PLAYING, 1);
+    power_drive();
+    assert(audio_event_count == 4 && audio_state_payload(3).phase == REP_AUDIO_OUT_DRAINING);
+    audio_action = AUDIO_ACT_OPEN; /* in the completion: a new session */
+    mock_audio_ended(ROUNDIE_AUDIO_END_DRAINED);
+    power_drive();
+    assert(audio_event_count == 5 && audio_events[4].kind == REP_EVENT_COMPLETED);
+    assert(audio_events[4].status == REP_OK && audio_events[4].handle == abi4_data.audio_sessions[0]);
+    rep_audio_out_end_t end = audio_end_payload(4);
+    assert(end.reason == REP_AUDIO_OUT_END_DRAINED && end.underruns == 0 && end.reserved == 0);
+    assert(audio_session_count == 2 && mock_audio.handle != 0);
+
+    /* A system sound with priority: PREEMPTED, REP_ERR_UNAVAILABLE. */
+    mock_audio_ended(ROUNDIE_AUDIO_END_PREEMPTED);
+    power_drive();
+    assert(audio_event_count == 6 && audio_events[5].status == REP_ERR_UNAVAILABLE);
+    assert(audio_end_payload(5).reason == REP_AUDIO_OUT_END_PREEMPTED);
+    assert(audio_events[5].handle == abi4_data.audio_sessions[1]);
+
+    /* A codec failure: FAILED, REP_ERR_IO. The open is in on_resume. */
+    audio_action = AUDIO_ACT_OPEN;
+    control_step(ROUNDIE_ELF_SUSPEND);
+    control_step(ROUNDIE_ELF_RESUME);
+    assert(audio_session_count == 3);
+    mock_audio_ended(ROUNDIE_AUDIO_END_FAILED);
+    power_drive();
+    assert(audio_events[audio_event_count - 1U].status == REP_ERR_IO);
+    assert(audio_end_payload(audio_event_count - 1U).reason == REP_AUDIO_OUT_END_FAILED);
+
+    /* Closing the handle: the audio task finds it dead, no completion. */
+    audio_action = AUDIO_ACT_OPEN;
+    control_step(ROUNDIE_ELF_SUSPEND);
+    control_step(ROUNDIE_ELF_RESUME);
+    assert(audio_session_count == 4);
+    uint32_t events = audio_event_count;
+    audio_action = AUDIO_ACT_CLOSE;
+    audio_phase(ROUNDIE_PLAYBACK_PLAYING, 0);
+    power_drive();
+    assert(audio_event_count == events + 1);
+    assert(!mock_audio.client->alive(mock_audio.context));
+    mock_audio_ended(ROUNDIE_AUDIO_END_CLOSED);
+    power_drive();
+    assert(audio_event_count == events + 1 && mock_audio.handle == 0);
+
+    /* Suspend ends the session (SUSPENDED); the completion waits for resume. */
+    audio_action = AUDIO_ACT_OPEN;
+    control_step(ROUNDIE_ELF_SUSPEND);
+    control_step(ROUNDIE_ELF_RESUME);
+    assert(audio_session_count == 5);
+    events = audio_event_count;
+    control_step(ROUNDIE_ELF_SUSPEND);
+    assert(mock_audio.handle == 0 && mock_audio.last_reason == (REP4_AUDIO_END_SERVICE | REP_AUDIO_OUT_END_SUSPENDED));
+    audio_action = AUDIO_ACT_OPEN;
+    control_step(ROUNDIE_ELF_RESUME);
+    power_drive();
+    assert(audio_event_count == events + 1 && audio_events[events].status == REP_ERR_UNAVAILABLE);
+    assert(audio_events[events].handle == abi4_data.audio_sessions[4]);
+    assert(audio_end_payload(events).reason == REP_AUDIO_OUT_END_SUSPENDED);
+    assert(audio_session_count == 6 && mock_audio.handle != 0);
+
+    /* Stop: the stream ends; nothing refers to the application afterwards. */
+    control_step(ROUNDIE_ELF_UNLOAD);
+    abi4_unloaded(generation);
+    assert(mock_audio.handle == 0 && mock_audio.client == NULL);
+    assert(roundie_elf_sub_count(REP_SVC_AUDIO_OUT, REP_AUDIO_OUT_TOPIC_STATE) == 0);
+    free(declared);
+    puts("ABI4 audio_out: arguments, busy, writes, state events, drain, preemption, failure, close, suspend, "
+         "stop PASS; host only");
 }
 
 static void abi4_storage_tests(void)
@@ -3707,6 +4059,7 @@ int main(int argc, char **argv)
                                                 8000, 512, motion_demand_changed};
     roundie_elf_motion4_configure(&motion);
     roundie_elf_motion4_configure(&motion); /* once only */
+    roundie_elf_audio4_configure();
     assert(!roundie_elf_prepare()); /* Default denied: Safe Mode/pending boot. */
     roundie_elf_set_allowed(true);
     roundie_elf_bind_executor((void *)1);
