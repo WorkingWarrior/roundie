@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
-"""Bounded RA1 audio diagnostics: status, a test tone and stop. The tone volume is a
-share of the system cap; the speaker connected to header H1 is the only audible check."""
+"""Bounded RA1 audio diagnostics: status, a test tone, stop and a microphone recording.
+The tone volume is a share of the system cap; the speaker connected to header H1 is
+the only audible check. `mic` records through the system capture path (optionally
+while the speaker plays a tone) and `micresult` reads per-channel statistics."""
 import argparse
 import json
 import re
@@ -16,7 +18,7 @@ def parse_reply(line, request_id):
     if not line.startswith(prefix):
         return None
     try:
-        if not line.endswith(b"\n") or len(line) > 420:
+        if not line.endswith(b"\n") or len(line) > REPLY_MAX:
             raise ValueError("length/framing")
         code_text, payload = line[len(prefix):].split(b" ", 1)
         code = int(code_text)
@@ -34,6 +36,22 @@ def parse_reply(line, request_id):
     if code != 0:
         raise DeviceError(f"audio command rejected ({code}): {status}")
     return status
+
+
+REPLY_MAX = 1100
+
+
+def parse_mic_result(line, request_id):
+    prefix = f"!RA1 {request_id} 0 ".encode()
+    if not line.startswith(prefix):
+        return None
+    try:
+        result = json.loads(line[len(prefix):])
+        for key in ("dump",) if "dump" in result else ("running", "done", "samples", "overruns", "frames", "ch"):
+            result[key]
+    except (ValueError, KeyError) as error:
+        raise TransportError(f"malformed microphone result: {error}") from error
+    return result
 
 
 def parse_registers(line, request_id):
@@ -55,9 +73,11 @@ def request(port, operation, timeout=4.0):
     request_id = secrets.token_hex(4)
     deadline = time.monotonic() + timeout
     write_command(port, f"!RA1 {request_id} {operation}")
-    line = read_serial_reply(port, f"!RA1 {request_id} ".encode(), deadline, 420)
+    line = read_serial_reply(port, f"!RA1 {request_id} ".encode(), deadline, REPLY_MAX)
     if operation == "REGS":
         return parse_registers(line, request_id)
+    if operation == "MICRESULT" or operation.startswith("MICDUMP "):
+        return parse_mic_result(line, request_id)
     return parse_reply(line, request_id)
 
 
@@ -80,6 +100,13 @@ def main(argv=None):
     tone.add_argument("frequency", type=int, help="50..8000 Hz")
     tone.add_argument("duration_ms", type=int, help="10..5000 ms")
     tone.add_argument("volume", type=int, help="0..100, a share of the system cap")
+    mic = commands.add_parser("mic", help="record through the capture path; read the result with micresult")
+    mic.add_argument("rate", type=int, help="8000, 16000, 24000, 32000 or 48000")
+    mic.add_argument("channels", type=int, help="1 (first microphone) or 2")
+    mic.add_argument("duration_ms", type=int, help="100..10000 ms measured, after 100 ms of settling")
+    mic.add_argument("tone_hz", type=int, nargs="?", default=0, help="a tone played meanwhile, 0: none")
+    mic.add_argument("tone_volume", type=int, nargs="?", default=0, help="0..100, a share of the system cap")
+    commands.add_parser("micresult", help="per-channel mean, RMS, peak and tone amplitude of the last mic run")
     args = parser.parse_args(argv)
     try:
         operation = {"status": "STATUS", "stop": "STOP", "regs": "REGS", "release": "RELEASE"}.get(args.command)
@@ -87,6 +114,10 @@ def main(argv=None):
             operation = f"STREAM {args.frequency} {args.duration_ms} {args.volume} {args.stall_ms}"
         if args.command == "melody":
             operation = f"MELODY {args.volume}"
+        if args.command == "mic":
+            operation = f"MIC {args.rate} {args.channels} {args.duration_ms} {args.tone_hz} {args.tone_volume}"
+        if args.command == "micresult":
+            operation = "MICRESULT"
         if args.command == "tone":
             operation = f"TONE {args.frequency} {args.duration_ms} {args.volume}"
         with open_serial(args.port) as port:

@@ -713,6 +713,18 @@ esp_err_t roundie_board_speaker_start(roundie_board_t *board, uint32_t sample_ra
     return ESP_OK;
 }
 
+/* The 1.75C has an ES7210 too, but the board is BLOCKED (docs/board-support.md):
+ * no capture until its audio path is verified. */
+esp_err_t roundie_board_microphone_start(roundie_board_t *board, roundie_board_microphone_t *microphone)
+{
+    (void)board;
+    if (microphone == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    *microphone = (roundie_board_microphone_t){.failed_step = "not supported"};
+    return ESP_ERR_NOT_SUPPORTED;
+}
+
 esp_err_t roundie_board_speaker_read_register(roundie_board_t *board, uint8_t reg, uint8_t *value)
 {
     if (board == NULL || value == NULL) {

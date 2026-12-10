@@ -492,3 +492,61 @@ bool roundie_audio_release_owner(uint32_t owner, uint32_t timeout_ms)
     }
     return true;
 }
+
+/* No microphone on the desktop: capture is absent (roundie_audio.h). */
+esp_err_t roundie_audio_capture_open(uint32_t owner, uint32_t sample_rate, uint8_t channels,
+                                     const roundie_audio_capture_client_t *client, uint32_t context,
+                                     roundie_audio_capture_t *out)
+{
+    (void)owner;
+    (void)sample_rate;
+    (void)channels;
+    (void)client;
+    (void)context;
+    if (out != NULL) {
+        *out = 0;
+    }
+    return ESP_ERR_NOT_SUPPORTED;
+}
+
+int32_t roundie_audio_capture_read(roundie_audio_capture_t capture, void *out, uint32_t capacity)
+{
+    (void)capture;
+    (void)out;
+    (void)capacity;
+    return -1;
+}
+
+bool roundie_audio_capture_info(roundie_audio_capture_t capture, roundie_audio_capture_info_t *out)
+{
+    (void)capture;
+    (void)out;
+    return false;
+}
+
+void roundie_audio_capture_end(roundie_audio_capture_t capture, uint32_t reason)
+{
+    (void)capture;
+    (void)reason;
+}
+
+bool roundie_audio_rate_conflict(bool input, uint32_t rate)
+{
+    (void)input;
+    (void)rate;
+    return false;
+}
+
+esp_err_t roundie_audio_capture_read_register(uint8_t reg, uint8_t *value)
+{
+    (void)reg;
+    (void)value;
+    return ESP_ERR_NOT_SUPPORTED;
+}
+
+esp_err_t roundie_audio_capture_write_register(uint8_t reg, uint8_t value)
+{
+    (void)reg;
+    (void)value;
+    return ESP_ERR_NOT_SUPPORTED;
+}

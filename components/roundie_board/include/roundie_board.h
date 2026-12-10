@@ -34,6 +34,7 @@
 #define ROUNDIE_BOARD_CAP_RTC (1U << 3)           /* battery-backed RTC behind roundie_board_rtc_*() */
 #define ROUNDIE_BOARD_CAP_EMISSIVE_DISPLAY (1U << 4) /* OLED: dark pixels draw less current */
 #define ROUNDIE_BOARD_CAP_MOTION (1U << 5)           /* IMU behind roundie_board_motion_*() */
+#define ROUNDIE_BOARD_CAP_MICROPHONE (1U << 6)       /* roundie_board_microphone_start() */
 
 /* What the board's battery reading can contain (ROUNDIE_BOARD_BATTERY_SENSES);
  * whether a value is valid now is in each sample. */
@@ -146,6 +147,19 @@ typedef struct {
 } roundie_board_speaker_t;
 esp_err_t roundie_board_speaker_start(roundie_board_t *board, uint32_t sample_rate,
                                       roundie_board_speaker_t *speaker);
+/* Microphone input, for the audio capture task. Started after the speaker:
+ * the input shares the speaker's I2S port (full duplex), so both directions
+ * run at one sample rate. An esp_codec_dev input device of 16-bit stereo
+ * frames; `microphones` of them carry a microphone (the first on the left).
+ * Started once; failed_step names the step that failed, or "ok". */
+typedef struct {
+    esp_codec_dev_handle_t device;
+    bool codec_ack;
+    uint8_t codec_id[2];   /* board-defined identity bytes, for diagnostics */
+    uint8_t microphones;
+    const char *failed_step;
+} roundie_board_microphone_t;
+esp_err_t roundie_board_microphone_start(roundie_board_t *board, roundie_board_microphone_t *microphone);
 /* Development: one codec control register, independent of playback. */
 esp_err_t roundie_board_speaker_read_register(roundie_board_t *board, uint8_t reg, uint8_t *value);
 

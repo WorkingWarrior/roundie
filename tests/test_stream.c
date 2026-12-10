@@ -115,6 +115,27 @@ int main(void)
     assert(stereo[0] == 0 && stereo[3] == 0);
     roundie_pcm_to_stereo(mono, 4, 1, 65536, stereo); /* gain 2.0 saturates, never wraps */
     assert(stereo[4] == 32767 && stereo[6] == -32768);
+
+    /* Capture: stereo frames to the session's layout; mono takes the left channel. */
+    int16_t frames[6] = {10, -20, 30, -40, 32767, -32768};
+    int16_t captured[6];
+    memset(captured, 0x55, sizeof(captured));
+    roundie_pcm_from_stereo(frames, 3, 2, captured);
+    assert(memcmp(captured, frames, sizeof(frames)) == 0);
+    memset(captured, 0x55, sizeof(captured));
+    roundie_pcm_from_stereo(frames, 3, 1, captured);
+    assert(captured[0] == 10 && captured[1] == 30 && captured[2] == 32767 && captured[3] == 0x5555);
+    /* Peak per channel; -32768 counts as 32767; mono leaves peak[1] 0. */
+    uint16_t peak[2] = {9, 9};
+    roundie_pcm_peak(frames, 3, 2, peak);
+    assert(peak[0] == 32767 && peak[1] == 32767);
+    int16_t small[4] = {-5, 7, 3, -9};
+    roundie_pcm_peak(small, 2, 2, peak);
+    assert(peak[0] == 5 && peak[1] == 9);
+    roundie_pcm_peak(small, 4, 1, peak);
+    assert(peak[0] == 9 && peak[1] == 0);
+    roundie_pcm_peak(small, 0, 2, peak);
+    assert(peak[0] == 0 && peak[1] == 0);
     puts("stream: ring, two-thread ordering, playback policy, drain and PCM conversion passed");
     return 0;
 }

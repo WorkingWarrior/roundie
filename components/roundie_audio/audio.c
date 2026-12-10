@@ -1,4 +1,5 @@
 #include "roundie_audio.h"
+#include "audio_private.h"
 #include <stdatomic.h>
 #include <string.h>
 #include "esp_codec_dev.h"
@@ -63,6 +64,10 @@ static _Atomic bool stop_requested;
  * under stream_mutex. */
 static bool handover;
 static _Atomic uint8_t master_percent = ROUNDIE_AUDIO_MASTER_DEFAULT;
+/* The sample rate each direction holds the I2S clocks at, 0 when closed. */
+static portMUX_TYPE rate_lock = portMUX_INITIALIZER_UNLOCKED;
+static uint32_t output_rate;
+static uint32_t input_rate;
 
 /* The one PCM stream. Fields below the mutex line are written under stream_mutex; the ring is lock-free
  * (the owner writes, the audio task reads) and its storage is freed only by the audio task. */
@@ -113,10 +118,10 @@ static void count_error(void)
 }
 
 /* One note through the open codec. False after a write failure. */
-static bool play_note(uint32_t frequency_hz, uint32_t duration_ms, int16_t *chunk)
+static bool play_note(uint32_t frequency_hz, uint32_t duration_ms, uint32_t sample_rate, int16_t *chunk)
 {
     roundie_tone_t tone;
-    if (roundie_tone_init(&tone, frequency_hz, ROUNDIE_AUDIO_SAMPLE_RATE, duration_ms, TONE_AMPLITUDE) == 0) {
+    if (roundie_tone_init(&tone, frequency_hz, sample_rate, duration_ms, TONE_AMPLITUDE) == 0) {
         return true;
     }
     while (!atomic_load(&stop_requested)) {
@@ -140,10 +145,13 @@ static void play(const tone_request_t *request)
     status.last_volume = volume;
     portEXIT_CRITICAL(&status_lock);
 
+    /* While a capture session records, the sound plays at its rate: the
+     * clocks are shared (section 12.7). */
+    uint32_t sample_rate = roundie_audio_rate_claim_sound(ROUNDIE_AUDIO_SAMPLE_RATE);
     esp_codec_dev_sample_info_t format = {
         .bits_per_sample = 16,
         .channel = 2,
-        .sample_rate = ROUNDIE_AUDIO_SAMPLE_RATE,
+        .sample_rate = sample_rate,
     };
     /* Opening the codec also switches the amplifier on and enables I2S. */
     if (esp_codec_dev_open(device, &format) != ESP_CODEC_DEV_OK) {
@@ -155,29 +163,74 @@ static void play(const tone_request_t *request)
         static int16_t chunk[2U * CHUNK_FRAMES];
         if (request->melody) {
             for (size_t index = 0; index < sizeof(melody) / sizeof(melody[0]) && !atomic_load(&stop_requested); index++) {
-                if (!play_note(melody[index].frequency_hz, melody[index].duration_ms, chunk)) {
+                if (!play_note(melody[index].frequency_hz, melody[index].duration_ms, sample_rate, chunk)) {
                     break;
                 }
                 memset(chunk, 0, sizeof(chunk));
                 esp_codec_dev_write(device, chunk, (int)(NOTE_GAP_FRAMES * 2U * sizeof(int16_t)));
             }
         } else {
-            play_note(request->frequency_hz, request->duration_ms, chunk);
+            play_note(request->frequency_hz, request->duration_ms, sample_rate, chunk);
         }
         /* A little silence keeps the end from being cut by the close. */
         memset(chunk, 0, sizeof(chunk));
         esp_codec_dev_write(device, chunk, (int)sizeof(chunk));
         esp_codec_dev_close(device);
     }
+    roundie_audio_rate_release(false);
     portENTER_CRITICAL(&status_lock);
     status.playing = false;
     status.plays++;
     portEXIT_CRITICAL(&status_lock);
 }
 
-static bool valid_rate(uint32_t rate)
+bool roundie_audio_valid_rate(uint32_t rate)
 {
     return rate == 8000U || rate == 16000U || rate == 24000U || rate == 32000U || rate == 48000U;
+}
+
+bool roundie_audio_rate_claim(bool input, uint32_t rate)
+{
+    portENTER_CRITICAL(&rate_lock);
+    uint32_t other = input ? output_rate : input_rate;
+    bool claimed = other == 0 || other == rate;
+    if (claimed) {
+        if (input) {
+            input_rate = rate;
+        } else {
+            output_rate = rate;
+        }
+    }
+    portEXIT_CRITICAL(&rate_lock);
+    return claimed;
+}
+
+void roundie_audio_rate_release(bool input)
+{
+    portENTER_CRITICAL(&rate_lock);
+    if (input) {
+        input_rate = 0;
+    } else {
+        output_rate = 0;
+    }
+    portEXIT_CRITICAL(&rate_lock);
+}
+
+uint32_t roundie_audio_rate_claim_sound(uint32_t preferred)
+{
+    portENTER_CRITICAL(&rate_lock);
+    output_rate = input_rate != 0 ? input_rate : preferred;
+    uint32_t rate = output_rate;
+    portEXIT_CRITICAL(&rate_lock);
+    return rate;
+}
+
+bool roundie_audio_rate_conflict(bool input, uint32_t rate)
+{
+    portENTER_CRITICAL(&rate_lock);
+    uint32_t other = input ? output_rate : input_rate;
+    portEXIT_CRITICAL(&rate_lock);
+    return other != 0 && other != rate;
 }
 
 static uint8_t codec_volume_for_master(void)
@@ -196,6 +249,7 @@ static void stream_release(uint32_t reason)
         esp_codec_dev_close(device);
         stream.codec_open = false;
     }
+    roundie_audio_rate_release(false);
     xSemaphoreTake(stream_mutex, portMAX_DELAY);
     const roundie_audio_client_t *client = stream.client;
     uint32_t context = stream.context;
@@ -405,6 +459,7 @@ esp_err_t roundie_audio_init(roundie_board_t *board)
     status.init_step = "ok";
     portEXIT_CRITICAL(&status_lock);
     ESP_LOGI(TAG, "Speaker ready, cap %u%%", ROUNDIE_AUDIO_MAX_PERCENT);
+    roundie_audio_capture_start(board); /* its failure leaves the speaker working */
     return ESP_OK;
 }
 
@@ -462,6 +517,7 @@ void roundie_audio_status(roundie_audio_status_t *out)
     out->underruns = total_underruns + (stream.open ? stream.playback.underruns : 0);
     out->pauses = total_pauses + (stream.open ? stream.playback.pauses : 0);
     out->master_percent = atomic_load(&master_percent);
+    roundie_audio_capture_status(out);
 }
 
 void roundie_audio_set_master(uint8_t percent)
@@ -479,7 +535,7 @@ roundie_audio_stream_t roundie_audio_stream_open_client(uint32_t owner, uint32_t
                                                         uint8_t volume_percent, const roundie_audio_client_t *client,
                                                         uint32_t context)
 {
-    if (!status.initialized || !valid_rate(sample_rate) || (channels != 1U && channels != 2U) ||
+    if (!status.initialized || !roundie_audio_valid_rate(sample_rate) || (channels != 1U && channels != 2U) ||
         volume_percent > 100U) {
         return 0;
     }
@@ -487,9 +543,15 @@ roundie_audio_stream_t roundie_audio_stream_open_client(uint32_t owner, uint32_t
     if (!atomic_compare_exchange_strong(&busy, &expected, true)) {
         return 0;
     }
+    /* Held from here until stream_release(): a capture at another rate is refused meanwhile. */
+    if (!roundie_audio_rate_claim(false, sample_rate)) {
+        atomic_store(&busy, false);
+        return 0;
+    }
     uint8_t *storage = heap_caps_malloc(ROUNDIE_AUDIO_RING_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (storage == NULL || xSemaphoreTake(stream_mutex, pdMS_TO_TICKS(MUTEX_WAIT_MS)) != pdTRUE) {
         heap_caps_free(storage);
+        roundie_audio_rate_release(false);
         atomic_store(&busy, false);
         return 0;
     }
@@ -600,7 +662,17 @@ bool roundie_audio_stream_info(roundie_audio_stream_t handle, roundie_audio_stre
     return found;
 }
 
+static bool stream_release_owner(uint32_t owner, uint32_t timeout_ms);
+
 bool roundie_audio_release_owner(uint32_t owner, uint32_t timeout_ms)
+{
+    /* Both waits are bounded; together at most twice timeout_ms. */
+    bool stream_released = stream_release_owner(owner, timeout_ms);
+    bool capture_released = roundie_audio_capture_release_owner(owner, timeout_ms);
+    return stream_released && capture_released;
+}
+
+static bool stream_release_owner(uint32_t owner, uint32_t timeout_ms)
 {
     if (stream_mutex == NULL) {
         return true; /* audio never initialised: nobody owns a stream */
