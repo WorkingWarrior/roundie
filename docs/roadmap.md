@@ -195,6 +195,36 @@ Szczegóły: [device-services.md §12.7–12.8](device-services.md).
 
 **Stan (2026-12-09, 0.3.149).** Audyt wykonany na 1.85B, metodologia i wyniki w [performance-tracing.md](performance-tracing.md). SystemView jest opcjonalnym buildem diagnostycznym (`-DROUNDIE_TRACE=ON`); w buildzie produkcyjnym kod jest identyczny (objdump). **Przyczyna (fakt):** tylko rdzeń 0 liczy ticki, więc timeout executora (rdzeń 1) czyni go gotowym bez przerwania międzyrdzeniowego; rdzeń 1 uruchamia go dopiero przy swoim ticku, mediana 4991 µs. Post z rdzenia 0 w tym czasie także nie przerywa rdzenia 1. Naprawiono wywołania FreeRTOS pod spinlockiem w power, display, motion, launcherze i mostku UI (test hosta z licznikiem sekcji krytycznej, mutacje). Terminy aplikacji krótsze niż 10 ms kończy teraz esp_timer z dokładnością do µs. Wariant z timerem dla każdego oczekiwania odrzucono: dodawał 30 µs do każdego zdarzenia motion. Tick rate i taktowanie CPU bez zmian. Bramka: przyczyna zidentyfikowana; post z rdzenia 0 trafiający w okno timeoutu nadal może czekać do pół ticka, co uzasadniono pomiarem. **Obserwacje bez naprawy:** polling io_worker co 10 ms, fałszywe trafienia monitora stosu, przepełnienie odpowiedzi `HEALTH`.
 
+## Plan po przeglądzie architektury (decyzja, 2026-12-10)
+
+Użytkownik przyjął wnioski [przeglądu zgodności architektury](architecture-conformance.md) i kolejność: **E5b → EABI-F → E6 (`input` 1.0 i `draw` 1.0) → ABI 4 `ui` → kompleksowa walidacja wydajności i współbieżności usług → zamrożenie ABI 4**. ABI 4 zamraża się dopiero po spełnieniu wszystkich warunków z device-services §17 i przeglądu §16.
+
+**Decyzje (użytkownik, 2026-12-10):**
+- wspólne haki cyklu życia usług (D1);
+- jednolite zdarzenia terminalne `COMPLETED` + status + powód (D3);
+- opcjonalne callbacki z jednoznacznym zestawem wymaganych (D7);
+- negocjacja zakresu wersji major w manifeście; zakres odpowiada wersjom faktycznie obsługiwanym przez aplikację, z jednoznaczną semantyką minor (D2);
+- SUSPEND zostaje, a jego rzeczywiste zastosowanie w systemie jest do znalezienia (D4);
+- HOLD i FIFO strumieni zostają do oceny po zaprojektowaniu i przetestowaniu `draw` oraz `input` (X1, X2);
+- kierunek grafiki z §14.4: powierzchnia zarządzana przez system, bufory w PSRAM, rasteryzacja w aplikacji, LVGL jako warstwa prezentacji; przed implementacją `draw` eksperymenty E6;
+- zgoda użytkownika na mikrofon, wskaźnik nagrywania i skuteczne odbieranie dostępu są wymagane przed udostępnieniem `audio_in` użytkownikom.
+
+## E5b — dyscyplina bezczynności
+
+**Zakres.** P1–P4 z przeglądu: pętla GUI, `system_worker`, `io_worker` i bezczynny executor wykonują pracę tylko w odpowiedzi na zdarzenie albo rzeczywisty termin (powiadomienia zamiast pollingu, bez utraty wybudzeń). P6: zmierzyć koszt rejestracji executora w watchdogu przy każdym kroku i usunąć zbędne alokacje z zachowaniem gwarancji. Naprawić przepełnienie odpowiedzi `HEALTH`. P5 i P9 przeanalizować bez rozszerzania zakresu. Bez zmian ABI i bez włączania automatycznego light sleep.
+
+**Bramka.** Przed i po: wybudzenia na zadanie, użycie CPU, długość okresów bezczynności, latencja usług, responsywność GUI, audio i IMU bez regresji. Przyczyny przez SystemView, wyniki końcowe na buildzie bez instrumentacji. Pobór prądu zmierzony albo PENDING (brak miernika).
+
+**Zależności i nakład.** E5a, **S–M**.
+
+## EABI-F — uporządkowanie kontraktu przed zamrożeniem
+
+**Zakres.** Przegląd §16, pozycje 1–8, oraz poprawki dokumentacji D12, zgodnie z decyzjami powyżej. Bramka: testy hosta, mutacje zmienionych sprawdzeń, sześć wariantów firmware i desktop, 1.85B. **M.**
+
+## Walidacja wydajności i współbieżności usług
+
+Po E6 i ABI 4 `ui`: wszystkie usługi naraz (GUI, `draw`, `input`, audio out/in, IMU, storage) na 1.85B — latencje, przerwy GUI, underruny i overruny, utrata próbek, pamięć, oczekiwanie bezczynne. Warunek zamrożenia ABI 4.
+
 ## Decyzja po E5
 
 Porównać wartość grafiki, sieci i radia z wynikami obu płytek. Użyć delty E0, największych wolnych bloków, zapasów stosów, dokładności alarmów i budżetu energetycznego. Można zakończyć na funkcjach offline, wykonać samą grafikę albo przejść do sieci. E7 nie potrzebuje E6. Zgoda na dalszy etap nie zastępuje jego bramki sprzętowej.
@@ -235,4 +265,4 @@ Wspólny zakres obejmuje worker sieciowy, konfigurację z Managera, ograniczone 
 - Tarcze w stylu VFD i C64 korzystają z istniejącego RWF, jego typografii i kolorów. To osobna dostawa od REP i nie wymaga nowego API grafiki.
 - i18n: wybór języka interfejsu i kontrola kompletności tłumaczeń w buildzie. Korzysta z istniejącego UI i ustawień, bez nowego enablera.
 
-**Kolejność** E0 → EABI → E1 → E2 → E4a/b/c → E3 → E5 → decyzja → E6 i/lub E7a/b/c → E8. E4a może ruszyć przed ukończeniem E2 z widokiem tekstowym. Zadania wypełniające można realizować niezależnie. Przed 1.0 zaprojektować i zwalidować wymagane podpisy, po czym zamrozić sprawdzony format i ABI.
+**Kolejność** E0 → EABI → E1 → E2 → E4a/b/c → E3 → E5 → E5a → **E5b → EABI-F → E6 (`input` 1.0 i `draw` 1.0) → ABI 4 `ui` → walidacja wydajności i współbieżności → zamrożenie ABI 4** → E7a/b/c → E8 (decyzja 2026-12-10). E4a może ruszyć przed ukończeniem E2 z widokiem tekstowym. Zadania wypełniające można realizować niezależnie. Przed 1.0 zaprojektować i zwalidować wymagane podpisy, po czym zamrozić sprawdzony format i ABI.
