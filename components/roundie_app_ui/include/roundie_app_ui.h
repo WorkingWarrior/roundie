@@ -81,6 +81,14 @@ typedef struct {
     bool admitting;
 } roundie_ui_status_t;
 
+/* Called once, at start: `wake` runs (from the GUI task, no lock held) when
+ * the GUI sets the instance's error, so the owner need not poll the status
+ * for it (E5b). NULL disables it. */
+void roundie_ui_set_error_wake(void (*wake)(void));
+/* Called once, at start: `wake` runs (any task, no lock held) after a
+ * command, a transition or an injected value is queued for the GUI, so the
+ * GUI task need not poll the queue (E5b). NULL disables it. */
+void roundie_ui_set_gui_wake(void (*wake)(void));
 /* Executor methods; pointers are validated/copied by ABI before entry. */
 bool roundie_ui_open(uint32_t generation, roundie_ui_event_sink_t sink);
 /* Version-1 requests arrive widened, with zero round fields. The caller gates

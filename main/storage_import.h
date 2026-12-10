@@ -8,8 +8,10 @@
  * PackageManager. The GUI task talks to it through a small mailbox and reads
  * a published copy of the status, so it never waits for storage work. */
 
-/* Worker, once per loop: handles the mailbox, steps the run, publishes status. */
-void roundie_storage_import_poll(int64_t now_us);
+/* Worker, once per loop: handles the mailbox, steps the run, publishes status.
+ * True while a run is active: the worker keeps stepping it (E5b). Requests
+ * from the GUI wake the worker. */
+bool roundie_storage_import_poll(int64_t now_us);
 
 /* GUI task. */
 void roundie_storage_import_request(void); /* run over Inbox once the firmware owns the volume */

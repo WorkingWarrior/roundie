@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <sys/select.h>
 #include <sys/time.h>
 #include <unistd.h>
 
@@ -21,9 +22,11 @@
 #include "esp_system.h"
 #include "esp_task_wdt.h"
 #include "esp_timer.h"
+#include "esp_vfs_eventfd.h"
 #include "nvs_flash.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
 #include "lvgl.h"
 #include "roundie_board.h"
 #include "time_protocol.h"
@@ -91,7 +94,26 @@ _Static_assert(ROUNDIE_BOARD_DISPLAY_ALIGN == 1, "the direct path sends LVGL are
 #endif
 _Static_assert((ROUNDIE_BOARD_CAPABILITIES & ROUNDIE_BOARD_CAP_ROUND_DISPLAY) != 0,
                "the launcher and round UI need a round panel");
-#define GUI_DELAY_MAX_MS 10U
+/* E5b: the GUI sleeps until a wake (an application UI command, transition or
+ * injected value, a launcher status change, a power change) or its next
+ * deadline: the next LVGL timer, at most GUI_POLL_MS. GUI_POLL_MS is the period
+ * of what has no wake: LVGL's touch read timer (LV_DEF_REFR_PERIOD), the BOOT
+ * key and the power policy (roundie_power_gui_poll), the face and storage
+ * screens and DMA completion. Event-mode touch and a BOOT interrupt would
+ * remove it; they are not part of E5b. */
+#define GUI_POLL_MS 33U
+/* A binary semaphore, not the GUI task's notification: that one is the LCD
+ * transfer completion (flush_done), which a wake must not satisfy. */
+static SemaphoreHandle_t gui_wake_semaphore;
+
+/* Any task (not an ISR), no lock held. */
+static void gui_wake(void)
+{
+    SemaphoreHandle_t semaphore = gui_wake_semaphore;
+    if (semaphore != NULL) {
+        (void)xSemaphoreGive(semaphore);
+    }
+}
 #define GUI_PRIORITY 3
 
 static const char *TAG = "roundie";
@@ -519,6 +541,75 @@ static void poll_time_commands(int serial_fd, sensor_state_t *shared,
 }
 #endif
 
+/* E5b: system_worker sleeps until a USB line arrives, a wake, or its next
+ * deadline: the 5 s sensor sample, or the heartbeat. The heartbeat bounds the
+ * sleep for what has no wake: its task watchdog (CONFIG_ESP_TASK_WDT_TIMEOUT_S),
+ * BootGuard's ticks and persistence sync, and the OTA claim release. While the
+ * boot check, an OTA transfer, a deferred Safe Mode restart or a power command
+ * or sleep is in progress it polls every SYSTEM_BUSY_MS, as before E5b. */
+#define SYSTEM_HEARTBEAT_MS 1000
+#define SYSTEM_BUSY_MS 10
+static int system_wake_fd = -1;
+
+#if CONFIG_ROUNDIE_POWER
+/* Any task, no lock held. Before the worker's eventfd exists it does nothing;
+ * the worker polls once at the top of its loop. Only the power manager wakes
+ * the worker; without it USB input and the deadlines remain. */
+static void system_worker_wake(void)
+{
+    if (system_wake_fd >= 0) {
+        uint64_t one = 1;
+        (void)write(system_wake_fd, &one, sizeof(one)); /* vfs-ok: eventfd */
+    }
+}
+#endif
+
+static void system_worker_wake_init(void)
+{
+    esp_vfs_eventfd_config_t config = ESP_VFS_EVENTD_CONFIG_DEFAULT();
+    config.max_fds = 1;
+    esp_err_t error = esp_vfs_eventfd_register(&config);
+    if (error == ESP_OK) {
+        system_wake_fd = eventfd(0, 0);
+    }
+    if (system_wake_fd < 0) {
+        /* Without it the worker keeps the 10 ms poll of before E5b. */
+        ESP_LOGE(TAG, "System worker wake: %s", esp_err_to_name(error == ESP_OK ? ESP_FAIL : error));
+        return;
+    }
+#if CONFIG_ROUNDIE_POWER
+    roundie_power_set_worker_wake(system_worker_wake);
+#endif
+}
+
+/* Blocks up to wait_ms for USB input (serial_fd, -1: none) or a wake. */
+static void system_worker_wait(int serial_fd, uint32_t wait_ms)
+{
+    if (system_wake_fd < 0) {
+        vTaskDelay(pdMS_TO_TICKS(SYSTEM_BUSY_MS));
+        return;
+    }
+    fd_set readable;
+    FD_ZERO(&readable);
+    FD_SET(system_wake_fd, &readable);
+    int highest = system_wake_fd;
+    if (serial_fd >= 0) {
+        FD_SET(serial_fd, &readable);
+        if (serial_fd > highest) {
+            highest = serial_fd;
+        }
+    }
+    struct timeval timeout = {
+        .tv_sec = (time_t)(wait_ms / 1000U),
+        .tv_usec = (suseconds_t)((wait_ms % 1000U) * 1000U),
+    };
+    int ready = select(highest + 1, &readable, NULL, NULL, &timeout);
+    if (ready > 0 && FD_ISSET(system_wake_fd, &readable)) {
+        uint64_t count;
+        (void)read(system_wake_fd, &count, sizeof(count)); /* vfs-ok: eventfd, resets it */
+    }
+}
+
 static void sensor_worker(void *argument)
 {
     sensor_state_t *shared = argument;
@@ -573,30 +664,45 @@ static void sensor_worker(void *argument)
     if (watchdog_error != ESP_OK) {
         ESP_LOGE(TAG, "System worker watchdog: %s", esp_err_to_name(watchdog_error));
     }
+    system_worker_wake_init();
     int64_t next_sample_us = esp_timer_get_time() + 5000000;
+    bool busy = true;
     for (;;) {
         if (watchdog_error == ESP_OK) {
             esp_task_wdt_reset();
         }
-        vTaskDelay(pdMS_TO_TICKS(10));
+        uint32_t wait_ms = SYSTEM_BUSY_MS;
+        int64_t until_sample_ms = (next_sample_us - esp_timer_get_time()) / 1000;
+        if (!busy) {
+            wait_ms = SYSTEM_HEARTBEAT_MS;
+            if (until_sample_ms < (int64_t)wait_ms) {
+                wait_ms = until_sample_ms > SYSTEM_BUSY_MS ? (uint32_t)until_sample_ms : SYSTEM_BUSY_MS;
+            }
+        }
+#if CONFIG_ROUNDIE_DEV_TIME_SYNC || CONFIG_ROUNDIE_RECOVERY_USB
+        system_worker_wait(serial_fd, wait_ms);
+#else
+        system_worker_wait(-1, wait_ms);
+#endif
         roundie_ota_poll(esp_timer_get_time());
         roundie_ota_status_t ota_health;
         roundie_ota_snapshot(&ota_health);
         if (ota_health.boot_checked && !ota_health.boot_passed && !roundie_recovery_active()) {
             roundie_boot_enter_safe(ROUNDIE_SAFE_GUI);
         }
+        busy = !ota_health.boot_checked || ota_health.phase != ROUNDIE_OTA_IDLE;
 #if CONFIG_ROUNDIE_APP_RUNTIME
         /* The OTA claim (OTA BEGIN) ends when the OTA manager is idle again. */
         if (roundie_storage_claim_ota_active() && ota_health.phase == ROUNDIE_OTA_IDLE) {
             roundie_storage_claim_ota_release();
         }
 #endif
-        roundie_recovery_poll(esp_timer_get_time());
+        busy = roundie_recovery_poll(esp_timer_get_time()) || busy;
 #if CONFIG_ROUNDIE_POWER
         /* May sleep this worker. io_worker owns the /storage writers and is
          * parked at a chunk boundary before sleep (bounded wait). Returns after
          * wake with the watchdog restarted. */
-        roundie_power_worker_poll(esp_timer_get_time());
+        busy = roundie_power_worker_poll(esp_timer_get_time()) || busy;
 #endif
 #if CONFIG_ROUNDIE_DEV_TIME_SYNC || CONFIG_ROUNDIE_RECOVERY_USB
         if (serial_fd >= 0) {
@@ -1638,6 +1744,18 @@ void app_main(void)
         ESP_LOGE(TAG, "GUI watchdog registration: %s", esp_err_to_name(error));
         headless_recovery();
     }
+    gui_wake_semaphore = xSemaphoreCreateBinary();
+    if (gui_wake_semaphore == NULL) {
+        ESP_LOGE(TAG, "GUI wake semaphore: no memory");
+        headless_recovery();
+    }
+    roundie_ui_set_gui_wake(gui_wake);
+#if CONFIG_ROUNDIE_APP_RUNTIME
+    roundie_launcher_set_gui_wake(gui_wake);
+#endif
+#if CONFIG_ROUNDIE_POWER
+    roundie_power_set_gui_wake(gui_wake);
+#endif
     portENTER_CRITICAL(&sensors.lock);
     sensors.board = board;
     sensors.rtc = initial_rtc;
@@ -1670,7 +1788,7 @@ void app_main(void)
                 esp_restart();
                 abort();
             }
-            vTaskDelay(pdMS_TO_TICKS(GUI_DELAY_MAX_MS));
+            (void)xSemaphoreTake(gui_wake_semaphore, pdMS_TO_TICKS(GUI_POLL_MS)); /* resume wakes it */
             expected_wake_us = 0;
             continue;
         }
@@ -1750,15 +1868,21 @@ void app_main(void)
         portEXIT_CRITICAL(&state.dma_lock);
         roundie_gui_record(iteration_at, pump_us, handler_us, wake_us, ui_before.pending,
             app_ui.pending, applied, &state.work, state.transfer_errors, dma_completions);
-        /* Always sleep at least one tick so idle tasks keep their watchdog. */
-        if (next_timer_ms > GUI_DELAY_MAX_MS) {
-            next_timer_ms = GUI_DELAY_MAX_MS;
+        if (next_timer_ms > GUI_POLL_MS) {
+            next_timer_ms = GUI_POLL_MS;
         }
         TickType_t delay_ticks = pdMS_TO_TICKS(next_timer_ms);
         if (delay_ticks == 0) {
             delay_ticks = 1;
         }
         expected_wake_us = esp_timer_get_time() + (int64_t)delay_ticks * portTICK_PERIOD_MS * 1000;
-        vTaskDelay(delay_ticks);
+        if (next_timer_ms == 0 || xSemaphoreTake(gui_wake_semaphore, 0) == pdTRUE) {
+            /* LVGL is due or work arrived during this pass: sleep one tick, as
+             * before E5b, so the GUI never runs back to back and idle tasks
+             * keep their watchdog. A wake given meanwhile stays pending. */
+            vTaskDelay(1);
+        } else {
+            (void)xSemaphoreTake(gui_wake_semaphore, delay_ticks);
+        }
     }
 }

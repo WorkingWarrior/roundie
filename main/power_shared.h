@@ -63,6 +63,12 @@ typedef struct {
     int64_t last_wake_us;     /* 0 before the first completed sleep */
     roundie_pm_t pm;                     /* M8-B state model and its diagnostics */
     roundie_power_inhibitors_t inhibitors;
+    /* Set once by the worker's owner: wakes the worker after a request (E5b).
+     * Read under lock, called after unlock; NULL until set. */
+    void (*worker_wake)(void);
+    /* The same for the GUI task: after the worker changed what the GUI acts on
+     * (phase, screen request, message, battery alert). */
+    void (*gui_wake)(void);
 } roundie_power_shared_t;
 
 extern roundie_power_shared_t roundie_power_shared;

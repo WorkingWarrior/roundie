@@ -90,6 +90,9 @@ typedef struct {
 void roundie_watchface_init(const roundie_watchface_store_platform_t *platform, bool fallback_only);
 /* Each worker iteration: GUI requests, transfer expiry. */
 void roundie_watchface_poll(int64_t now_us);
+/* Set once at start (E5b): `wake` is called, any task, no lock held, after a
+ * GUI request that roundie_watchface_poll() serves. */
+void roundie_watchface_set_wake(void (*wake)(void));
 /* Transfer (RF1 BEGIN/DATA/END/ABORT): staged in .transfer, validated at
  * finish. Nothing is installed or activated by a transfer. */
 esp_err_t roundie_watchface_begin(uint32_t session, size_t size, const uint8_t digest[32]);

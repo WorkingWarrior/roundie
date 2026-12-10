@@ -21,6 +21,7 @@
 #include "roundie_boot_guard.h"
 #include "roundie_bounded_io.h"
 #include "roundie_launcher.h"
+#include "roundie_watchface.h"
 #include "roundie_elf.h"
 #include "roundie_storage_io.h"
 #include "storage_import.h"
@@ -36,6 +37,14 @@ static const char *TAG = "io_worker";
 #define IO_WORKER_STACK 12288
 #define IO_WORKER_PRIORITY 1
 #define IO_QUEUE_LENGTH 2
+/* E5b: io_worker sleeps until a wake (a forwarded line, a storage job, an
+ * application log line, a lifecycle change, a launcher, face or import
+ * request, a park). The heartbeat bounds the sleep for what has no wake:
+ * its task watchdog (CONFIG_ESP_TASK_WDT_TIMEOUT_S), the 10 s expiry of an
+ * interrupted transfer (packages, faces, RE1) and a change of the admission
+ * policy. An active import is stepped every IO_IMPORT_STEP_MS. */
+#define IO_HEARTBEAT_MS 1000
+#define IO_IMPORT_STEP_MS 10
 
 static TaskHandle_t task;
 static QueueHandle_t queue;
@@ -69,9 +78,20 @@ static void watchdog_feed(void)
 }
 #endif
 
+void roundie_io_worker_wake(void)
+{
+    if (task != NULL) {
+        xTaskNotifyGive(task);
+    }
+}
+
 static bool queue_try_send(const roundie_io_line_t *item)
 {
-    return queue != NULL && xQueueSend(queue, item, 0) == pdTRUE;
+    if (queue == NULL || xQueueSend(queue, item, 0) != pdTRUE) {
+        return false;
+    }
+    roundie_io_worker_wake();
+    return true;
 }
 
 static void serial_write(const char *bytes, size_t length)
@@ -168,7 +188,8 @@ static void io_worker(void *argument)
     roundie_app_runtime_faces_init(boot_status.trial);
     roundie_launcher_set_home_face(!boot_status.trial);
     static roundie_io_line_t item;
-    bool storage_more = false;
+    bool more = false;
+    bool importing = false;
     for (;;) {
         if (watchdog_error == ESP_OK) {
             watchdog_feed();
@@ -176,20 +197,26 @@ static void io_worker(void *argument)
 #if CONFIG_ROUNDIE_DEV_ELF
         stall_point();
 #endif
-        /* Queued ABI 4 storage operations (section 12.12) and application log
-         * lines run back to back. */
-        TickType_t wait = storage_more ? 0 : pdMS_TO_TICKS(10);
-        bool received = xQueueReceive(queue, &item, wait) == pdTRUE;
+        /* Queued lines, ABI 4 storage operations (section 12.12) and
+         * application log lines run back to back. Otherwise the wait ends at
+         * a wake: the notification count keeps one given after the checks
+         * below, so none is lost. */
+        if (!more) {
+            TickType_t wait = pdMS_TO_TICKS(importing ? IO_IMPORT_STEP_MS : IO_HEARTBEAT_MS);
+            (void)ulTaskNotifyTake(pdTRUE, wait);
+        }
+        bool received = xQueueReceive(queue, &item, 0) == pdTRUE;
         park_point();
         roundie_storage_claim_io_enter();
         if (received) {
             execute(&item);
         }
         roundie_app_runtime_poll(esp_timer_get_time());
-        roundie_storage_import_poll(esp_timer_get_time());
+        importing = roundie_storage_import_poll(esp_timer_get_time());
         roundie_launcher_poll(roundie_app_runtime_allowed(), roundie_app_runtime_upload_busy());
-        storage_more = roundie_elf_storage4_poll();
-        storage_more = roundie_elf_log_poll() || storage_more;
+        more = roundie_elf_storage4_poll();
+        more = roundie_elf_log_poll() || more;
+        more = received || more; /* another line may be queued */
         roundie_storage_claim_io_leave();
     }
 }
@@ -213,6 +240,7 @@ bool roundie_io_worker_park(int64_t timeout_us)
     int64_t started = esp_timer_get_time();
     int64_t deadline = started + timeout_us;
     atomic_store(&park_requested, true);
+    roundie_io_worker_wake(); /* it parks at its next park point */
     while (!atomic_load(&parked)) {
         if (esp_timer_get_time() >= deadline) {
             roundie_io_worker_resume();
@@ -257,6 +285,9 @@ esp_err_t roundie_io_worker_start(void)
         return ESP_ERR_NO_MEM;
     }
     roundie_io_set_chunk_hook(park_point);
+    roundie_elf_set_worker_wake(roundie_io_worker_wake);
+    roundie_launcher_set_wake(roundie_io_worker_wake);
+    roundie_watchface_set_wake(roundie_io_worker_wake);
     if (xTaskCreate(io_worker, "io_worker", IO_WORKER_STACK, NULL, IO_WORKER_PRIORITY, &task) != pdPASS) {
         roundie_io_set_chunk_hook(NULL);
         vQueueDelete(queue);

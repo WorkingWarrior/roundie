@@ -229,12 +229,28 @@ void roundie_elf_status(roundie_elf_status_t *out)
     }
 }
 
+static void (*_Atomic worker_wake)(void);
+
+void roundie_elf_set_worker_wake(void (*wake)(void))
+{
+    atomic_store(&worker_wake, wake);
+}
+
+void roundie_elf_worker_wake(void)
+{
+    void (*wake)(void) = atomic_load(&worker_wake);
+    if (wake != NULL) {
+        wake();
+    }
+}
+
 static void state(roundie_elf_state_t next)
 {
     roundie_lock(&lock);
     status.state = next;
     snapshot = status;
     roundie_unlock(&lock);
+    roundie_elf_worker_wake(); /* the launcher observes transitions (E5b) */
 }
 
 bool roundie_elf_busy(void)
@@ -266,6 +282,7 @@ bool roundie_elf_prepare(void)
     status.state = ROUNDIE_ELF_LOADING;
     snapshot = status;
     roundie_unlock(&lock);
+    roundie_elf_worker_wake();
     return true;
 }
 
@@ -278,6 +295,7 @@ void roundie_elf_cancel_prepare(void)
         snapshot = status;
     }
     roundie_unlock(&lock);
+    roundie_elf_worker_wake();
 }
 
 void roundie_elf_set_allowed(bool value)
@@ -300,6 +318,8 @@ void roundie_elf_set_allowed(bool value)
 void roundie_elf_bind_executor(roundie_thread_t task)
 {
     executor = task;
+    /* An ABI 3 instance's UI error ends it; the executor does not poll it. */
+    roundie_ui_set_error_wake(roundie_elf_wake);
 }
 
 static bool owner(uint32_t instance)
@@ -455,6 +475,7 @@ static int32_t app_log(uint32_t instance, const char *text, uint32_t length)
     }
     status.api_calls++;
     (void)log_ring_put(&log_ring, instance, (uint8_t)REP_LOG_INFO, text, length);
+    roundie_elf_worker_wake();
     return 0;
 }
 
@@ -908,6 +929,7 @@ static int32_t core4_log(uint32_t instance, uint32_t level, const char *text, ui
     /* A full ring drops the line (counted, reported with the next one): the
      * call never waits for the console (section 11, "Blocking"). */
     (void)log_ring_put(&log_ring, instance, (uint8_t)level, text, length);
+    roundie_elf_worker_wake();
     return REP_OK;
 }
 
@@ -1892,6 +1914,71 @@ esp_err_t roundie_elf_post(uint32_t instance, uint32_t value)
     return post_event(instance, REP2_EVENT_USER, value, roundie_time_us());
 }
 
+/* Microseconds from now_us to due_us as a wait hint: SHORT once due. */
+static uint32_t hint_until(int64_t due_us, int64_t now_us)
+{
+    if (due_us <= now_us) {
+        return ROUNDIE_ELF_WAIT_SHORT_US;
+    }
+    int64_t remaining = due_us - now_us;
+    if (remaining >= (int64_t)ROUNDIE_ELF_WAIT_NONE) {
+        return ROUNDIE_ELF_WAIT_NONE - 1U;
+    }
+    return (uint32_t)remaining;
+}
+
+/* E5b: the wait hint after a step has done its work, from the instance's
+ * state and its real deadlines (manager_private.h). Every source of work
+ * without a deadline here wakes the executor itself: a post, a completion,
+ * a hold release, a control request, admission, a submitted image, a UI
+ * error (roundie_ui_set_error_wake). */
+static uint32_t wait_hint(int64_t now_us)
+{
+    switch (status.state) {
+    case ROUNDIE_ELF_STOPPING:
+        /* ui-teardown-pending: the GUI task finishes the transition and
+         * reports it to no one; checked again at the next tick. */
+        return ROUNDIE_ELF_WAIT_IDLE_US;
+    case ROUNDIE_ELF_UNLOADING:
+        if (ack_deadline_us != 0) {
+            /* T_ack: a release wakes the executor, the timeout does not. */
+            return hint_until(ack_deadline_us, now_us);
+        }
+        return ROUNDIE_ELF_WAIT_IDLE_US; /* ui-retirement-pending, as above */
+    case ROUNDIE_ELF_RUNNING:
+        break;
+    default:
+        /* UNLOADED, READY, SUSPENDED, STOPPED, UNLOAD_BLOCKED (the last
+         * release wakes): only a wake brings work. */
+        return ROUNDIE_ELF_WAIT_NONE;
+    }
+    if (status.abi_version == REP4_ABI) {
+        return ROUNDIE_ELF_WAIT_SHORT_US; /* step4() computes the exact hint */
+    }
+    if (status.abi_version < 2) {
+        return ROUNDIE_ELF_WAIT_NONE;
+    }
+    roundie_lock(&lock);
+    bool ready = mailbox.admitting && mailbox.count != 0;
+    roundie_unlock(&lock);
+    if (ready) {
+        /* Events left after one delivery; their posts may have woken the
+         * executor only once. */
+        return ROUNDIE_ELF_WAIT_SHORT_US;
+    }
+    uint32_t hint = ROUNDIE_ELF_WAIT_NONE;
+    if (status.timer_handle != 0) {
+        hint = hint_until(timer_due_us, now_us);
+    }
+    if (clock_app && clock_source != NULL) {
+        uint32_t clock = hint_until(clock_check_us, now_us);
+        if (clock < hint) {
+            hint = clock;
+        }
+    }
+    return hint;
+}
+
 /* Section 9.4: ABI 4 events are delivered in batches. A batch ends when
  * nothing is ready, a control request or shutdown is pending, the instance
  * left RUNNING, or CONFIG_ROUNDIE_REP4_BATCH_US elapsed; the executor then
@@ -1916,8 +2003,11 @@ static uint32_t step4(int64_t now_us)
             return ROUNDIE_ELF_WAIT_SHORT_US; /* the request woke the executor already */
         }
         if (!dispatch) {
-            return until < ROUNDIE_ELF_WAIT_IDLE_US ? (until == 0 ? ROUNDIE_ELF_WAIT_SHORT_US : until) :
-                ROUNDIE_ELF_WAIT_IDLE_US;
+            /* E5b: the next core timer, or none: no tick polling. */
+            if (until == UINT32_MAX) {
+                return ROUNDIE_ELF_WAIT_NONE;
+            }
+            return until == 0 ? ROUNDIE_ELF_WAIT_SHORT_US : until;
         }
         rep_context_v4_t context = {REP4_ABI, sizeof(context), status.instance, 0};
         int64_t started = roundie_time_us();
@@ -1944,11 +2034,11 @@ static uint32_t step4(int64_t now_us)
             status.app_result = result;
             snprintf(status.error, sizeof(status.error), "callback-event");
             unload();
-            return ROUNDIE_ELF_WAIT_IDLE_US;
+            return wait_hint(roundie_time_us());
         }
         state(status.state);
         if (status.state != ROUNDIE_ELF_RUNNING) {
-            return ROUNDIE_ELF_WAIT_IDLE_US;
+            return wait_hint(roundie_time_us());
         }
         now_us = roundie_time_us();
         if (now_us - batch_started >= CONFIG_ROUNDIE_REP4_BATCH_US) {
@@ -2043,10 +2133,10 @@ uint32_t roundie_elf_step(int64_t now_us)
         mailbox.admitting = atomic_load(&allowed) && status.state == ROUNDIE_ELF_RUNNING;
         roundie_unlock(&lock);
         state(status.state);
-        return ROUNDIE_ELF_WAIT_IDLE_US;
+        return wait_hint(roundie_time_us());
     }
     if (status.state != ROUNDIE_ELF_RUNNING || status.abi_version < 2 || shutdown) {
-        return ROUNDIE_ELF_WAIT_IDLE_US;
+        return wait_hint(now_us);
     }
     if (status.abi_version == REP4_ABI) {
         return step4(now_us);
@@ -2079,7 +2169,7 @@ uint32_t roundie_elf_step(int64_t now_us)
             budget.rejected++;
             budget_boot.rejected++;
             roundie_unlock(&lock);
-            return ROUNDIE_ELF_WAIT_IDLE_US;
+            return wait_hint(now_us);
         }
 #if CONFIG_ROUNDIE_DEV_PACKAGES
         uint32_t delay_ms = atomic_load(&debug_delivery_delay_ms);
@@ -2121,7 +2211,7 @@ uint32_t roundie_elf_step(int64_t now_us)
             state(status.state);
         }
     }
-    return ROUNDIE_ELF_WAIT_IDLE_US;
+    return wait_hint(roundie_time_us());
 }
 
 bool roundie_elf_execute(const uint8_t *bytes, size_t size)

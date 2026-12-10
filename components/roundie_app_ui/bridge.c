@@ -1,4 +1,5 @@
 #include "ui_private.h"
+#include <stdatomic.h>
 #include <string.h>
 #include "roundie_platform.h"
 
@@ -6,6 +7,8 @@ static roundie_lock_t lock = ROUNDIE_LOCK_INITIALIZER;
 static roundie_thread_t gui;
 static roundie_ui_status_t status;
 static roundie_ui_event_sink_t event_sink;
+static void (*error_wake)(void); /* roundie_ui_set_error_wake() */
+static void (*_Atomic gui_wake)(void); /* roundie_ui_set_gui_wake() */
 static uint32_t handle_serial;
 /* Shadow state (REP section 12.6) lives here, in GUI order: committed changes
  * when the GUI applies a request or reports input; requested at acceptance. */
@@ -272,6 +275,26 @@ static bool enqueue(roundie_ui_command_t *command)
     return true;
 }
 
+void roundie_ui_set_gui_wake(void (*wake)(void))
+{
+    atomic_store(&gui_wake, wake);
+}
+
+static void wake_gui(void)
+{
+    void (*wake)(void) = atomic_load(&gui_wake);
+    if (wake != NULL) {
+        wake();
+    }
+}
+
+void roundie_ui_set_error_wake(void (*wake)(void))
+{
+    roundie_lock(&lock);
+    error_wake = wake;
+    roundie_unlock(&lock);
+}
+
 bool roundie_ui_open(uint32_t generation, roundie_ui_event_sink_t sink)
 {
     roundie_lock(&lock);
@@ -377,6 +400,7 @@ uint32_t roundie_ui_create(uint32_t generation, const rep_ui_widget_v2_t *reques
     }
     maximum(&status.enqueue_max_us, (uint32_t)(roundie_time_us() - started));
     roundie_unlock(&lock);
+    wake_gui(); /* the GUI picks the work up now (E5b) */
     return result;
 }
 
@@ -445,6 +469,7 @@ int32_t roundie_ui_update(uint32_t generation, const rep_ui_update_t *update)
     }
     maximum(&status.enqueue_max_us, (uint32_t)(roundie_time_us() - started));
     roundie_unlock(&lock);
+    wake_gui(); /* the GUI picks the work up now (E5b) */
     return valid ? 0 : -1;
 }
 
@@ -471,6 +496,7 @@ int32_t roundie_ui_destroy(uint32_t generation, uint32_t view)
         reject(refusal == ROUNDIE_UI_REJECT_NONE ? ROUNDIE_UI_REJECT_REQUEST : refusal);
     }
     roundie_unlock(&lock);
+    wake_gui(); /* the GUI picks the work up now (E5b) */
     return valid ? 0 : -1;
 }
 
@@ -499,6 +525,7 @@ bool roundie_ui_transition(uint32_t generation, roundie_ui_transition_t operatio
         closed = true;
     }
     roundie_unlock(&lock);
+    wake_gui(); /* the GUI picks the work up now (E5b) */
     int64_t deadline = roundie_time_us() + 1000000;
     do {
         roundie_lock(&lock);
@@ -697,6 +724,7 @@ bool roundie_ui_inject_value(uint32_t generation, uint32_t widget, int32_t value
         status.input_rejected++;
     }
     roundie_unlock(&lock);
+    wake_gui(); /* the GUI picks the work up now (E5b) */
     return valid;
 }
 
@@ -823,6 +851,7 @@ void roundie_ui_gui_pump(void)
         uint32_t pool_before;
         uint32_t pool_free;
         uint32_t objects;
+        void (*raised)(void) = NULL;
         roundie_ui_render_metrics(&pool_before, &pool_free, &objects);
         roundie_lock(&lock);
         status.pool_before = pool_before;
@@ -866,6 +895,9 @@ void roundie_ui_gui_pump(void)
                 status.text_hash = hash;
             }
         } else {
+            if (status.error == 0) {
+                raised = error_wake;
+            }
             status.failed++;
             status.error = -1;
             status.admitting = false;
@@ -875,6 +907,9 @@ void roundie_ui_gui_pump(void)
         status.lvgl_bytes = bytes;
         maximum(&status.lvgl_peak, bytes);
         roundie_unlock(&lock);
+        if (raised != NULL) {
+            raised(); /* outside the lock: the owner's wake may take its own */
+        }
     }
 }
 

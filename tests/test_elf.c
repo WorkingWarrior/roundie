@@ -268,6 +268,8 @@ bool roundie_audio_release_owner(uint32_t owner, uint32_t timeout_ms)
 #ifndef ROUNDIE_UI_INTEGRATION
 void roundie_ui_status(roundie_ui_status_t *out) { memset(out, 0, sizeof(*out)); }
 void roundie_ui_close_admission(uint32_t generation) { (void)generation; }
+static void (*ui_error_wake)(void); /* registered by the manager (E5b) */
+void roundie_ui_set_error_wake(void (*wake)(void)) { ui_error_wake = wake; }
 bool roundie_ui_open(uint32_t generation, roundie_ui_event_sink_t sink)
 { (void)generation; (void)sink; return false; }
 bool roundie_ui_transition(uint32_t generation, roundie_ui_transition_t operation)
@@ -625,14 +627,25 @@ static void storage_track(rep_handle_t handle)
     storage_count++;
 }
 
-/* Writes "<prefix><n>" with length bytes of image memory. */
+/* io_worker's wake (E5b): counts roundie_elf_worker_wake() calls. */
+static unsigned worker_wakes;
+
+static void count_worker_wake(void)
+{
+    worker_wakes++;
+}
+
+/* Writes "<prefix><n>" with length bytes of image memory. An accepted
+ * operation wakes io_worker, which no longer polls for it (E5b). */
 static int32_t storage_write_numbered(uint32_t id, char prefix, uint32_t n, uint32_t length)
 {
     char name[8];
     snprintf(name, sizeof(name), "%c%u", prefix, (unsigned)n);
     rep_handle_t handle = 0;
+    unsigned wakes = worker_wakes;
     int32_t result = storage_app->write(id, name, abi4_data.storage_data, length, &handle);
     if (result == REP_OK) {
+        assert(worker_wakes > wakes);
         storage_track(handle);
     }
     return result;
@@ -2148,8 +2161,12 @@ bool roundie_elf_stack_recheck(uint32_t *lost)
     *lost = fail_recheck ? 0x01U : 0x00U;
     return !fail_recheck;
 }
-int esp_task_wdt_add(void *task) { (void)task; return 0; }
-int esp_task_wdt_delete(void *task) { (void)task; return 0; }
+static unsigned wdt_adds;
+static unsigned wdt_deletes;
+static unsigned wdt_resets;
+int esp_task_wdt_add(void *task) { (void)task; wdt_adds++; return 0; }
+int esp_task_wdt_delete(void *task) { (void)task; wdt_deletes++; return 0; }
+int esp_task_wdt_reset(void) { wdt_resets++; return 0; }
 
 static unsigned char fixture[ROUNDIE_ELF_MAX_FILE];
 static size_t fixture_size;
@@ -2176,6 +2193,8 @@ static void wait_tests(void)
         {ROUNDIE_ELF_WAIT_IDLE_US - 1U, true, 1U},
         {ROUNDIE_ELF_WAIT_IDLE_US, false, 1U},
         {25000U, false, 3U},
+        {ROUNDIE_ELF_WAIT_NONE - 1U, false, (TickType_t)((ROUNDIE_ELF_WAIT_NONE - 2U) / 10000U + 1U)},
+        {ROUNDIE_ELF_WAIT_NONE, false, portMAX_DELAY}, /* E5b: until a wake */
     };
     for (size_t i = 0; i < sizeof(waits) / sizeof(waits[0]); i++) {
         wait_timer = &wait_timer_fake;
@@ -2220,6 +2239,8 @@ static void executor_once(bool arm_fails)
     executor_receives = 0;
     executor_running = true;
     unsigned takes = wake_takes;
+    unsigned adds = wdt_adds;
+    unsigned deletes = wdt_deletes;
     if (atomic_load(&wake) == NULL) {
         atomic_store(&wake, xSemaphoreCreateBinary()); /* submit() creates it */
     }
@@ -2230,8 +2251,11 @@ static void executor_once(bool arm_fails)
     fail_arm = false;
     assert(executor_receives == 2U);
     /* Section 9.4: each pass waits on the wake signal before polling the
-     * request queue; the idle hint is one 10 ms tick. */
-    assert(wake_takes == takes + 2U && wake_last_ticks == 1U);
+     * request queue. E5b: with nothing loaded the wait has no timeout. */
+    assert(wake_takes == takes + 2U && wake_last_ticks == portMAX_DELAY);
+    /* P6: subscribed for the request, unsubscribed before the wait with no
+     * deadline that follows it. */
+    assert(wdt_adds == adds + (arm_fails ? 0U : 1U) && wdt_deletes == wdt_adds - adds + deletes && !watched);
     assert(atomic_load(&guard_state) == (arm_fails ? GUARD_FAILED : GUARD_ARMED));
     if (arm_fails) {
         assert(load_count == loads);
@@ -2405,6 +2429,53 @@ static void clock_leak_tests(void)
     control_step(ROUNDIE_ELF_STOP);
     control_step(ROUNDIE_ELF_UNLOAD);
     assert(status.state == ROUNDIE_ELF_UNLOADED && live_bytes == 0 && allocations_live == 0);
+}
+
+/* E5b: after a step, the executor's wait hint is the instance's next real
+ * deadline, short while events are left, and none (wait for a wake) when
+ * nothing is due: suspended, unloaded. A UI error wakes the executor. */
+static void wait_hint_tests(void)
+{
+    runtime_mode = 0;
+    memset(runtime_callbacks, 0, sizeof(runtime_callbacks));
+    int64_t saved_step = mock_step;
+    mock_step = 0;
+    roundie_elf_set_allowed(true);
+    assert(roundie_elf_prepare());
+    assert(roundie_elf_execute(fixture, fixture_size));
+    assert(status.state == ROUNDIE_ELF_RUNNING && status.timer_handle != 0);
+    int64_t now = esp_timer_get_time();
+    uint32_t hint = roundie_elf_step(now);
+    assert(timer_due_us > now && hint == (uint32_t)(timer_due_us - now) && hint <= 250000U);
+    /* Two posts, one delivery per step: the second must not wait for the
+     * timer, whose deadline is later. */
+    assert(roundie_elf_post(status.instance, 1) == ESP_OK);
+    assert(roundie_elf_post(status.instance, 2) == ESP_OK);
+    assert(roundie_elf_step(now) == ROUNDIE_ELF_WAIT_SHORT_US);
+    assert(roundie_elf_step(now) == hint && mailbox.count == 0);
+    /* Due: delivered at once, then the next period is the hint. */
+    mock_clock = timer_due_us;
+    assert(roundie_elf_step(mock_clock) == 250000U);
+    /* The clock check of a clock application is a deadline too. */
+    clock_app = true;
+    clock_check_us = mock_clock + 1000;
+    roundie_elf_set_clock_source(clock_now);
+    assert(roundie_elf_step(mock_clock) == 1000U); /* earlier than the timer */
+    clock_app = false;
+    roundie_elf_set_clock_source(NULL);
+#ifndef ROUNDIE_UI_INTEGRATION
+    assert(ui_error_wake == roundie_elf_wake);
+    unsigned gives = wake_gives;
+    ui_error_wake();
+    assert(wake_gives == gives + 1U);
+#endif
+    control_step(ROUNDIE_ELF_SUSPEND);
+    assert(status.state == ROUNDIE_ELF_SUSPENDED && roundie_elf_step(mock_clock) == ROUNDIE_ELF_WAIT_NONE);
+    control_step(ROUNDIE_ELF_STOP);
+    control_step(ROUNDIE_ELF_UNLOAD);
+    assert(status.state == ROUNDIE_ELF_UNLOADED && roundie_elf_step(mock_clock) == ROUNDIE_ELF_WAIT_NONE);
+    assert(live_bytes == 0 && allocations_live == 0);
+    mock_step = saved_step;
 }
 
 static roundie_elf_budget_t budget_now(void)
@@ -2815,6 +2886,7 @@ static void runtime_tests(const char *path)
     assert(fclose(source) == 0);
     assert(roundie_elf_submit(fixture, fixture_size) == ESP_ERR_INVALID_ARG);
     clock_leak_tests();
+    wait_hint_tests();
     budget_tests();
     crash_tests();
     for (runtime_mode = 0; runtime_mode <= 11; runtime_mode++) {
@@ -3144,9 +3216,9 @@ static void abi4_operation_tests(void)
         abi4_work(abi4_data.tokens[i], 0);
     }
     assert(wake_gives == gives + ABI4_OPS);
-    assert(roundie_elf_step(esp_timer_get_time()) == ROUNDIE_ELF_WAIT_IDLE_US);
+    assert(roundie_elf_step(esp_timer_get_time()) == ROUNDIE_ELF_WAIT_NONE);
     assert(abi4_calls[2] == ABI4_OPS && status.batches_cut == 0); /* one step, one batch */
-    assert(roundie_elf_step(esp_timer_get_time()) == ROUNDIE_ELF_WAIT_IDLE_US);
+    assert(roundie_elf_step(esp_timer_get_time()) == ROUNDIE_ELF_WAIT_NONE);
     gives = wake_gives;
     control_step(ROUNDIE_ELF_UNLOAD);
     assert(wake_gives == gives + 1U);
@@ -4570,6 +4642,7 @@ int main(int argc, char **argv)
     roundie_elf_motion4_configure(&motion); /* once only */
     roundie_elf_audio4_configure();
     roundie_elf_audio_in4_configure();
+    roundie_elf_set_worker_wake(count_worker_wake);
     assert(!roundie_elf_prepare()); /* Default denied: Safe Mode/pending boot. */
     roundie_elf_set_allowed(true);
     roundie_elf_bind_executor((void *)1);

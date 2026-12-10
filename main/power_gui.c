@@ -168,7 +168,11 @@ static bool request_sleep(void)
         roundie_power_shared.sleep_limit_s = CONFIG_ROUNDIE_POWER_SLEEP_SAFETY_SECONDS;
         accepted = true;
     }
+    void (*wake)(void) = roundie_power_shared.worker_wake;
     roundie_unlock(&roundie_power_shared.lock);
+    if (accepted && wake != NULL) {
+        wake();
+    }
     return accepted;
 }
 
@@ -210,7 +214,11 @@ static void menu_clicked(lv_event_t *event)
                 item == ITEM_STORAGE ? COMMAND_STORAGE : COMMAND_SAFE_MODE;
             accepted = true;
         }
+        void (*wake)(void) = roundie_power_shared.worker_wake;
         roundie_unlock(&roundie_power_shared.lock);
+        if (accepted && wake != NULL) {
+            wake();
+        }
     }
     lv_label_set_text(menu_title, accepted ? "Proszę czekać..." : "Zajęty");
 }

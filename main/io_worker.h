@@ -15,6 +15,11 @@
  * does nothing. */
 esp_err_t roundie_io_worker_start(void);
 
+/* Any task (not an ISR), no lock held: io_worker has work (E5b). It sleeps
+ * until a wake, its watchdog heartbeat or, while an import runs, the next
+ * import step. Before io_worker starts it does nothing. */
+void roundie_io_worker_wake(void);
+
 /* system_worker: hand a line over without waiting; a full queue answers BUSY. */
 void roundie_io_worker_forward(const char *line, bool discard);
 

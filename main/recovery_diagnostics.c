@@ -152,7 +152,7 @@ bool roundie_recovery_confirmation_allowed(int ota_state)
         status.reason == ROUNDIE_SAFE_STORAGE;
 }
 
-void roundie_recovery_poll(int64_t now_us)
+bool roundie_recovery_poll(int64_t now_us)
 {
 #if CONFIG_ROUNDIE_APP_RUNTIME
     if (deferred_safe_restart && !roundie_app_runtime_busy()) {
@@ -164,7 +164,7 @@ void roundie_recovery_poll(int64_t now_us)
         } else {
             ESP_LOGE("recovery", "Deferred Safe Mode persistence failed; restart refused");
         }
-        return;
+        return false;
     }
     if (deferred_safe_restart && now_us >= deferred_safe_deadline_us) {
         /* io_worker did not confirm the teardown in time (blocked or starved):
@@ -178,7 +178,7 @@ void roundie_recovery_poll(int64_t now_us)
         roundie_boot_planned_restart();
         (void)roundie_io_worker_park(ROUNDIE_IO_PARK_TIMEOUT_US);
         esp_restart();
-        return;
+        return false;
     }
 #endif
     roundie_ota_status_t ota;
@@ -195,6 +195,11 @@ void roundie_recovery_poll(int64_t now_us)
     }
 #else
     roundie_boot_persistence_sync();
+#endif
+#if CONFIG_ROUNDIE_APP_RUNTIME
+    return deferred_safe_restart;
+#else
+    return false;
 #endif
 }
 

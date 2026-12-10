@@ -11,13 +11,24 @@ bool roundie_elf_execute(const uint8_t *bytes, size_t size);
 /* Wait hints returned by roundie_elf_step(), in microseconds. 0: a batch
  * used its whole budget with events still ready; the executor yields for at
  * least one tick before the next step. Otherwise the executor may sleep up to
- * the hint, and wakes earlier when roundie_elf_wake() is called. */
+ * the hint, and wakes earlier when roundie_elf_wake() is called.
+ *
+ * E5b (docs/performance-tracing.md, idle discipline): a hint is the next real
+ * deadline (a timer, the clock check, T_ack). WAIT_NONE means none: the
+ * executor sleeps until a wake, so every producer of work for it must call
+ * roundie_elf_wake() after making that work visible. WAIT_IDLE remains only
+ * for progress no wake reports: a UI transition or retirement the GUI task
+ * has not finished, while the instance is STOPPING or UNLOADING. */
 #define ROUNDIE_ELF_WAIT_SHORT_US 1U
 #define ROUNDIE_ELF_WAIT_IDLE_US 10000U
+#define ROUNDIE_ELF_WAIT_NONE UINT32_MAX
 uint32_t roundie_elf_step(int64_t now_us);
 /* Implemented by the executor; any task, never blocks. Called after an event,
  * completion, hold release or control request is posted (section 9.4). */
 void roundie_elf_wake(void);
+/* Calls the worker wake set by roundie_elf_set_worker_wake(), if any. Any
+ * task, no lock held. */
+void roundie_elf_worker_wake(void);
 /* ABI 4 storage service v1 (storage4.c): its table and its job slots, each
  * one admitted operation from submission until its result is released. */
 #define ROUNDIE_ELF_STORAGE4_JOBS 4U

@@ -24,8 +24,10 @@ bool roundie_power_gui_poll(int64_t now_us, bool dma_idle, bool keep_display);
 void roundie_power_gui_screen_off(void);
 bool roundie_power_gui_sleep(void);
 
-/* Existing system worker loop. */
-void roundie_power_worker_poll(int64_t now_us);
+/* Existing system worker loop. True while a command or a sleep is in
+ * progress: the worker polls again soon (E5b); otherwise a new request wakes
+ * it through roundie_power_shared.worker_wake. */
+bool roundie_power_worker_poll(int64_t now_us);
 #if CONFIG_ROUNDIE_POWER
 /* System worker: a diagnostics-owned inhibitor its holder renews. Releases
  * *handle (0 = none), then for seconds 1..600 acquires kinds, in one step
@@ -36,6 +38,11 @@ bool roundie_power_diagnostics_hold(uint32_t *handle, uint32_t kinds, uint32_t s
  * or command is pending. Returns whether the request was accepted (the
  * worker may still refuse it at admission). */
 bool roundie_power_request_timed_sleep(uint32_t limit_s);
+/* Once, by the system worker before its loop: how a sleep request or a menu
+ * command wakes it (E5b). */
+void roundie_power_set_worker_wake(void (*wake)(void));
+/* Once, by the GUI task before its loop: how the worker wakes it (E5b). */
+void roundie_power_set_gui_wake(void (*wake)(void));
 /* System worker: show a battery alert (roundie_gauge_alert_t; 0 removes it).
  * A non-zero alert also turns the screen on. */
 void roundie_power_battery_alert(uint8_t alert);

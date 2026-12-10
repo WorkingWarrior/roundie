@@ -180,6 +180,7 @@ static int32_t submit(uint32_t instance, job_kind_t kind, const char *name, uint
         free(copy);
         return result;
     }
+    roundie_elf_worker_wake(); /* io_worker runs the job (E5b) */
     *out_operation = handle;
     return REP_OK;
 }

@@ -86,8 +86,9 @@ void roundie_elf_wake(void)
 /* Ticks to wait for a hint from roundie_elf_step(), rounded up. */
 static TickType_t wait_ticks(uint32_t wait_us)
 {
-    const uint32_t tick_us = portTICK_PERIOD_MS * 1000U;
-    return (TickType_t)((wait_us + tick_us - 1U) / tick_us);
+    const uint64_t tick_us = portTICK_PERIOD_MS * 1000U;
+    /* 64-bit: a deadline hint may come close to UINT32_MAX (E5b). */
+    return (TickType_t)(((uint64_t)wait_us + tick_us - 1U) / tick_us);
 }
 
 static void wait_expired(void *unused)
@@ -117,6 +118,12 @@ static void wait_expired(void *unused)
 static void wait_for(uint32_t wait_us, bool loaded)
 {
     SemaphoreHandle_t signal = atomic_load(&wake);
+    if (wait_us == ROUNDIE_ELF_WAIT_NONE) {
+        /* E5b: no deadline; the binary semaphore keeps a wake given before
+         * this take, so none is lost between the check and the wait. */
+        (void)xSemaphoreTake(signal, portMAX_DELAY);
+        return;
+    }
     bool deadline = loaded && wait_us > ROUNDIE_ELF_WAIT_SHORT_US && wait_us < ROUNDIE_ELF_WAIT_IDLE_US;
     if (deadline && wait_timer != NULL && esp_timer_start_once(wait_timer, wait_us) == ESP_OK) {
         (void)xSemaphoreTake(signal, portMAX_DELAY);
@@ -148,6 +155,35 @@ typedef struct {
     uint32_t late;
 } loop_stats_t;
 
+/* Task watchdog subscription of the executor (E5b, P6). Subscribing and
+ * unsubscribing around every step cost 11.2 + 7.0 us (esp_task_wdt_add
+ * allocates an entry, delete frees it; 1.85B, 0.3.168, mean of 1000), a reset
+ * 2.3 us. The executor therefore stays subscribed from the first step or
+ * execute() on, resets the watchdog before each, and unsubscribes only before
+ * a wait with no deadline or longer than WATCH_KEEP_US. Guarantee kept: every
+ * native call (execute and every step) runs subscribed, from a fresh reset;
+ * a waiting executor is never what trips the watchdog. */
+#define WATCH_KEEP_US ((uint32_t)CONFIG_ESP_TASK_WDT_TIMEOUT_S * 1000000U / 4U)
+static bool watched;
+
+static bool watch_begin(void)
+{
+    if (watched) {
+        (void)esp_task_wdt_reset();
+        return true;
+    }
+    watched = esp_task_wdt_add(NULL) == ESP_OK;
+    return watched;
+}
+
+static void watch_end(void)
+{
+    if (watched) {
+        (void)esp_task_wdt_delete(NULL);
+        watched = false;
+    }
+}
+
 static void execute(void *unused)
 {
     (void)unused;
@@ -160,11 +196,14 @@ static void execute(void *unused)
         ESP_LOGE("elf", "Executor stack guard unavailable; native applications are disabled");
     }
     uint8_t *retained = NULL;
-    uint32_t wait_us = ROUNDIE_ELF_WAIT_IDLE_US;
+    uint32_t wait_us = ROUNDIE_ELF_WAIT_NONE; /* submit() wakes after queueing */
     bool stepped_last = false; /* the hint came from roundie_elf_step() */
     loop_stats_t stats = {0};
     const int64_t tick_us = (int64_t)portTICK_PERIOD_MS * 1000;
     for (;;) {
+        if (wait_us == ROUNDIE_ELF_WAIT_NONE || wait_us > WATCH_KEEP_US) {
+            watch_end();
+        }
         if (wait_us == 0) {
             /* A batch used its budget: lower priorities run for a tick. A
              * semaphore wait could end early on a post, so this stays a
@@ -185,16 +224,17 @@ static void execute(void *unused)
         } else {
             wait_for(wait_us, stepped_last);
         }
-        wait_us = ROUNDIE_ELF_WAIT_IDLE_US;
+        /* Without a step below (nothing loaded, no control pending, or a
+         * frozen instance), only a wake brings work. */
+        wait_us = ROUNDIE_ELF_WAIT_NONE;
         stepped_last = false;
         request_t request;
         if (xQueueReceive(requests, &request, 0) == pdTRUE) {
             /* Idle task is unsubscribed. A non-returning native callback trips
              * the configured system watchdog; never delete/unload it forcibly. */
             guarded = guard_current(guarded);
-            if (guarded && esp_task_wdt_add(NULL) == ESP_OK) {
+            if (guarded && watch_begin()) {
                 roundie_elf_execute(request.bytes, request.size);
-                esp_task_wdt_delete(NULL);
             } else {
                 roundie_elf_cancel_prepare();
             }
@@ -211,7 +251,7 @@ static void execute(void *unused)
             continue;
         }
         if ((current.state != ROUNDIE_ELF_UNLOADED ||
-             current.control_submitted != current.control_completed) && esp_task_wdt_add(NULL) == ESP_OK) {
+             current.control_submitted != current.control_completed) && watch_begin()) {
             int64_t stepped = esp_timer_get_time();
             ROUNDIE_TRACE_BEGIN(ROUNDIE_TRACE_STEP);
             wait_us = roundie_elf_step(stepped);
@@ -224,7 +264,6 @@ static void execute(void *unused)
                 stats.full_steps++;
                 stats.full_us += stepped;
             }
-            esp_task_wdt_delete(NULL);
         }
         roundie_elf_status(&current);
         if (current.state == ROUNDIE_ELF_UNLOADED && retained != NULL) {
@@ -247,6 +286,7 @@ static void execute(void *unused)
             heap_caps_free(retained);
             retained = NULL;
             atomic_store(&input_owned, false);
+            roundie_elf_worker_wake(); /* roundie_elf_busy() is now false (E5b) */
         }
     }
 }

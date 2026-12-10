@@ -96,7 +96,7 @@ static bool receive(request_t *request, uint32_t wait_us)
 {
     struct timespec deadline;
     clock_gettime(CLOCK_REALTIME, &deadline);
-    deadline.tv_nsec += (long)wait_us * 1000L;
+    deadline.tv_nsec += wait_us == ROUNDIE_ELF_WAIT_NONE ? 0L : (long)wait_us * 1000L;
     while (deadline.tv_nsec >= 1000 * 1000 * 1000) {
         deadline.tv_sec++;
         deadline.tv_nsec -= 1000 * 1000 * 1000;
@@ -106,7 +106,9 @@ static bool receive(request_t *request, uint32_t wait_us)
     }
     pthread_mutex_lock(&mutex);
     while (!pending_valid && !kicked && wait_us != 0) {
-        if (pthread_cond_timedwait(&arrived, &mutex, &deadline) != 0) {
+        if (wait_us == ROUNDIE_ELF_WAIT_NONE) {
+            pthread_cond_wait(&arrived, &mutex); /* no deadline (E5b) */
+        } else if (pthread_cond_timedwait(&arrived, &mutex, &deadline) != 0) {
             break;
         }
     }
@@ -129,11 +131,11 @@ static void *execute(void *unused)
     install_fault_stack(); /* lives as long as this thread, which never ends */
     roundie_elf_bind_executor(roundie_thread_self());
     uint8_t *retained = NULL;
-    uint32_t wait_us = ROUNDIE_ELF_WAIT_IDLE_US;
+    uint32_t wait_us = ROUNDIE_ELF_WAIT_NONE;
     for (;;) {
         request_t request;
         bool received = receive(&request, wait_us);
-        wait_us = ROUNDIE_ELF_WAIT_IDLE_US;
+        wait_us = ROUNDIE_ELF_WAIT_NONE;
         if (received) {
             roundie_elf_execute(request.bytes, request.size);
             atomic_store(&busy_since_us, 0);
@@ -153,6 +155,7 @@ static void *execute(void *unused)
             free(retained);
             retained = NULL;
             atomic_store(&input_owned, false);
+            roundie_elf_worker_wake();
         }
     }
     return NULL;

@@ -1,4 +1,5 @@
 #include "storage_import.h"
+#include "io_worker.h"
 #include <string.h>
 #include "sdkconfig.h"
 #if CONFIG_ROUNDIE_USB_STORAGE
@@ -200,16 +201,19 @@ static const roundie_import_ops_t operations = {
 void roundie_storage_import_request(void)
 {
     atomic_store(&request_flag, true);
+    roundie_io_worker_wake();
 }
 
 void roundie_storage_import_cancel(void)
 {
     atomic_store(&cancel_flag, true);
+    roundie_io_worker_wake();
 }
 
 void roundie_storage_import_decide(bool install)
 {
     atomic_store(&decision_value, install ? 1 : 2);
+    roundie_io_worker_wake();
 }
 
 void roundie_storage_import_snapshot(roundie_import_status_t *out)
@@ -226,10 +230,10 @@ static void publish(void)
     portEXIT_CRITICAL(&lock);
 }
 
-void roundie_storage_import_poll(int64_t now_us)
+bool roundie_storage_import_poll(int64_t now_us)
 {
     if (!roundie_storage_mode_active()) {
-        return;
+        return false;
     }
     if (!initialized) {
         roundie_import_init(&import, &operations, ROUNDIE_PACKAGE_MAX);
@@ -244,7 +248,7 @@ void roundie_storage_import_poll(int64_t now_us)
     }
     if (!roundie_import_active(&import)) {
         atomic_store(&cancel_flag, false);
-        return;
+        return false;
     }
     if (atomic_exchange(&cancel_flag, false)) {
         roundie_import_cancel(&import);
@@ -263,11 +267,13 @@ void roundie_storage_import_poll(int64_t now_us)
     if (import.status.phase == ROUNDIE_IMPORT_DONE) {
         ESP_LOGI(TAG, "Import run finished: %u results", import.status.results_count);
     }
+    return roundie_import_active(&import);
 }
 #else
-void roundie_storage_import_poll(int64_t now_us)
+bool roundie_storage_import_poll(int64_t now_us)
 {
     (void)now_us;
+    return false;
 }
 void roundie_storage_import_request(void)
 {

@@ -150,6 +150,11 @@ bool roundie_elf_manifest_supported(const void *bytes, size_t size, char error[R
 #define ROUNDIE_APP_DATA_DIRECTORY "/storage/app-data" /* one directory per application id */
 #endif
 bool roundie_elf_storage4_poll(void);
+/* Set once at start (E5b): `wake` is called, from any task and with no lock
+ * held, when work for the storage and log worker appears (a storage job, a
+ * log line) and on every lifecycle state change, which the worker observes
+ * for the launcher. The worker then needs no periodic poll for them. */
+void roundie_elf_set_worker_wake(void (*wake)(void));
 /* Storage jobs queued or running, of any instance (detached ones included).
  * While nonzero an accepted write may not be on Flash yet: a planned restart,
  * OTA, USB storage mode or sleep waits for 0 (section 8.3). Any task. */

@@ -102,6 +102,13 @@ void roundie_launcher_resume_home(void);
 void roundie_launcher_status(roundie_launcher_status_t *out);
 /* Sole existing system worker; allowed means confirmed normal/STABLE policy. */
 void roundie_launcher_poll(bool allowed, bool transfer_busy);
+/* Set once at start (E5b): `wake` is called, any task, no lock held, after a
+ * request that roundie_launcher_poll() must act on, so its worker need not
+ * poll for requests. */
+void roundie_launcher_set_wake(void (*wake)(void));
+/* Called once, at start: `wake` runs (from the worker, no lock held) after
+ * roundie_launcher_poll() changed the status the GUI shows (E5b). */
+void roundie_launcher_set_gui_wake(void (*wake)(void));
 /* Quick settings, opened by a swipe down from the top edge of the home
  * application (docs/quick-settings.md). The actions run on the GUI task and
  * must not block. battery returns false without a valid charge reading;

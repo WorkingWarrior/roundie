@@ -1,5 +1,6 @@
 #include "private.h"
 #include <limits.h>
+#include <stdatomic.h>
 #include <string.h>
 #include "roundie_platform.h"
 #include "roundie_elf.h"
@@ -31,6 +32,28 @@ static void set_state(roundie_navigation_t state)
 {
     status.state = state;
     status.changed_us = roundie_time_us();
+}
+
+static void (*_Atomic request_wake)(void);
+static void (*_Atomic gui_wake)(void);
+
+void roundie_launcher_set_gui_wake(void (*wake)(void))
+{
+    atomic_store(&gui_wake, wake);
+}
+
+void roundie_launcher_set_wake(void (*wake)(void))
+{
+    atomic_store(&request_wake, wake);
+}
+
+/* After the unlock: a request for roundie_launcher_poll() (E5b). */
+static void worker_wake(void)
+{
+    void (*wake)(void) = atomic_load(&request_wake);
+    if (wake != NULL) {
+        wake();
+    }
 }
 
 void roundie_launcher_status(roundie_launcher_status_t *out)
@@ -108,6 +131,7 @@ esp_err_t roundie_launcher_select(const char *id, uint32_t revision, uint32_t or
         status.enqueue_max_us = elapsed;
     }
     roundie_unlock(&lock);
+    worker_wake();
     return valid ? ESP_OK : ESP_ERR_INVALID_STATE;
 }
 
@@ -125,6 +149,7 @@ void roundie_launcher_set_home(const char *id, bool autostart)
         home_due = false;
     }
     roundie_unlock(&lock);
+    worker_wake();
 }
 
 void roundie_launcher_set_home_face(bool autostart)
@@ -136,6 +161,7 @@ void roundie_launcher_set_home_face(bool autostart)
     home_due = autostart;
     home_scan_due = true;
     roundie_unlock(&lock);
+    worker_wake();
 }
 
 esp_err_t roundie_launcher_home(void)
@@ -156,6 +182,7 @@ esp_err_t roundie_launcher_home(void)
         status.rejected++;
     }
     roundie_unlock(&lock);
+    worker_wake();
     return valid ? ESP_OK : ESP_ERR_INVALID_STATE;
 }
 
@@ -171,6 +198,7 @@ esp_err_t roundie_launcher_open_list(void)
         status.rejected++;
     }
     roundie_unlock(&lock);
+    worker_wake();
     return valid ? ESP_OK : ESP_ERR_INVALID_STATE;
 }
 
@@ -187,6 +215,7 @@ esp_err_t roundie_launcher_exit(uint32_t generation)
         status.rejected++;
     }
     roundie_unlock(&lock);
+    worker_wake();
     return valid ? ESP_OK : ESP_ERR_INVALID_STATE;
 }
 
@@ -200,6 +229,7 @@ esp_err_t roundie_launcher_refresh(void)
         set_state(ROUNDIE_NAV_REFRESHING);
     }
     roundie_unlock(&lock);
+    worker_wake();
     return valid ? ESP_OK : ESP_ERR_INVALID_STATE;
 }
 
@@ -215,6 +245,7 @@ esp_err_t roundie_launcher_back(uint32_t request)
         status.rejected++;
     }
     roundie_unlock(&lock);
+    worker_wake();
     return valid ? ESP_OK : ESP_ERR_INVALID_STATE;
 }
 
@@ -234,6 +265,7 @@ esp_err_t roundie_launcher_park_home(void)
         valid = true;
     }
     roundie_unlock(&lock);
+    worker_wake();
     return valid ? ESP_OK : ESP_ERR_INVALID_STATE;
 }
 
@@ -245,6 +277,7 @@ void roundie_launcher_resume_home(void)
         home_due = true;
     }
     roundie_unlock(&lock);
+    worker_wake();
 }
 
 void roundie_launcher_result_report(uint32_t request, bool visible, uint32_t apply_us,
@@ -263,6 +296,7 @@ void roundie_launcher_gui_report(bool ready, bool foreground, uint32_t objects,
     uint32_t pool, uint32_t create_us, uint32_t latency_us)
 {
     roundie_lock(&lock);
+    bool became_ready = ready && !gui_ready;
     gui_ready = ready;
     status.foreground = foreground;
     status.gui_objects = objects;
@@ -274,6 +308,9 @@ void roundie_launcher_gui_report(bool ready, bool foreground, uint32_t objects,
         status.gui_latency_max_us = latency_us;
     }
     roundie_unlock(&lock);
+    if (became_ready) {
+        worker_wake();
+    }
 }
 
 void roundie_launcher_painted(roundie_navigation_t state, uint32_t request,
@@ -299,6 +336,7 @@ void roundie_launcher_gui_failed(void)
     status.gui_objects = 0;
     set_state(ROUNDIE_NAV_ERROR);
     roundie_unlock(&lock);
+    worker_wake();
 }
 
 static void publish(esp_err_t result)
@@ -360,7 +398,7 @@ static void publish(esp_err_t result)
     roundie_unlock(&lock);
 }
 
-void roundie_launcher_poll(bool allowed, bool transfer_busy)
+static void poll_step(bool allowed, bool transfer_busy)
 {
     roundie_elf_status_t runtime;
     roundie_ui_status_t ui;
@@ -536,5 +574,25 @@ void roundie_launcher_poll(bool allowed, bool transfer_busy)
         publish(result);
     } else if (packages.revision != package_revision) {
         publish(ESP_OK); /* Completed package operation already scanned. */
+    }
+}
+
+void roundie_launcher_poll(bool allowed, bool transfer_busy)
+{
+    static roundie_launcher_status_t before;
+    static roundie_launcher_status_t after;
+    roundie_lock(&lock);
+    memcpy(&before, &status, sizeof(before));
+    roundie_unlock(&lock);
+    poll_step(allowed, transfer_busy);
+    roundie_lock(&lock);
+    memcpy(&after, &status, sizeof(after));
+    roundie_unlock(&lock);
+    /* The GUI shows the new state now rather than at its next poll (E5b). */
+    if (memcmp(&before, &after, sizeof(before)) != 0) {
+        void (*wake)(void) = atomic_load(&gui_wake);
+        if (wake != NULL) {
+            wake();
+        }
     }
 }

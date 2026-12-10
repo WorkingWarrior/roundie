@@ -5,6 +5,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -794,6 +795,22 @@ bool roundie_face_mailbox_take(roundie_face_loaded_t **face, uint32_t *purpose, 
     return due;
 }
 
+static void (*_Atomic request_wake)(void);
+
+void roundie_watchface_set_wake(void (*wake)(void))
+{
+    atomic_store(&request_wake, wake);
+}
+
+/* After the unlock: a GUI request for roundie_watchface_poll() (E5b). */
+static void worker_wake(void)
+{
+    void (*wake)(void) = atomic_load(&request_wake);
+    if (wake != NULL) {
+        wake();
+    }
+}
+
 void roundie_face_mailbox_report(uint32_t serial, uint32_t purpose, bool success, const char *id)
 {
     roundie_lock(&lock);
@@ -803,6 +820,7 @@ void roundie_face_mailbox_report(uint32_t serial, uint32_t purpose, bool success
     report.success = success;
     snprintf(report.id, sizeof(report.id), "%s", id);
     roundie_unlock(&lock);
+    worker_wake();
 }
 
 void roundie_face_mailbox_preview(const char *id)
@@ -811,6 +829,7 @@ void roundie_face_mailbox_preview(const char *id)
     preview_request.due = true;
     snprintf(preview_request.id, sizeof(preview_request.id), "%s", id);
     roundie_unlock(&lock);
+    worker_wake();
 }
 
 void roundie_face_mailbox_persist(const char *id)
@@ -819,6 +838,7 @@ void roundie_face_mailbox_persist(const char *id)
     persist_request.due = true;
     snprintf(persist_request.id, sizeof(persist_request.id), "%s", id);
     roundie_unlock(&lock);
+    worker_wake();
 }
 
 void roundie_face_mailbox_settings(const char *id, const uint8_t *values, unsigned count)
@@ -829,6 +849,7 @@ void roundie_face_mailbox_settings(const char *id, const uint8_t *values, unsign
     settings_request.count = (uint8_t)(count < ROUNDIE_FACE_SETTINGS_MAX ? count : ROUNDIE_FACE_SETTINGS_MAX);
     memcpy(settings_request.values, values, settings_request.count);
     roundie_unlock(&lock);
+    worker_wake();
 }
 
 void roundie_face_mailbox_gui_status(const roundie_watchface_status_t *gui)

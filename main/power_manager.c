@@ -261,7 +261,9 @@ static void light_sleep(roundie_board_t *board, uint32_t limit_s)
              slept_us / 1000, causes, esp_err_to_name(error));
 }
 
-void roundie_power_worker_poll(int64_t now_us)
+static void wake_tasks(bool worker);
+
+static void power_worker_step(int64_t now_us)
 {
     portENTER_CRITICAL(&roundie_power_shared.lock);
     roundie_board_t *board = roundie_power_shared.board;
@@ -350,6 +352,27 @@ void roundie_power_worker_poll(int64_t now_us)
     roundie_io_worker_resume();
 }
 
+bool roundie_power_worker_poll(int64_t now_us)
+{
+    portENTER_CRITICAL(&roundie_power_shared.lock);
+    sleep_phase_t phase_before = roundie_power_shared.phase;
+    screen_request_t request_before = roundie_power_shared.screen_request;
+    uint32_t message_before = roundie_power_shared.message_serial;
+    portEXIT_CRITICAL(&roundie_power_shared.lock);
+    power_worker_step(now_us);
+    portENTER_CRITICAL(&roundie_power_shared.lock);
+    sleep_phase_t phase = roundie_power_shared.phase;
+    bool changed = phase != phase_before || roundie_power_shared.screen_request != request_before ||
+                   roundie_power_shared.message_serial != message_before;
+    bool active = roundie_power_shared.command != COMMAND_NONE || phase == SLEEP_REQUESTED ||
+                  phase == SLEEP_PARK || phase == SLEEP_PARKED;
+    portEXIT_CRITICAL(&roundie_power_shared.lock);
+    if (changed) {
+        wake_tasks(false);
+    }
+    return active;
+}
+
 #if CONFIG_ROUNDIE_DEV_POWER
 static const char *phase_name(sleep_phase_t phase)
 {
@@ -388,6 +411,36 @@ bool roundie_power_diagnostics_hold(uint32_t *handle, uint32_t kinds, uint32_t s
     return held;
 }
 
+void roundie_power_set_gui_wake(void (*wake)(void))
+{
+    portENTER_CRITICAL(&roundie_power_shared.lock);
+    roundie_power_shared.gui_wake = wake;
+    portEXIT_CRITICAL(&roundie_power_shared.lock);
+}
+
+/* After the unlock: the GUI and, when worker is true, this worker see a
+ * change now rather than at their next poll (E5b). */
+static void wake_tasks(bool worker)
+{
+    portENTER_CRITICAL(&roundie_power_shared.lock);
+    void (*gui)(void) = roundie_power_shared.gui_wake;
+    void (*self)(void) = roundie_power_shared.worker_wake;
+    portEXIT_CRITICAL(&roundie_power_shared.lock);
+    if (gui != NULL) {
+        gui();
+    }
+    if (worker && self != NULL) {
+        self();
+    }
+}
+
+void roundie_power_set_worker_wake(void (*wake)(void))
+{
+    portENTER_CRITICAL(&roundie_power_shared.lock);
+    roundie_power_shared.worker_wake = wake;
+    portEXIT_CRITICAL(&roundie_power_shared.lock);
+}
+
 bool roundie_power_request_timed_sleep(uint32_t limit_s)
 {
     if (limit_s < 1 || limit_s > 3600) {
@@ -403,7 +456,11 @@ bool roundie_power_request_timed_sleep(uint32_t limit_s)
         roundie_power_shared.sleep_limit_s = limit_s;
         accepted = true;
     }
+    void (*wake)(void) = roundie_power_shared.worker_wake;
     portEXIT_CRITICAL(&roundie_power_shared.lock);
+    if (accepted && wake != NULL) {
+        wake();
+    }
     return accepted;
 }
 
@@ -437,6 +494,7 @@ void roundie_power_battery_alert(uint8_t alert)
         roundie_power_shared.screen_request = SCREEN_REQUEST_ON;
     }
     portEXIT_CRITICAL(&roundie_power_shared.lock);
+    wake_tasks(false);
 }
 
 #if CONFIG_ROUNDIE_DEV_POWER
@@ -620,6 +678,7 @@ void roundie_power_command(char *line, bool discard)
     if (length_out > 0 && (size_t)length_out < sizeof(response)) {
         usb_serial_jtag_write_bytes(response, (size_t)length_out, pdMS_TO_TICKS(100));
     }
+    wake_tasks(true); /* a request is acted on at the worker's next pass */
 }
 #endif
 #endif
