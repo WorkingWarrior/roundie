@@ -55,6 +55,8 @@ class ElfTests(unittest.TestCase):
                             str(ROOT / "components/roundie_elf/motion4_state.c"),
                             str(ROOT / "components/roundie_elf/audio4.c"),
                             str(ROOT / "components/roundie_elf/audio4_state.c"),
+                            str(ROOT / "components/roundie_elf/audio_in4.c"),
+                            str(ROOT / "components/roundie_elf/audio_in4_state.c"),
                             str(ROOT / "components/roundie_storage/bounded_io.c"),
                             "-I" + str(ROOT / "components/roundie_storage/include"),
                             # Small quotas so the storage tests reach them.

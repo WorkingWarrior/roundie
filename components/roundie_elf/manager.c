@@ -1359,6 +1359,16 @@ bool roundie_elf_service_add(uint16_t service, uint16_t minor, uint32_t features
     return true;
 }
 
+bool roundie_elf_service_add_permitted(uint16_t service, uint16_t minor, uint32_t features, uint32_t permission,
+                                       const void *table)
+{
+    if (!roundie_elf_service_add(service, minor, features, table)) {
+        return false;
+    }
+    services4[services4_count - 1U].permission = permission;
+    return true;
+}
+
 /* Section 3.5: parses a .rep.abi record and checks its REQUIRED declarations
  * against this firmware's services. Reads only constant tables, so it may run
  * on any task. */
@@ -1603,6 +1613,7 @@ static bool stop_lifecycle(void)
             status.resources_reclaimed += closed;
             roundie_elf_power4_end(REP_POWER_LEASE_STOPPED);
             roundie_elf_audio4_end(REP_AUDIO_OUT_END_STOPPED);
+            roundie_elf_audio_in4_end(REP_AUDIO_IN_END_STOPPED);
             core4_released();
         }
         if (ui_owned) {
@@ -1986,6 +1997,7 @@ uint32_t roundie_elf_step(int64_t now_us)
             /* Leases end (section 11.2): their completions wait like any. */
             roundie_elf_power4_end(REP_POWER_LEASE_SUSPENDED);
             roundie_elf_audio4_end(REP_AUDIO_OUT_END_SUSPENDED);
+            roundie_elf_audio_in4_end(REP_AUDIO_IN_END_SUSPENDED);
             roundie_elf_motion4_pause(true);
             /* Stream events are dropped; completions and state are held. */
             roundie_lock(&lock);

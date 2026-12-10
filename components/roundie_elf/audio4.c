@@ -176,8 +176,12 @@ static int32_t audio_open(uint32_t instance, uint32_t sample_rate, uint32_t chan
         roundie_lock(&audio_lock);
         memset(&session, 0, sizeof(session));
         roundie_unlock(&audio_lock);
-        /* A tone, a melody or an ABI 3 stream holds the speaker. */
-        return roundie_audio_busy() ? REP_ERR_BUSY : REP_ERR_UNAVAILABLE;
+        /* A tone, a melody or an ABI 3 stream holds the speaker, or the
+         * microphones record at another rate (one I2S clock). */
+        if (roundie_audio_busy() || roundie_audio_rate_conflict(false, sample_rate)) {
+            return REP_ERR_BUSY;
+        }
+        return REP_ERR_UNAVAILABLE;
     }
     rep_handle_t handle = 0;
     uint32_t token = 0;

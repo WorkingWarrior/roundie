@@ -1453,6 +1453,7 @@ void app_main(void)
         !roundie_recovery_active() && !storage_mode) {
         if (roundie_audio_init(board) == ESP_OK) {
             roundie_elf_audio4_configure(); /* section 12.6 */
+            roundie_elf_audio_in4_configure(); /* section 12.8 */
         }
     }
 #endif

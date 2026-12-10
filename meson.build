@@ -74,6 +74,8 @@ core_sources = files(
   'components/roundie_elf/motion4_state.c',
   'components/roundie_elf/audio4.c',
   'components/roundie_elf/audio4_state.c',
+  'components/roundie_elf/audio_in4.c',
+  'components/roundie_elf/audio_in4_state.c',
   'components/roundie_elf/rep4_events.c',
   'components/roundie_elf/rep4_handles.c',
   'components/roundie_elf/rep4_struct.c',

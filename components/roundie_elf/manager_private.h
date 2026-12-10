@@ -65,10 +65,19 @@ void roundie_elf_motion4_pause(bool paused);
 #include "rep/rep4_audio_out.h"
 extern const rep_audio_out_service_v1_t roundie_elf_audio4_table;
 void roundie_elf_audio4_end(uint16_t reason);
+/* ABI 4 audio_in service v1 (audio_in4.c). end: as roundie_elf_audio4_end,
+ * with REP_AUDIO_IN_END_*. */
+#include "rep/rep4_audio_in.h"
+extern const rep_audio_in_service_v1_t roundie_elf_audio_in4_table;
+void roundie_elf_audio_in4_end(uint16_t reason);
 /* Once at boot, before any application: a configured service (power,
  * display) joins the contracts this firmware offers. False when the table is
  * full, the service is already there, or an application has run. */
 bool roundie_elf_service_add(uint16_t service, uint16_t minor, uint32_t features, const void *table);
+/* The same for a service the application may use only with `permission`
+ * (REP_PERMISSION_*, section 7.2): service_get returns REP_ERR_DENIED without it. */
+bool roundie_elf_service_add_permitted(uint16_t service, uint16_t minor, uint32_t features, uint32_t permission,
+                                       const void *table);
 /* An operation still RUNNING: begun and neither finished, cancelled nor
  * detached (its handle closed or the instance stopped). Any task. */
 bool roundie_elf_op_running(uint32_t token);

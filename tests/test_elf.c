@@ -16,6 +16,7 @@
 #include "roundie_elf_motion.h"
 #include "roundie_elf_audio.h"
 #include "../components/roundie_elf/audio4_state.h"
+#include "../components/roundie_elf/audio_in4_state.h"
 #include "roundie_stream.h"
 #include "../components/roundie_elf/rep4_core.c"
 #include "../components/roundie_elf/rep4_events.c"
@@ -61,21 +62,50 @@ static void mock_audio_ended(uint32_t reason)
         client->ended(context, reason, 0);
     }
 }
+/* The capture task of roundie_audio (audio_in4.c's client). */
+static struct {
+    bool ready;
+    bool busy; /* another capture, or the speaker at another rate */
+    roundie_audio_capture_t handle;
+    roundie_audio_capture_t next;
+    uint32_t owner;
+    uint32_t rate;
+    uint8_t channels;
+    uint32_t opens;
+    uint32_t buffered; /* bytes the mock read() hands out */
+    uint32_t overruns;
+    uint32_t frames;
+    bool running;
+    const roundie_audio_capture_client_t *client;
+    uint32_t context;
+    uint32_t ends;
+    uint32_t last_reason;
+} mock_capture = {.ready = true};
 bool roundie_audio_busy(void)
 {
     return mock_audio.busy || mock_audio.handle != 0;
+}
+bool roundie_audio_rate_conflict(bool input, uint32_t rate)
+{
+    if (input) {
+        return mock_audio.handle != 0 && mock_audio.rate != rate;
+    }
+    return mock_capture.handle != 0 && mock_capture.rate != rate;
 }
 void roundie_audio_status(roundie_audio_status_t *out)
 {
     memset(out, 0, sizeof(*out));
     out->initialized = mock_audio.ready;
+    out->capture_ready = mock_capture.ready;
+    out->microphones = 2;
 }
 roundie_audio_stream_t roundie_audio_stream_open_client(uint32_t owner, uint32_t sample_rate, uint8_t channels,
                                                         uint8_t volume_percent, const roundie_audio_client_t *client,
                                                         uint32_t context)
 {
     (void)volume_percent;
-    if (!mock_audio.ready || mock_audio.busy || mock_audio.handle != 0 || (channels != 1 && channels != 2)) {
+    if (!mock_audio.ready || mock_audio.busy || mock_audio.handle != 0 || (channels != 1 && channels != 2) ||
+        roundie_audio_rate_conflict(false, sample_rate)) {
         return 0;
     }
     mock_audio.handle = ++mock_audio.next;
@@ -147,12 +177,88 @@ void roundie_audio_stream_close(roundie_audio_stream_t stream, bool drain)
         mock_audio.handle = 0;
     }
 }
+static void mock_capture_ended(uint32_t reason)
+{
+    const roundie_audio_capture_client_t *client = mock_capture.client;
+    uint32_t context = mock_capture.context;
+    mock_capture.handle = 0;
+    mock_capture.client = NULL;
+    mock_capture.ends++;
+    mock_capture.last_reason = reason;
+    if (client != NULL) {
+        client->ended(context, reason, mock_capture.overruns, mock_capture.frames);
+    }
+}
+esp_err_t roundie_audio_capture_open(uint32_t owner, uint32_t sample_rate, uint8_t channels,
+                                     const roundie_audio_capture_client_t *client, uint32_t context,
+                                     roundie_audio_capture_t *out)
+{
+    *out = 0;
+    if (!mock_capture.ready) {
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+    if (mock_capture.busy || mock_capture.handle != 0 || roundie_audio_rate_conflict(true, sample_rate)) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    mock_capture.handle = ++mock_capture.next;
+    mock_capture.owner = owner;
+    mock_capture.rate = sample_rate;
+    mock_capture.channels = channels;
+    mock_capture.opens++;
+    mock_capture.buffered = 0;
+    mock_capture.overruns = 0;
+    mock_capture.frames = 0;
+    mock_capture.running = false;
+    mock_capture.client = client;
+    mock_capture.context = context;
+    *out = mock_capture.handle;
+    return ESP_OK;
+}
+int32_t roundie_audio_capture_read(roundie_audio_capture_t capture, void *out, uint32_t capacity)
+{
+    if (capture == 0 || capture != mock_capture.handle) {
+        return -1;
+    }
+    uint32_t frame = mock_capture.channels * 2U;
+    uint32_t take = capacity < mock_capture.buffered ? capacity : mock_capture.buffered;
+    take -= take % frame;
+    int16_t *samples = out;
+    for (uint32_t i = 0; i < take / 2U; i++) {
+        samples[i] = (int16_t)(1000 + i);
+    }
+    mock_capture.buffered -= take;
+    return (int32_t)take;
+}
+bool roundie_audio_capture_info(roundie_audio_capture_t capture, roundie_audio_capture_info_t *out)
+{
+    memset(out, 0, sizeof(*out));
+    if (capture == 0 || capture != mock_capture.handle) {
+        return false;
+    }
+    out->buffered = mock_capture.buffered;
+    out->overruns = mock_capture.overruns;
+    out->frames = mock_capture.frames;
+    out->peak[0] = 1200;
+    out->peak[1] = 34;
+    out->running = mock_capture.running;
+    return true;
+}
+void roundie_audio_capture_end(roundie_audio_capture_t capture, uint32_t reason)
+{
+    if (capture != 0 && capture == mock_capture.handle) {
+        mock_capture_ended(reason);
+    }
+}
+
 bool roundie_audio_release_owner(uint32_t owner, uint32_t timeout_ms)
 {
     (void)timeout_ms;
     if (mock_audio.handle != 0 && mock_audio.owner == owner) {
         mock_audio.releases++;
         mock_audio_ended(ROUNDIE_AUDIO_END_CLOSED);
+    }
+    if (mock_capture.handle != 0 && mock_capture.owner == owner) {
+        mock_capture_ended(ROUNDIE_AUDIO_END_CLOSED);
     }
     return true;
 }
@@ -457,6 +563,11 @@ static struct {
     rep_handle_t audio_sub;
     rep_handle_t audio_sessions[6];
     int16_t audio_pcm[32];
+    rep_audio_in_info_t input_info;
+    rep_audio_in_state_t input_state;
+    rep_handle_t input_sub;
+    rep_handle_t input_sessions[6];
+    int16_t input_pcm[32];
 } abi4_data;
 
 /* Mode 4 holds the instance from on_start (section 8.4 step 6); modes 4 and
@@ -1201,6 +1312,11 @@ static int32_t audio_start(uint32_t id)
     mock_audio.ready = false;
     assert(a->open(id, 16000, 1, 50, session) == REP_ERR_UNAVAILABLE);
     mock_audio.ready = true;
+    /* The microphones record at another rate: one I2S clock. */
+    mock_capture.handle = 77;
+    mock_capture.rate = 8000;
+    assert(a->open(id, 16000, 1, 50, session) == REP_ERR_BUSY && *session == 0);
+    mock_capture.handle = 0;
     assert(a->subscribe(id, 2, 0, &abi4_data.audio_sub) == REP_ERR_INVALID);
     assert(a->subscribe(id, REP_AUDIO_OUT_TOPIC_STATE, 1, &abi4_data.audio_sub) == REP_ERR_INVALID);
     assert(a->subscribe(id, REP_AUDIO_OUT_TOPIC_STATE, 0, &abi4_data.audio_sub) == REP_OK);
@@ -1274,6 +1390,143 @@ static int32_t audio_event(uint32_t id, const rep_event_v4_t *event)
         audio_open_session(id);
     }
     audio_action = AUDIO_ACT_NONE;
+    return REP_OK;
+}
+
+/* ABI 4 audio_in through the manager (mode 11); mock_capture plays the
+ * capture task. input_denied: the manifest lacks MIC, service_get refuses. */
+static const rep_audio_in_service_v1_t *input_app;
+static rep_event_v4_t input_events[16];
+static uint32_t input_event_count;
+static uint32_t input_session_count;
+static bool input_denied;
+enum { INPUT_ACT_NONE, INPUT_ACT_CLOSE, INPUT_ACT_OPEN };
+static int input_action;
+
+static void input_open_session(uint32_t id)
+{
+    assert(input_session_count < 6U);
+    rep_handle_t *session = &abi4_data.input_sessions[input_session_count];
+    assert(input_app->open(id, 16000, 2, 0, session) == REP_OK && *session != 0);
+    input_session_count++;
+}
+
+static int32_t input_start(uint32_t id)
+{
+    const void *table = NULL;
+    abi4_data.info.struct_size = sizeof(abi4_data.info);
+    assert(abi4_core->service_info(id, REP_SVC_AUDIO_IN, &abi4_data.info) == REP_OK);
+    assert(abi4_data.info.state == REP_SVC_PRESENT && abi4_data.info.major_max == 1);
+    assert(abi4_data.info.features[0] == (REP_AUDIO_IN_F_PCM16 | REP_AUDIO_IN_F_DUPLEX));
+    if (input_denied) {
+        assert(abi4_data.info.permission == REP_PERM_NOT_DECLARED);
+        assert(abi4_core->service_get(id, REP_SVC_AUDIO_IN, 1, 0, &table) == REP_ERR_DENIED && table == NULL);
+        return REP_OK;
+    }
+    assert(abi4_data.info.permission == REP_PERM_GRANTED);
+    assert(abi4_core->service_get(id, REP_SVC_AUDIO_IN, 1, 0, &table) == REP_OK && table != NULL);
+    input_app = table;
+    const rep_audio_in_service_v1_t *a = input_app;
+    assert(a->header.service == REP_SVC_AUDIO_IN && a->header.struct_size == sizeof(*a));
+    rep_audio_in_info_t *info = &abi4_data.input_info;
+    memset(info, 0xA5, sizeof(*info));
+    info->struct_size = sizeof(*info);
+    assert(a->describe(id, info) == REP_OK);
+    assert(info->rates == 0x1F && info->channels_max == 2 && info->microphones == 2);
+    assert(info->buffer_bytes == ROUNDIE_AUDIO_CAPTURE_RING_BYTES);
+    assert(info->warmup_ms == ROUNDIE_AUDIO_CAPTURE_WARMUP_MS && info->reserved0 == 0 && info->reserved == 0);
+    assert(a->describe(id + 1, info) == REP_ERR_INVALID);
+
+    /* Arguments. */
+    rep_handle_t *session = &abi4_data.input_sessions[0];
+    *session = 9;
+    assert(a->open(id, 44100, 1, 0, session) == REP_ERR_INVALID && *session == 0);
+    assert(a->open(id, 16000, 0, 0, session) == REP_ERR_INVALID);
+    assert(a->open(id, 16000, 3, 0, session) == REP_ERR_INVALID);
+    assert(a->open(id, 16000, 1, 1, session) == REP_ERR_INVALID);
+    assert(a->open(id, 16000, 1, 0, NULL) == REP_ERR_INVALID);
+    assert(a->open(id + 1, 16000, 1, 0, session) == REP_ERR_INVALID);
+    assert(mock_capture.opens == 0);
+    /* Another capture, or the speaker at another rate. */
+    mock_capture.busy = true;
+    assert(a->open(id, 16000, 1, 0, session) == REP_ERR_BUSY && *session == 0);
+    mock_capture.busy = false;
+    mock_audio.handle = 77;
+    mock_audio.rate = 8000;
+    assert(a->open(id, 16000, 1, 0, session) == REP_ERR_BUSY && *session == 0);
+    mock_audio.handle = 0;
+    /* The input is gone. */
+    mock_capture.ready = false;
+    assert(a->open(id, 16000, 1, 0, session) == REP_ERR_UNAVAILABLE);
+    mock_capture.ready = true;
+    assert(a->subscribe(id, 2, 0, &abi4_data.input_sub) == REP_ERR_INVALID);
+    assert(a->subscribe(id, REP_AUDIO_IN_TOPIC_LEVEL, 1, &abi4_data.input_sub) == REP_ERR_INVALID);
+    assert(a->subscribe(id, REP_AUDIO_IN_TOPIC_LEVEL, 0, &abi4_data.input_sub) == REP_OK);
+
+    /* A session: one in the device; read copies whole frames, never blocks. */
+    input_open_session(id);
+    assert(mock_capture.client != NULL && mock_capture.context != 0 && mock_capture.owner == id);
+    assert(mock_capture.rate == 16000 && mock_capture.channels == 2);
+    rep_handle_t *second = &abi4_data.input_sessions[1];
+    assert(a->open(id, 16000, 1, 0, second) == REP_ERR_BUSY && *second == 0);
+    int16_t *pcm = abi4_data.input_pcm;
+    rep_audio_in_state_t *state = &abi4_data.input_state;
+    state->struct_size = sizeof(*state);
+    assert(a->state(id, *session, state) == REP_OK);
+    assert(state->phase == REP_AUDIO_IN_STARTING && state->buffered_bytes == 0 && state->frames == 0);
+    assert(a->read(id, *session, pcm, sizeof(abi4_data.input_pcm)) == 0);
+    mock_capture.buffered = 40;
+    mock_capture.frames = 256;
+    mock_capture.overruns = 1;
+    mock_capture.running = true;
+    assert(a->read(id, *session, pcm, 0) == 0);
+    assert(a->read(id, *session, NULL, 8) == REP_ERR_INVALID);
+    assert(a->read(id, *session, (void *)(uintptr_t)64, 8) == REP_ERR_INVALID); /* not the app's */
+    assert(a->read(id, *session + 1, pcm, 8) == REP_ERR_STALE);
+    assert(a->read(id, *session, pcm, 23) == 20 && pcm[0] == 1000 && pcm[9] == 1009);
+    assert(a->state(id, *session, state) == REP_OK);
+    assert(state->phase == REP_AUDIO_IN_RECORDING && state->buffered_bytes == 20);
+    assert(state->overruns == 1 && state->frames == 256 && state->peak[0] == 1200 && state->peak[1] == 34);
+    assert(state->reserved0 == 0);
+    return REP_OK;
+}
+
+static int32_t input_event(uint32_t id, const rep_event_v4_t *event)
+{
+    if (event->service != REP_SVC_AUDIO_IN) {
+        return REP_OK;
+    }
+    assert(input_event_count < 16U);
+    input_events[input_event_count] = *event;
+    input_event_count++;
+    const rep_audio_in_service_v1_t *a = input_app;
+    rep_handle_t current = abi4_data.input_sessions[input_session_count - 1U];
+    if (event->kind == REP_EVENT_COMPLETED) {
+        rep_handle_t ended = event->handle;
+        bool known = false;
+        for (uint32_t i = 0; i < input_session_count; i++) {
+            known = known || abi4_data.input_sessions[i] == ended;
+        }
+        assert(known && (event->flags & REP_EVENT_F_TERMINAL) != 0);
+        /* Ended: nothing to read; the handle stays until closed. */
+        assert(a->read(id, ended, abi4_data.input_pcm, 8) == REP_ERR_UNAVAILABLE);
+        abi4_data.input_state.struct_size = sizeof(abi4_data.input_state);
+        assert(a->state(id, ended, &abi4_data.input_state) == REP_ERR_UNAVAILABLE);
+        assert(abi4_data.input_state.phase == 0);
+        assert(abi4_core->handle_close(id, ended) == REP_OK);
+    } else {
+        assert(event->kind == REP_AUDIO_IN_EVENT_LEVEL && event->handle == abi4_data.input_sub);
+        assert(event->payload_length == sizeof(rep_audio_in_level_event_t));
+    }
+    if (input_action == INPUT_ACT_CLOSE) {
+        assert(abi4_core->handle_close(id, current) == REP_OK);
+        /* The microphones are free once the capture task ended the session. */
+        rep_handle_t *next = &abi4_data.input_sessions[input_session_count];
+        assert(a->open(id, 16000, 1, 0, next) == REP_ERR_BUSY && *next == 0);
+    } else if (input_action == INPUT_ACT_OPEN) {
+        input_open_session(id);
+    }
+    input_action = INPUT_ACT_NONE;
     return REP_OK;
 }
 
@@ -1384,6 +1637,9 @@ static int32_t abi4_start(const rep_context_v4_t *context)
     if (abi4_mode == 10) {
         return audio_start(id);
     }
+    if (abi4_mode == 11) {
+        return input_start(id);
+    }
     if (abi4_mode == 4 || abi4_mode == 5) {
         for (uint32_t i = 0; i < ABI4_OPS; i++) {
             assert(roundie_elf_op_submit(id, ABI4_TEST_SERVICE, &abi4_data.ops[i], &abi4_data.tokens[i]) == REP_OK);
@@ -1453,6 +1709,9 @@ static int32_t abi4_event(const rep_context_v4_t *context, const rep_event_v4_t 
     if (abi4_mode == 10) {
         return audio_event(context->instance, event);
     }
+    if (abi4_mode == 11) {
+        return input_event(context->instance, event);
+    }
     if (abi4_mode == 4 || abi4_mode == 5) {
         assert(event->kind == REP_EVENT_COMPLETED && event->service == ABI4_TEST_SERVICE);
         uint32_t token = 0;
@@ -1490,7 +1749,7 @@ static int32_t abi4_event(const rep_context_v4_t *context, const rep_event_v4_t 
 static int32_t abi4_suspend(const rep_context_v4_t *context)
 {
     abi4_calls[3]++;
-    if (abi4_mode == 10) {
+    if (abi4_mode == 10 || abi4_mode == 11) {
         return REP_OK; /* suspended repeatedly: no timers */
     }
     /* Comes due while suspended: fires once with F_GAP at resume. */
@@ -1507,6 +1766,13 @@ static int32_t abi4_resume(const rep_context_v4_t *context)
         if (audio_action == AUDIO_ACT_OPEN) {
             audio_open_session(context->instance);
             audio_action = AUDIO_ACT_NONE;
+        }
+        return REP_OK;
+    }
+    if (abi4_mode == 11) {
+        if (input_action == INPUT_ACT_OPEN) {
+            input_open_session(context->instance);
+            input_action = INPUT_ACT_NONE;
         }
         return REP_OK;
     }
@@ -1534,6 +1800,20 @@ static int32_t abi4_stop(const rep_context_v4_t *context)
         uint32_t opens = mock_audio.opens;
         assert(audio_app->open(id, 16000, 1, 50, next) == REP_ERR_STOPPING && *next == 0);
         assert(mock_audio.opens == opens);
+        return REP_OK;
+    }
+    if (abi4_mode == 11 && input_denied) {
+        return REP_OK;
+    }
+    if (abi4_mode == 11) {
+        /* The session's handle is closed before on_stop. */
+        rep_handle_t current = abi4_data.input_sessions[input_session_count - 1U];
+        assert(input_app->read(id, current, abi4_data.input_pcm, 8) == REP_ERR_STALE);
+        rep_handle_t *next = &abi4_data.input_sessions[input_session_count];
+        /* Refused before the microphones are touched: no capture opened. */
+        uint32_t opens = mock_capture.opens;
+        assert(input_app->open(id, 16000, 1, 0, next) == REP_ERR_STOPPING && *next == 0);
+        assert(mock_capture.opens == opens);
         return REP_OK;
     }
     if (abi4_mode == 9) {
@@ -3088,6 +3368,7 @@ static void abi4_lease_tests(const unsigned char *declared);
 static void abi4_display_tests(void);
 static void abi4_motion_tests(void);
 static void abi4_audio_tests(void);
+static void abi4_audio_in_tests(void);
 
 /* Section 12.10 through the manager: declaration, arguments, first event,
  * coalescing, dead band, close, late subscription, suspend, stop, limits. */
@@ -3233,6 +3514,7 @@ static void abi4_power_tests(void)
     abi4_display_tests();
     abi4_motion_tests();
     abi4_audio_tests();
+    abi4_audio_in_tests();
 }
 
 /* The timer fires and on_event runs the action. */
@@ -3740,6 +4022,142 @@ static void abi4_audio_tests(void)
          "stop PASS; host only");
 }
 
+/* The capture task: a chunk of the current session. */
+static void input_chunk(uint32_t frames, uint32_t overruns)
+{
+    assert(mock_capture.client != NULL);
+    roundie_audio_capture_info_t chunk;
+    memset(&chunk, 0, sizeof(chunk));
+    chunk.frames = frames;
+    chunk.overruns = overruns;
+    chunk.buffered = 512;
+    chunk.peak[0] = 300;
+    chunk.peak[1] = 7;
+    chunk.running = true;
+    mock_capture.client->chunk(mock_capture.context, &chunk);
+}
+
+static rep_audio_in_level_event_t input_level_payload(uint32_t index)
+{
+    rep_audio_in_level_event_t payload;
+    assert(input_events[index].payload_length == sizeof(payload));
+    memcpy(&payload, input_events[index].data, sizeof(payload));
+    return payload;
+}
+
+static rep_audio_in_end_t input_end_payload(uint32_t index)
+{
+    rep_audio_in_end_t end;
+    assert(input_events[index].payload_length == sizeof(end));
+    memcpy(&end, input_events[index].data, sizeof(end));
+    return end;
+}
+
+static void abi4_audio_in_tests(void)
+{
+    unsigned char *declared = malloc(fixture_size);
+    assert(declared != NULL);
+    memcpy(declared, fixture, fixture_size);
+    roundie_elf_info_t info;
+    char error[ROUNDIE_ELF_ERROR_SIZE];
+    assert(roundie_elf_validate(declared, fixture_size, &info, error));
+    size_t offset = info.manifest_offset + sizeof(rep4_manifest_header_t) + sizeof(rep4_service_decl_t);
+    rep4_service_decl_t declaration;
+    memcpy(&declaration, declared + offset, sizeof(declaration));
+    assert(declaration.service == REP_SVC_TIME);
+    declaration.service = REP_SVC_AUDIO_IN;
+    memcpy(declared + offset, &declaration, sizeof(declaration));
+    memset(&mock_capture, 0, sizeof(mock_capture));
+    mock_capture.ready = true;
+    input_event_count = 0;
+    input_session_count = 0;
+    input_action = INPUT_ACT_NONE;
+
+    /* Without MIC in the manifest: the table is refused (section 7.3). */
+    input_denied = true;
+    abi4_load(11, declared, fixture_size);
+    assert(status.state == ROUNDIE_ELF_RUNNING && mock_capture.opens == 0);
+    control_step(ROUNDIE_ELF_UNLOAD);
+    abi4_unloaded(status.instance);
+    input_denied = false;
+
+    rep4_manifest_header_t header;
+    memcpy(&header, declared + info.manifest_offset, sizeof(header));
+    assert(header.permissions == 0);
+    header.permissions = REP_PERMISSION_MIC;
+    memcpy(declared + info.manifest_offset, &header, sizeof(header));
+    abi4_load(11, declared, fixture_size);
+    uint32_t generation = status.instance;
+    assert(status.state == ROUNDIE_ELF_RUNNING);
+    power_drive();
+    assert(input_event_count == 0);
+
+    /* Chunks reach the subscription; two before a step coalesce. */
+    input_chunk(256, 0);
+    power_drive();
+    assert(input_event_count == 1 && input_level_payload(0).frames == 256);
+    assert(input_level_payload(0).peak[0] == 300 && input_level_payload(0).buffered_bytes == 512);
+    uint32_t revision = input_events[0].revision;
+    input_chunk(512, 0);
+    input_chunk(768, 1);
+    power_drive();
+    assert(input_event_count == 2 && (input_events[1].flags & REP_EVENT_F_COALESCED) != 0);
+    assert(input_level_payload(1).frames == 768 && input_level_payload(1).overruns == 1);
+    assert(input_events[1].revision == revision + 2);
+
+    /* A codec failure: FAILED, REP_ERR_IO, with the session's counts; a
+     * new session from the completion. */
+    mock_capture.frames = 1024;
+    mock_capture.overruns = 1;
+    input_action = INPUT_ACT_OPEN;
+    mock_capture_ended(ROUNDIE_AUDIO_END_FAILED);
+    power_drive();
+    assert(input_event_count == 3 && input_events[2].kind == REP_EVENT_COMPLETED);
+    assert(input_events[2].status == REP_ERR_IO && input_events[2].handle == abi4_data.input_sessions[0]);
+    rep_audio_in_end_t end = input_end_payload(2);
+    assert(end.reason == REP_AUDIO_IN_END_FAILED && end.overruns == 1 && end.frames == 1024 && end.reserved == 0);
+    assert(input_session_count == 2 && mock_capture.handle != 0);
+
+    /* Closing the handle: the capture task finds it dead, no completion. */
+    uint32_t events = input_event_count;
+    input_action = INPUT_ACT_CLOSE;
+    input_chunk(256, 0);
+    power_drive();
+    assert(input_event_count == events + 1);
+    assert(!mock_capture.client->alive(mock_capture.context));
+    mock_capture_ended(ROUNDIE_AUDIO_END_CLOSED);
+    power_drive();
+    assert(input_event_count == events + 1 && mock_capture.handle == 0);
+
+    /* Suspend ends the session (SUSPENDED); the completion waits for resume. */
+    input_action = INPUT_ACT_OPEN;
+    control_step(ROUNDIE_ELF_SUSPEND);
+    control_step(ROUNDIE_ELF_RESUME);
+    assert(input_session_count == 3);
+    events = input_event_count;
+    control_step(ROUNDIE_ELF_SUSPEND);
+    assert(mock_capture.handle == 0 &&
+           mock_capture.last_reason == (REP4_AUDIO_IN_END_SERVICE | REP_AUDIO_IN_END_SUSPENDED));
+    input_action = INPUT_ACT_OPEN;
+    control_step(ROUNDIE_ELF_RESUME);
+    power_drive();
+    assert(input_event_count == events + 1 && input_events[events].status == REP_ERR_UNAVAILABLE);
+    assert(input_events[events].handle == abi4_data.input_sessions[2]);
+    assert(input_end_payload(events).reason == REP_AUDIO_IN_END_SUSPENDED);
+    assert(input_session_count == 4 && mock_capture.handle != 0);
+
+    /* Stop: the capture ends; nothing refers to the application afterwards. */
+    control_step(ROUNDIE_ELF_UNLOAD);
+    abi4_unloaded(generation);
+    assert(mock_capture.handle == 0 && mock_capture.client == NULL);
+    assert(mock_capture.last_reason == (REP4_AUDIO_IN_END_SERVICE | REP_AUDIO_IN_END_STOPPED) ||
+           mock_capture.last_reason == ROUNDIE_AUDIO_END_CLOSED);
+    assert(roundie_elf_sub_count(REP_SVC_AUDIO_IN, REP_AUDIO_IN_TOPIC_LEVEL) == 0);
+    free(declared);
+    puts("ABI4 audio_in: permission, arguments, busy, read, state, level events, failure, close, suspend, "
+         "stop PASS; host only");
+}
+
 static void abi4_storage_tests(void)
 {
     char root[] = "/tmp/roundie-storage4-XXXXXX";
@@ -4151,6 +4569,7 @@ int main(int argc, char **argv)
     roundie_elf_motion4_configure(&motion);
     roundie_elf_motion4_configure(&motion); /* once only */
     roundie_elf_audio4_configure();
+    roundie_elf_audio_in4_configure();
     assert(!roundie_elf_prepare()); /* Default denied: Safe Mode/pending boot. */
     roundie_elf_set_allowed(true);
     roundie_elf_bind_executor((void *)1);

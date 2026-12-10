@@ -83,6 +83,13 @@ typedef uint32_t rep_handle_t; /* opaque; 0 is never a valid handle */
 #define REP_PERMISSION_REMOVABLE_STORAGE UINT32_C(0x4)
 #define REP_PERMISSION_KNOWN UINT32_C(0x7)
 
+/* Sample rates of the audio services (audio_out and audio_in `rates`). */
+#define REP_AUDIO_RATE_8000 UINT32_C(0x01)
+#define REP_AUDIO_RATE_16000 UINT32_C(0x02)
+#define REP_AUDIO_RATE_24000 UINT32_C(0x04)
+#define REP_AUDIO_RATE_32000 UINT32_C(0x08)
+#define REP_AUDIO_RATE_48000 UINT32_C(0x10)
+
 /* Feature word 0, bit 31, in every service: the reported major is deprecated. */
 #define REP_SVC_F_DEPRECATED UINT32_C(0x80000000)
 

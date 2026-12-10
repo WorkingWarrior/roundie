@@ -39,16 +39,9 @@ extern "C" {
 /* Feature word 0. */
 #define REP_AUDIO_OUT_F_PCM16 UINT32_C(0x01)
 
-/* rep_audio_out_info_t.rates */
-#define REP_AUDIO_RATE_8000 UINT32_C(0x01)
-#define REP_AUDIO_RATE_16000 UINT32_C(0x02)
-#define REP_AUDIO_RATE_24000 UINT32_C(0x04)
-#define REP_AUDIO_RATE_32000 UINT32_C(0x08)
-#define REP_AUDIO_RATE_48000 UINT32_C(0x10)
-
 typedef struct {
     uint32_t struct_size;
-    uint32_t rates;        /* REP_AUDIO_RATE_* accepted by open() */
+    uint32_t rates;        /* REP_AUDIO_RATE_* (rep4.h) accepted by open() */
     uint16_t channels_max; /* 1 or 2 */
     uint16_t prebuffer_ms; /* buffered before playback starts or resumes */
     uint32_t buffer_bytes; /* the ring: the most write() accepts at once */
@@ -104,8 +97,8 @@ typedef struct {
     int32_t (*describe)(uint32_t instance, rep_audio_out_info_t *out);
     /* REP_ERR_INVALID for a rate not in describe(), channels other than 1
      * or 2, volume_percent above 100; REP_ERR_BUSY while the speaker is in
-     * use (another session or a system sound); REP_ERR_UNAVAILABLE when the
-     * output failed at start. */
+     * use (another session or a system sound) or audio_in records at another
+     * rate; REP_ERR_UNAVAILABLE when the output failed at start. */
     int32_t (*open)(uint32_t instance, uint32_t sample_rate, uint32_t channels, uint32_t volume_percent,
                     rep_handle_t *out);
     /* Copies whole frames from pcm and returns the bytes accepted (0..bytes).
