@@ -577,7 +577,11 @@ void roundie_recovery_command(char *line, bool discard)
             version[i] = '_';
         }
     }
-    char response[1024];
+    /* STATUS with HEALTH measured 1016 bytes (0.3.172); with every field at
+     * its widest (fault_app 63, version 32, labels 16, 10-digit counters, the
+     * nine stacks) it is about 1370. 1024 dropped the whole reply when a field
+     * grew. Below the 2048-byte TX ring; static: system worker only. */
+    static char response[1536];
     int length_out = snprintf(response, sizeof(response),
         "\n!RS1 %s %d {\"safe\":%u,\"reason\":\"%s\",\"latch\":%lu,\"failures\":%lu,"
         "\"reset\":%lu,\"raw_reset\":%d,\"stage\":%lu,\"previous_stage\":%lu,"

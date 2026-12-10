@@ -38,7 +38,7 @@ static bool nvs_ok = true;
 static bool write_ok = true;
 static unsigned writes, commits, resets, selections;
 static esp_reset_reason_t raw_reset;
-static char response[1200];
+static char response[2048];
 static roundie_ota_status_t ota;
 static bool elf_busy;
 static bool elf_allowed;
@@ -884,6 +884,17 @@ int main(void)
     roundie_boot_app_loaded(longest, NULL);
     start(ROUNDIE_RESET_PANIC);
     assert(status().retained_valid && strlen(status().fault_app) == ROUNDIE_BOOT_APP_ID - 1);
+    /* E5b: the widest fault_app, version, labels and digests still get a
+     * whole HEALTH reply (1024 bytes dropped it). */
+    roundie_ota_status_t saved_ota = ota;
+    memset(ota.running.version, '9', sizeof(ota.running.version) - 1);
+    memset(ota.running.label, 'r', sizeof(ota.running.label) - 1);
+    memset(ota.other.label, 'o', sizeof(ota.other.label) - 1);
+    memset(ota.other.elf, 'b', sizeof(ota.other.elf) - 1);
+    response[0] = '\0';
+    assert(command("HEALTH", false) && strstr(response, status().fault_app) != NULL);
+    assert(strstr(response, "\"spurious\":0}}\n") != NULL);
+    ota = saved_ota;
     for (int reason = ESP_RST_UNKNOWN; reason <= ESP_RST_CPU_LOCKUP; reason++) {
         raw_reset = (esp_reset_reason_t)reason;
         assert(roundie_boot_reset_class() <= ROUNDIE_RESET_EXTERNAL);
