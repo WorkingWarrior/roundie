@@ -527,11 +527,14 @@ The question here is whether work happens only when needed.
 | P3 | `io_worker` polls every 10 ms; a `storage4` submit does not wake it | `io_worker.c:181-182`; no wake in `storage4.c` | 402 trace events/s (E5a §7); up to 10 ms added per operation | implementation | CORRECT |
 | P4 | The executor wakes every tick even with no application loaded | `executor.c:186` → `wait_for` → `wait_ticks(10000)` = 1 tick; `manager.c:1919-1920` | 100 wakes/s on core 1 after the first launch (code reading) | implementation | CORRECT |
 | P5 | A saturated batch yields with `vTaskDelay(1)` | `executor.c:168-184`; F5 | 14.8 ms per yield, 37 % of a flood (measured) | IDF tick model + implementation | CORRECT (F5 open) |
-| P6 | Every step subscribes to and unsubscribes from the task watchdog; IDF 6.1 `add_entry` calls `calloc` | `executor.c:195-197`; `esp_system/task_wdt/task_wdt.c:179` | Not measured. Hypothesis: part of the 79 µs running→callback | implementation | **pending measurement** |
+| P6 | Every step subscribes to and unsubscribes from the task watchdog; IDF 6.1 `add_entry` calls `calloc` | `executor.c:195-197`; `esp_system/task_wdt/task_wdt.c:179` | 11.2 µs add + 7.0 µs delete per step (measured, E5b) | implementation | fixed in E5b |
 | P7 | Copies: event 64 B per event; audio driver→stereo→ring→app | §9; `capture.c`, `audio.c` | read 34 µs / write 42 µs per 2 KiB (measured) | design | CONFORMANT |
 | P8 | Long critical sections | E5a §5 | 40 → 24 µs after the fix | fixed | CONFORMANT |
 | P9 | Storage quota scan per write, against the §13 claim of RAM caches | F8 | 9.3 ms per file; 330–420 ms round trips (measured) | implementation | CORRECT |
 | P10 | `system_worker` (priority 4) above the GUI (3) during gauge restore, up to about 7 s | `main.c:661-667` | GUI gap not measured | implementation | UNVERIFIABLE |
+
+**E5b status (fact, 2026-12-10):** P1–P4 and P6 are fixed; P5 and P9 are
+analysed only. Results: performance-tracing.md §9.
 
 **Energy (fact):**
 - `CONFIG_PM_ENABLE` is off, so there is no DFS and no automatic light sleep.

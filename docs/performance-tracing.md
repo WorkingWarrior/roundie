@@ -182,15 +182,172 @@ ticks (ready by SysTick median 4991 µs), as decided.
 ## 7. Observations, not fixed
 
 - io_worker polls every 10 ms (main/io_worker.c) with four mutex operations
-  per pass: the largest single source of trace events (402/s).
+  per pass: the largest single source of trace events (402/s). Fixed in E5b
+  (§9).
 - The assist-debug stack monitor fires spuriously 170–310 times a second
   while an application runs (each hit is counted and ignored, M9.1).
 - `HEALTH` (main/recovery_diagnostics.c) builds its reply in 1024 bytes and
   sends nothing when longer numbers overflow it (seen after a motion run on
-  0.3.145-cal).
+  0.3.145-cal). Fixed in E5b (§9.5).
 
 ## 8. Kept data
 
 Summaries of every capture above are in `tools/trace/baselines/` (analyzer
-output, `--loaded`). Raw captures and their ELFs are kept outside Git in
+output, `--loaded`; the E5b idle captures are `tools/trace/idle.py` output). Raw captures and their ELFs are kept outside Git in
 `trace-archive/` (ignored).
+
+## 9. E5b: idle discipline
+
+Roadmap E5b; architecture-conformance §13 P1–P6, P9. Principle: a system
+task works only in response to a real event or a real deadline.
+
+### 9.1 Changes (fact: source)
+
+| # | Task | Before | After |
+|---|---|---|---|
+| P1 | GUI (`main`) | sleeps at most 10 ms, polls the UI FIFO and the power mailbox | sleeps until LVGL's next timer, at most `GUI_POLL_MS` (33 ms), on a binary semaphore given by the UI bridge (create, update, destroy, transition, inject), the launcher (status change) and the power manager (screen request, battery alert, message) |
+| P2 | `system_worker` | non-blocking serial read every 10 ms | `select()` on the USB serial fd and an `eventfd` the power manager writes; timeout = next deadline (5 s sensor sample) capped by a 1 s heartbeat; 10 ms only while the boot check, an OTA transfer, a deferred Safe Mode restart or a power command/sleep is in progress |
+| P3 | `io_worker` | 10 ms poll | task notification from every producer (queue send, `storage4` submit, executor unload, launcher, watch face store, storage import request/cancel/decision); 1 s heartbeat; 10 ms steps only while an import runs |
+| P4 | executor | wakes every tick, also UNLOADED | no deadline (`ROUNDIE_ELF_WAIT_NONE`) while nothing is loaded and no control is pending; woken by submit/kick |
+| P6 | executor | TWDT add + delete on every step | subscribed while a step runs and kept for `WATCH_KEEP_US` (TWDT/4) afterwards; reset instead of re-add |
+
+The wake hooks are function pointers registered at start (`_Atomic` or read
+under the owner's lock) and called after the lock is released.
+
+**Pitfall (fact, 0.3.171):** the GUI task's notification index 0 belongs to
+the LCD DMA flush-done ISR (`CONFIG_FREERTOS_TASK_NOTIFICATION_ARRAY_ENTRIES=1`).
+A first P1 version woke the GUI with `xTaskNotifyGive`; a wake consumed a
+flush completion, the flush wait timed out ("LCD transfer completion
+timeout") and BootGuard entered Safe Mode (core / boot loop). The wake is
+therefore a binary semaphore (0.3.172). Rule: a task notification may be
+used as a wake only by a task that owns no other notification user.
+
+**Heartbeats kept (decision, E5b):** each covers work that has no wake
+source yet:
+- `system_worker` 1 s: its TWDT subscription, BootGuard ticks and persistence
+  sync, the OTA claim release;
+- `io_worker` 1 s: its TWDT subscription, the 10 s expiry of an interrupted
+  transfer (packages, faces, RE1), a change of the admission policy;
+- GUI 33 ms (`LV_DEF_REFR_PERIOD`): LVGL's indev read timer (touch is polled
+  over I²C), the BOOT button, the power policy (screen timeout), the face and
+  storage screens. Removing it needs event-mode LVGL input with touch and BOOT
+  interrupts: not part of E5b.
+
+### 9.2 E5a discrepancy (fact)
+
+The review's P4 ("100 wakes/s on core 1") was from code reading; the E5a idle
+capture (0.3.166, `i166`) showed no executor on core 1. Both were true: the
+executor task is created lazily by the first launch. Before any application
+started there was no task; after the first launch it woke every tick for the
+rest of the boot, also UNLOADED (`wait_ticks(10000)` = 1 tick at HZ=100).
+The idle captures were taken after boot without a launch.
+
+### 9.3 P6 measurement (fact, 1.85B, instrumented build)
+
+Per step before E5b: `esp_task_wdt_add` 11.2 µs + `esp_task_wdt_delete`
+7.0 µs (IDF 6.1, `add_entry` calls `calloc`); `esp_task_wdt_reset` 2.3 µs.
+With the kept subscription a step costs one reset. The guarantee is kept:
+a callback that does not return within the TWDT timeout still triggers the
+watchdog; an executor idle longer than `WATCH_KEEP_US` unsubscribes, so an
+idle executor is never reported.
+
+### 9.4 Before and after (fact, 1.85B)
+
+Idle, screen on, no application, 18–19 s SystemView window
+(`tools/trace/baselines/i166-idle-before.json`, `i173-idle-e5b.json`;
+trace builds 0.3.166 and 0.3.173-e5bt, trace tasks excluded):
+
+| | before (0.3.166) | after (0.3.173) |
+|---|---|---|
+| core 0 task runs/s | 243.1 | 50.3 |
+| `system_worker` runs/s | 81.9 | 2.3 |
+| `io_worker` runs/s | 79.9 + 0.3 (core 1) | 0.9 + 0.1 (core 1) |
+| GUI (`main`) runs/s | 80.4 | 46.1 |
+| `rep_executor` | not created | not created (P4 shown by code and host test) |
+| core 0 busy (without trace tasks) | 16.9 % | 4.2 % |
+| core 0 longest quiet span | 216 ms | 178 ms |
+
+The busy share is the trace build's, inflated by SystemView; it compares
+the two builds, not absolute production load. Idle quiet spans still end at
+the 100 Hz SysTick (median about 9.4 ms on core 0, 10 ms on core 1):
+tickless idle needs `CONFIG_PM_ENABLE`, which stays off (no automatic light
+sleep, decision).
+
+Production images, `run_rep4_diag.py --only bench --bench-seconds 20`
+(base 0.3.167-base = ffa6621 vs 0.3.172-e5b):
+
+| | base | E5b |
+|---|---|---|
+| `callback_max_us` | 323 | 299 |
+| `latency_max_us` | 127 | 120 |
+| events / ticks | 1399 / 400 | 1398 / 400 |
+| over budget, coalesced, dropped | 0, 0, 0 | 0, 0, 0 |
+| `load_us` | 19035 | 9470 |
+
+Full REP4 runner (bench, motion, ui, audio out/in, storage, launcher):
+0.3.169 (P3, P4, P6), 0.3.172 (P1–P4, P6) and 0.3.174 (with §9.5) each
+64 PASS, 0 FAIL. Since 0.3.172 booted: no "LCD transfer completion timeout";
+the only resets are the runner's deliberate fault steps; the board ends on
+0.3.174, VALID, not in Safe Mode.
+
+**Pending:** current draw (no meter, M8-B §9). Wake count is a proxy only;
+with the tick still running the saving is unmeasured.
+
+### 9.5 HEALTH reply (fact)
+
+The STATUS record with HEALTH measured 1016 of 1024 bytes on 0.3.172; with
+every field at its widest (63-byte `fault_app`, 32-byte version, 16-byte
+labels, 10-digit counters) it is about 1370 bytes, and the whole reply was
+dropped. The buffer is 1536 bytes (static, system worker only), below the
+2048-byte USB serial TX ring. Host test `test_boot_guard` fills every field
+to its width; with 1024 bytes it fails (mutation checked).
+
+### 9.5a Tests of the wakes (fact: host)
+
+- `test_elf`: the executor's wait hint is `ROUNDIE_ELF_WAIT_NONE` when
+  suspended or unloaded, a UI error wakes the executor, and every accepted
+  `storage4` write wakes io_worker. Mutation: removing the `storage4` wake
+  fails the test.
+- `test_boot_guard`: HEALTH at full field width (mutation: 1024 bytes fails).
+- Not host-tested: the GUI, `system_worker` and power-manager wakes (they
+  live in `main/`, which has no host harness). A missing wake there only adds
+  latency up to the 33 ms GUI cap or the 1 s heartbeat; it cannot lose work.
+  The board runner covers them functionally (ui, launcher, power steps),
+  not their latency.
+
+### 9.6 Analysed, not changed
+
+**P5, batch yield (analysis).** A batch that used its budget yields with
+`vTaskDelay(1)` (`executor.c`), which ends at core 1's next tick: 14.8 ms per
+yield and 37 % of a flood (F5, measured earlier). Options:
+- `taskYIELD()`: runs only equal priority; tasks below the executor
+  (priority 2: IDLE1, its TWDT feed) still starve. Rejected alone.
+- an esp_timer one-shot of about 1 ms plus a semaphore wait: lower
+  priorities run, the yield ends at the deadline instead of the tick. The
+  §6 measurement showed an esp_timer costs 4.5 µs but 30 µs per event in
+  executor cache effects (hypothesis); it would apply only to saturated
+  batches.
+- a larger budget: fewer yields, longer GUI and worker latency.
+Recommendation: the esp_timer yield, measured with `rep4_bench` flood and
+the motion diagnostic, in F5. Not in E5b.
+
+**P9, storage quota scan (analysis).** Each write rescans the application's
+directory to enforce its quota (9.3 ms per file, round trips 330–420 ms,
+F8). A RAM usage cache per application (built at first use, adjusted on
+write, truncate, remove and rename, dropped when storage mode or MTP
+changes the files) removes the scan. It touches data integrity (a wrong
+cache allows a quota overrun), so it needs its own fault-injection tests:
+power loss mid-write, USB mass-storage changes, cache rebuild. Not in E5b.
+
+### 9.7 Remaining issues
+
+- **I²C / motion starvation (hypothesis).** On the P6 instrumented layout
+  only, a QMI8658 NACK made the priority-4 motion task (core 1) busy-wait in
+  the I²C driver and starve the priority-2 executor until the TWDT fired. Not
+  reproduced on production images. Pending: fault-injected NACK, measure the
+  executor gap.
+- The GUI 33 ms poll (§9.1) remains, and so does the UI transition wait: the
+  caller (an application UI transition, bounded at 1 s) polls for completion
+  every 10 ms.
+- Heartbeats of 1 s in `system_worker` and `io_worker`.
+- Energy PENDING.

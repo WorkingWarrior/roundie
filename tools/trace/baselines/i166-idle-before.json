@@ -1,0 +1,102 @@
+{
+ "seconds": 18.995,
+ "overflows": 16,
+ "cores": {
+  "0": {
+   "busy_pct": 26.448,
+   "busy_pct_without_trace_tasks": 16.942,
+   "isr_pct": 0.182,
+   "runs_per_s": 292.2,
+   "runs_per_s_without_trace_tasks": 243.1,
+   "tasks": {
+    "system_worker": {
+     "runs_per_s": 81.9,
+     "cpu_pct": 3.719
+    },
+    "main": {
+     "runs_per_s": 80.4,
+     "cpu_pct": 6.823
+    },
+    "io_worker": {
+     "runs_per_s": 79.9,
+     "cpu_pct": 5.832
+    },
+    "trace_sleep": {
+     "runs_per_s": 25.0,
+     "cpu_pct": 6.698
+    },
+    "trace_cal": {
+     "runs_per_s": 24.1,
+     "cpu_pct": 2.808
+    },
+    "esp_timer": {
+     "runs_per_s": 0.9,
+     "cpu_pct": 0.006
+    }
+   },
+   "isr_per_s": {
+    "FROM_CPU_INTR0": 291.1,
+    "SysTick": 91.6,
+    "SYSTIMER_TARGET0": 80.1,
+    "I2C_EXT0": 1.9,
+    "SYSTIMER_TARGET2": 0.9
+   },
+   "idle_to_task_us": {
+    "count": 1546,
+    "mean": 9083.0,
+    "median": 8685,
+    "p90": 8719,
+    "p99": 8729,
+    "max": 215880
+   },
+   "idle_quiet_us": {
+    "count": 1586,
+    "mean": 8808.9,
+    "median": 8641,
+    "p90": 8675,
+    "p99": 8683,
+    "max": 215585
+   },
+   "discarded": 0
+  },
+  "1": {
+   "busy_pct": 0.242,
+   "busy_pct_without_trace_tasks": 0.242,
+   "isr_pct": 0.0,
+   "runs_per_s": 0.4,
+   "runs_per_s_without_trace_tasks": 0.4,
+   "tasks": {
+    "io_worker": {
+     "runs_per_s": 0.3,
+     "cpu_pct": 0.018
+    },
+    "system_worker": {
+     "runs_per_s": 0.1,
+     "cpu_pct": 0.001
+    }
+   },
+   "isr_per_s": {
+    "SysTick": 90.3,
+    "SYSTIMER_TARGET1": 80.0,
+    "FROM_CPU_INTR1": 0.4
+   },
+   "idle_to_task_us": {
+    "count": 4,
+    "mean": 122517.5,
+    "median": 197105,
+    "p90": 214263,
+    "p99": 214263,
+    "max": 214263
+   },
+   "idle_quiet_us": {
+    "count": 1516,
+    "mean": 11127.1,
+    "median": 9978,
+    "p90": 9978,
+    "p99": 9978,
+    "max": 214005
+   },
+   "discarded": 7
+  }
+ }
+}

@@ -217,6 +217,14 @@ Użytkownik przyjął wnioski [przeglądu zgodności architektury](architecture-
 
 **Zależności i nakład.** E5a, **S–M**.
 
+**Stan (2026-12-10): wykonane, z otwartymi punktami.** Szczegóły i dane: [performance-tracing.md §9](performance-tracing.md).
+- Fakt (1.85B, ślad SystemView w spoczynku, ekran włączony, bez aplikacji): uruchomienia zadań na rdzeniu 0 spadły z 243/s (0.3.166) do 50/s (0.3.173); `system_worker` 81,9 → 2,3/s, `io_worker` 79,9 → 0,9/s, GUI 80,4 → 46,1/s. Bezczynny executor nie budzi się już co tick (P4).
+- Fakt: P6 zmierzone (dodanie 11,2 µs + usunięcie 7,0 µs na krok, reset 2,3 µs), naprawione utrzymaniem subskrypcji TWDT. Odpowiedź `HEALTH` mieści się w nowym buforze (test hosta z mutacją).
+- Fakt: `rep4_bench` bez regresji (`latency_max_us` 127 → 120, `callback_max_us` 323 → 299); pełny runner REP4 64 PASS na 0.3.172; host 320 PASS; sześć wariantów firmware i desktop bez ostrzeżeń.
+- Decyzja: zostają heartbeaty 1 s (`system_worker`, `io_worker`) i limit 33 ms w GUI (dotyk przez I²C, BOOT, polityka ekranu); tryb zdarzeniowy wejścia LVGL wymaga przerwań dotyku i BOOT — poza E5b. Bez automatycznego light sleep; tick 100 Hz nadal kończy okresy bezczynności.
+- P5 i P9 tylko przeanalizowane (rekomendacje w §9.6), bez zmian kodu.
+- PENDING: pobór prądu (brak miernika); hipoteza zagłodzenia executora przez zadanie `motion` przy NACK QMI8658 (widziane tylko na buildzie instrumentowanym P6).
+
 ## EABI-F — uporządkowanie kontraktu przed zamrożeniem
 
 **Zakres.** Przegląd §16, pozycje 1–8, oraz poprawki dokumentacji D12, zgodnie z decyzjami powyżej. Bramka: testy hosta, mutacje zmienionych sprawdzeń, sześć wariantów firmware i desktop, 1.85B. **M.**
