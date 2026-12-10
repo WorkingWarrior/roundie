@@ -49,6 +49,14 @@ Steps:
          that session, then suspends and resumes the application, which must
          end the next one; audio_out.txt is read with RE1 APPDATA, then STOP,
          UNLOAD and the accounting; --cycles times. A speaker is audible.
+  audio_in the audio_in service (section 12.7): the rep4_audio_in
+         application records, checks that every frame is read or buffered,
+         plays a 1 kHz sine through audio_out at the same rate and must hear
+         it in its own recording (TONE_RATIO times the quiet level); the
+         runner suspends and resumes it, which must end the session; then a
+         closed session must free the microphones; audio_in.txt is read with
+         RE1 APPDATA, then STOP, UNLOAD, the accounting and RA1 STATUS (no
+         capture left); --cycles times. The room should be quiet.
 """
 
 import argparse
@@ -72,6 +80,7 @@ POWER_ID = "org.roundie.rep4power"
 DISPLAY_ID = "org.roundie.rep4display"
 MOTION_ID = "org.roundie.rep4motion"
 AUDIO_OUT_ID = "org.roundie.rep4audioout"
+AUDIO_IN_ID = "org.roundie.rep4audioin"
 BENCH_ID = "org.roundie.rep4bench"
 
 
@@ -612,6 +621,42 @@ class Runner:
                     audio.get("stream") == 0, stop_unload_s=round(took, 3), stopped=STATES[stopped["state"]],
                     audio_stream=audio.get("stream"), **account)
 
+    def audio_in(self, cycles):
+        install_s = self.install(self.elf_dir / "rep4_audio_in.app.elf", AUDIO_IN_ID, "REP4 audio in")
+        self.record("audio_in install", True, install_s=round(install_s, 2))
+        try:
+            for index in range(cycles):
+                self.audio_in_cycle(index)
+        finally:
+            self.remove(AUDIO_IN_ID)
+
+    def audio_in_cycle(self, index):
+        offset, running = self.launch(AUDIO_IN_ID)
+        instance = running["instance"]
+        # The marker only times the suspend; the file carries the result.
+        suspend_ready = self.wait_log(r"DIAG mic ready for suspend", offset, 20) is not None
+        self.control("suspend", instance)
+        suspended = self.wait_state({"SUSPENDED"}, 5)
+        time.sleep(0.5)
+        self.control("resume", instance)
+        resumed = self.wait_state({"RUNNING"}, 5)
+        report = self.report_file(AUDIO_IN_ID, "audio_in.txt", instance, 45,
+                                  ("DIAG mic report written", offset))
+        fresh = report.get("instance") == str(instance) and report.get("done") == "1"
+        values = {key: int(value) for key, value in report.items() if re.fullmatch(r"-?\d+", value)}
+        checks = (fresh and values.get("fail", 1) == 0 and values.get("pass", 0) > 0 and values.get("phase") == 7)
+        self.record(f"audio_in[{index}] checks", checks and STATES[suspended["state"]] == "SUSPENDED" and
+                    STATES[resumed["state"]] == "RUNNING", report=report, suspend_ready=suspend_ready)
+        stopped, unloaded, took = self.stop_unload(instance)
+        account = self.accounting(unloaded)
+        audio = self.json_tool("roundie_audio.py", "status", check=False)
+        self.record(f"audio_in[{index}] reclaim", account["state"] == "UNLOADED" and account["alloc"] == 0 and
+                    account["outstanding"] == 0 and account["error"] == "" and
+                    account["acquired"] == account["released"] + account["reclaimed"] and
+                    audio.get("stream") == 0 and audio.get("capture") == 0, stop_unload_s=round(took, 3),
+                    stopped=STATES[stopped["state"]], audio_stream=audio.get("stream"),
+                    capture=audio.get("capture"), **account)
+
     def fault(self, number):
         elf = self.elf_dir / f"rep4_fault{number}.app.elf"
         self.install(elf, FAULT_ID, f"ABI4 Fault {number}")
@@ -754,6 +799,8 @@ def main():
             runner.motion(args.cycles)
         if "audio_out" in only:
             runner.audio_out(args.cycles)
+        if "audio_in" in only:
+            runner.audio_in(args.cycles)
         if "bench" in only:
             runner.bench(args.bench_seconds)
         if "fault" in only:
