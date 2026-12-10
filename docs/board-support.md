@@ -15,7 +15,12 @@ pull request #1 and were checked on that board on 2026-11-17
 ([battery semantics](hardware-audit-1.75c.md#battery-semantics-on-this-change-2026-11-17)).
 One tested unit does not validate the board as a whole.
 
-**Not implemented on either board:** the ES7210 microphone ADC. The QMI8658
+The ES7210 microphone ADC is implemented on the 1.85B only
+(`roundie_board_microphone_start`, two microphones, I²S full duplex with the
+speaker, gain set to 30 dB after creating the device to work around an
+esp_codec_dev 1.6.2 bug), verified on that board (docs/device-services.md
+§12.8); the physical microphone-to-channel mapping is PENDING. The 1.75C
+reports no microphone. The QMI8658
 IMU has a polled driver (`qmi8658.c`, `ROUNDIE_BOARD_CAP_MOTION`) on both
 boards, verified on the 1.85B only (docs/device-services.md §12.9). The 1.75C
 device results include both, from firmware that also carried microphone and

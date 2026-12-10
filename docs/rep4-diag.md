@@ -182,6 +182,20 @@ python3 tools/hardware_validation/run_rep4_diag.py --port /tmp/roundie.tty --log
   runner's actions. The application writes `audio_out.txt`, read with
   `RE1 APPDATA`; the reclaim checks after STOP + UNLOAD include RA1
   `status` reporting no system stream.
+- `audio_in`: the microphone service (docs/device-services.md §12.8),
+  application `rep4_audio_in` (`examples/rep4_diag_elf/audio_in.c`, manifest
+  permission `MIC`), run `--cycles` times; it plays a 1 kHz tone, so the
+  room should be quiet. It checks discovery, the permission, describe and
+  the arguments; records 1 s at 16 kHz and checks that read plus buffered
+  bytes equal the recorded frames with no overrun; checks that `audio_out`
+  at another rate is `BUSY`; plays a 1 kHz sine through `audio_out` at the
+  same rate and requires its 1 kHz level in the recording to be 8 times the
+  quiet level. After "ready for suspend" the runner suspends and resumes
+  it, which must end the session `SUSPENDED`; a session closed by handle
+  must free the microphones within 500 ms. It also times its own slowest
+  callback and `on_start`. The application writes `audio_in.txt`, read with
+  `RE1 APPDATA`; the reclaim checks include RA1 `status` reporting no
+  capture (`capture` 0).
 
 ## Results on the Waveshare ESP32-S3-Touch-LCD-1.85B (2026-12-09)
 

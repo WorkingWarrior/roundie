@@ -8,6 +8,13 @@ checks are PENDING.** The user chose the speaker only
 (§5.2) and in the hardware list (§3); this page is the design record. Labels
 follow AGENTS.md: **fact**, **proposal**, **assumption**, **experiment**.
 
+**Update, 2026-12-10:** microphone input now exists on the 1.85B (capture
+engine `components/roundie_audio/capture.c`, ABI 4 service `audio_in`). Its
+design record, measurements and pending items are in
+[device-services.md §12.7–12.8](device-services.md); the RA1 diagnostic
+commands `MIC`, `MICRESULT`, `MICW` and `MICDUMP` (`tools/roundie_audio.py
+mic`, `micresult`) record through the capture path for bring-up.
+
 ## Hardware facts (Rev1.1 schematic, hash `d4333dcc…9b6d`, drawing only)
 
 | Part | Fact |

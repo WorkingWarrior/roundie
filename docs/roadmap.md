@@ -143,6 +143,22 @@ Kontrakt ABI 4 ([device-services.md](device-services.md) §12.6–12.7) zmienia 
 - przy wyłączniku ES7210 i I²S RX pozostają wyłączone;
 - dyktafon zapisuje 16 kHz mono do `/storage` bez utraty danych.
 
+**Stan (2026-12-10).** Usługa `audio_in` 1.0 w ABI 4 jest zaimplementowana i sprawdzona na 1.85B (0.3.164, 3 z 3 przebiegów). Aplikacja `rep4_audio_in` używa wyłącznie publicznego SDK. Nagrywa 16 kHz stereo bez przepełnień, a ton 1 kHz z `audio_out` przy tej samej częstotliwości słyszy we własnym nagraniu (344–455 LSB wobec 2 LSB ciszy). Wynik pochodzi z jej pliku i odpowiedzi RA1, nie z logu. Ustalone fakty sprzętowe:
+
+- błąd wzmocnienia w esp_codec_dev 1.6.2 (0 dB zamiast 30 dB) poprawiony w kodzie płytki;
+- stan przejściowy po ponownym uruchomieniu ES7210 usuwany przez odrzucenie 320 ms;
+- `open` przy innej częstotliwości niż drugi kierunek zwraca `BUSY`.
+
+Otwarcie kodeka blokowało executor aplikacji na 39–56 ms. Zadanie przechwytywania otwiera teraz kodek z priorytetem niższym niż executor (callback 49 ms → 0,4 ms).
+
+Bramka spełniona częściowo:
+
+- duplex przy tej samej częstotliwości: spełniony na 1.85B.
+- **PENDING:** mapowanie kanałów (test dotyku, wymaga użytkownika), wskaźnik nagrywania, globalny wyłącznik i `REVOKED`, zgoda przy instalacji, alarm `CLOCK` (E4), dyktafon.
+- 1.75C: **BLOCKED** (brak płytki).
+
+Szczegóły: [device-services.md §12.7–12.8](device-services.md).
+
 **Zależności i nakład.** E4c, EABI, **M**. Ryzyka: brak pewności co do obsadzenia mikrofonów i wpływu wspólnego MCLK na jakość nagrania.
 
 ## E3 — konfiguracja z Managera i trwałe alarmy

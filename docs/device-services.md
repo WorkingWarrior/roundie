@@ -1042,7 +1042,7 @@ roadmap stage, following this text, and report `ABSENT` until then.
 | 0x04 | `input` | subscription (gesture records) | paused | E2 |
 | 0x05 | `draw` | session (canvas), lent frames, operation | frames refused (`BUSY`) | E6 |
 | 0x06 | `audio_out` | session | revoked | EABI; E4c |
-| 0x07 | `audio_in` | session | revoked | after E4c |
+| 0x07 | `audio_in` | session | revoked | E4d; implemented 1.85B (§12.8) |
 | 0x08 | `motion` | subscription | paused | E5 |
 | 0x09 | `power` | state read, subscription, lease | leases revoked | EABI (state); leases later |
 | 0x0A | `time` | state read, subscription | paused | EABI |
@@ -1336,21 +1336,99 @@ Tests:
   direction runs returns `REP_ERR_BUSY`.
 - An alarm preempts output immediately; it preempts input only if the alert
   needs the clocks at another rate.
-- **PENDING:** duplex on both boards (play a tone while recording; criterion:
-  no clock glitch on either stream, echo level measured).
-- **Status:** output arbitration implemented for one case: the diagnostic
-  tone and melody preempt an ABI 4 `audio_out` session (§12.6). The `busy`
-  flag is still the lock for everything else; alarms (E4), `audio_in` and
-  duplex are not arbitrated yet.
+- **Duplex, 1.85B (fact, 0.3.152–0.3.164):** IDF creates the I²S pair full
+  duplex (the RX channel is switched to slave of TX). Recording while the
+  speaker plays at the same rate gave 0 overruns and 0 underruns; the
+  1 kHz tone played by `audio_out` is heard by `audio_in` at 344–455 LSB
+  (volume 60, half-scale sine) against 2 LSB without it (§12.8). 1.75C:
+  **BLOCKED** (no board).
+- **Status:** a rate claim (`roundie_audio_rate_claim`, under one spinlock)
+  records the rate of each direction. A direction opening at another rate
+  than the running one is refused: `audio_in.open` and `audio_out.open`
+  return `REP_ERR_BUSY` (host test and board). System sounds (diagnostic
+  tone, melody) take the input's rate when a capture runs, so they never
+  end a recording. Output preemption: the diagnostic tone and melody preempt
+  an ABI 4 `audio_out` session (§12.6). Not implemented: alarms (E4),
+  priorities beyond that, `PREEMPTED` and `REVOKED` for `audio_in` (the
+  reasons exist; nothing produces them yet).
 
 ### 12.8 `audio_in`
 
 `open(rate, channels, flags)`, `read(buffer, capacity)` (copy-out, never
 blocks), optional coalesced `LEVEL` events. Permission `MIC`; indicator and
-global switch per §7.1. `describe`: microphone count and channel mapping,
-rates. **PENDING:** populated microphones and ES7210 channel mapping per board
-(record each channel with a tap near each port; criterion: documented mapping,
-unused channels near silence).
+global switch per §7.1. `describe`: rates, channels, populated microphones,
+ring size, warm-up.
+
+**Status: IMPLEMENTED, EXPERIMENTAL (ABI 4 not frozen).** Header
+`include/rep/rep4_audio_in.h` (major 1, minor 0, features `F_PCM16`,
+`F_DUPLEX`); service `components/roundie_elf/audio_in4.c` with pure parts in
+`audio_in4_state.c`; capture engine `components/roundie_audio/capture.c`.
+
+- Engine (decision): one capture task (`audio_in`, priority 4, unpinned)
+  reads 256-frame stereo chunks from the ES7210, converts them to the
+  session's channel count and stores whole chunks in a 16 KiB PSRAM ring
+  (256 ms at 16 kHz stereo); a chunk that does not fit is dropped and counted
+  as an overrun. `read` copies whole frames out under a mutex never held
+  across codec calls. The codec always runs 16-bit stereo, as the speaker
+  does, because the clocks are shared.
+- Warm-up (fact, 1.85B, 0.3.157–0.3.159): `es7210_stop` powers the inputs
+  down; on the next start the output saturates for about 32 ms, then a DC
+  offset decays with a time constant of about 33 ms at 16 kHz (constant in
+  samples: high-pass filter). The engine drops the first 320 ms and at
+  least 5120 frames (`ROUNDIE_AUDIO_CAPTURE_WARMUP_*`); residual DC after
+  that is at most 6 LSB. Open to first data 370–450 ms (740 ms at 8 kHz).
+- Gain (fact): esp_codec_dev 1.6.2 does not store the ES7210 gain and
+  `esp_codec_dev_open` reapplies 0 dB (registers 0x43/0x44 read 0x10 during
+  capture). The 1.85B board code sets 30 dB after creating the device
+  (`BOARD_MIC_GAIN_DB`); the registers then read 0x1A. Silence floor at
+  30 dB: RMS 10–12 LSB at 8/16/32/48 kHz, 37–39 LSB at 24 kHz (observed,
+  cause not established).
+- Codec open and the executor (fact, 0.3.161–0.3.164): `esp_codec_dev_open`
+  takes 68–89 ms. Woken by `open` from an application callback, the capture
+  task at priority 4 held core 1 for 39–56 ms of it, so `on_start` took
+  49 ms and the runtime's `callback_max_us` was 56.8 ms. The task now opens
+  the codec at priority 1, below the Application Executor; the wake returns
+  in 52–61 µs, `on_start` takes 0.4 ms, `callback_max_us` 2.0 ms. Which part
+  of the open keeps the CPU is not established (I²C waits on semaphores).
+- Permission (decision for the MVP): declaring `MIC` in the manifest grants
+  it (`service_info.permission` = `GRANTED`); without it `service_get`
+  returns `REP_ERR_DENIED`. **PENDING:** install-time consent in Manager,
+  the per-application switch, the Quick Settings global switch and the
+  recording indicator (§7.1, §7.3); `REVOKED` is not produced yet.
+- End reasons: suspend `SUSPENDED`, stop `STOPPED`, codec failure `FAILED`
+  (`REP_ERR_IO`); the completion carries the session's overruns and frames.
+  A handle closed by the application ends the capture with no completion.
+- Host tests: `tests/test_rep4_audio_in.c` (arguments, end-reason mapping,
+  state, level event) and `test_elf.c` mode 11 (permission refused without
+  `MIC`, arguments, `BUSY` for a second session and for a speaker at
+  another rate, `read` of whole frames, state, coalesced level events,
+  failure, close, suspend, stop leaving no capture and no subscription).
+  T1–T3 cover `rep4_audio_in.h` (8 targets, host compilers, C++).
+- Mutation: 6 mutants of `audio_in4.c`/`audio_in4_state.c`, 4 killed, 2
+  equivalent: skipping the level post when nobody subscribes (an
+  optimisation; posting to no subscriber is a no-op) and clearing the
+  early-end serial (serials are never reused).
+- Board (1.85B, 0.3.164): application `rep4_audio_in`
+  (`examples/rep4_diag_elf/audio_in.c`, public SDK only) and
+  `run_rep4_diag.py --only audio_in`; the result comes from `audio_in.txt`
+  (RE1 APPDATA) and the runner's RA1 `STATUS` (`capture` 0 after unload).
+  Per run 446 checks: discovery, permission, describe and arguments; 1 s at
+  16 kHz stereo with read + buffered = frames and no overrun; a second open
+  `BUSY`; `audio_out` at 8 kHz `BUSY`; a 1 kHz sine through `audio_out` at
+  16 kHz heard in the recording (TONE_RATIO 8 required; measured 344–455 LSB
+  against 2 LSB, i.e. above 150×); runner suspend and resume end the
+  session `SUSPENDED`; a session closed by handle frees the microphones
+  (open again after 100–110 ms); STOP + UNLOAD with acquired = released +
+  reclaimed. 3 of 3 runs PASS; `audio_out` 3 of 3 PASS on the same image.
+- Measured (0.3.164, 3 runs, 50 ms tick): `read` of up to 2048 B 34 µs mean
+  including two `monotonic_us` calls; quiet level 8–9 LSB mean absolute
+  value; slowest callback in the application 2.0 ms (reading and analysing
+  50 ms of audio).
+- **PENDING (needs the user):** which physical microphone feeds which
+  channel (tap test near each port; criterion: documented mapping).
+- **Hypothesis:** a single spike (up to 29696) in the first session after a
+  rate change, when the speaker also reopens at the new rate, is the ES8311
+  reconfiguring (acoustic pop). Not verified.
 
 ### 12.9 `motion`
 
