@@ -221,9 +221,22 @@ Użytkownik przyjął wnioski [przeglądu zgodności architektury](architecture-
 - Fakt (1.85B, ślad SystemView w spoczynku, ekran włączony, bez aplikacji): uruchomienia zadań na rdzeniu 0 spadły z 243/s (0.3.166) do 50/s (0.3.173); `system_worker` 81,9 → 2,3/s, `io_worker` 79,9 → 0,9/s, GUI 80,4 → 46,1/s. Bezczynny executor nie budzi się już co tick (P4).
 - Fakt: P6 zmierzone (dodanie 11,2 µs + usunięcie 7,0 µs na krok, reset 2,3 µs), naprawione utrzymaniem subskrypcji TWDT. Odpowiedź `HEALTH` mieści się w nowym buforze (test hosta z mutacją).
 - Fakt: `rep4_bench` bez regresji (`latency_max_us` 127 → 120, `callback_max_us` 323 → 299); pełny runner REP4 64 PASS na 0.3.172; host 320 PASS; sześć wariantów firmware i desktop bez ostrzeżeń.
-- Decyzja: zostają heartbeaty 1 s (`system_worker`, `io_worker`) i limit 33 ms w GUI (dotyk przez I²C, BOOT, polityka ekranu); tryb zdarzeniowy wejścia LVGL wymaga przerwań dotyku i BOOT — poza E5b. Bez automatycznego light sleep; tick 100 Hz nadal kończy okresy bezczynności.
+- Decyzja: zostają heartbeaty 1 s (`system_worker`, `io_worker`) i limit 33 ms w GUI (dotyk przez I²C, BOOT, polityka ekranu); tryb zdarzeniowy wejścia LVGL wymaga przerwań dotyku i BOOT — poza E5b. Zastąpione w E5b.1. Bez automatycznego light sleep; tick 100 Hz nadal kończy okresy bezczynności.
 - P5 i P9 tylko przeanalizowane (rekomendacje w §9.6), bez zmian kodu.
 - PENDING: pobór prądu (brak miernika); hipoteza zagłodzenia executora przez zadanie `motion` przy NACK QMI8658 (widziane tylko na buildzie instrumentowanym P6).
+
+## E5b.1 — dokończenie dyscypliny bezczynności
+
+**Zakres.** GUI bez cyklicznego pollingu w spoczynku (przerwania dotyku i BOOT, oczekiwanie na zdarzenia i najbliższy rzeczywisty termin), bez pollingu zakończenia przejścia UI co 10 ms, ocena heartbeatów `system_worker` i `io_worker`, kontrolowana iniekcja NACK QMI8658, kolejne OTA i rollback, powtórzenie pomiarów E5b oraz pełnej walidacji. Bez automatycznego light sleep, bez zmian taktowania CPU i tick rate, ABI 1–3 bez zmian, ABI 4 niezamrożone.
+
+**Stan (2026-12-15): wykonane, z punktami PENDING.** Szczegóły: [performance-tracing.md §10](performance-tracing.md).
+- Fakt (1.85B, ślad SystemView w spoczynku, bez aplikacji): uruchomienia zadań na rdzeniu 0 50,3/s (E5b) → 5,9/s przy włączonym ekranie i 4,1/s przy wyłączonym; GUI 46,1 → 2,4/s, przy wyłączonym ekranie 0; zajętość rdzenia 0 4,2 % → 0,62 %.
+- Fakt: dotyk i BOOT budzą GUI przerwaniem; LVGL czyta dotyk co 33 ms tylko w trakcie dotyku. Przejście UI czeka na własnym semaforze zamiast pollingu (test hosta z mutacją). Semafor wybudzenia GUI i powiadomienie DMA LCD pozostają rozdzielone. Spinnery nie animują się w tle.
+- Decyzja: heartbeat `system_worker` 5 s po STABLE (TWDT 10 s), `io_worker` 5 s, gdy nie może trwać żaden transfer ani cykl życia; zmiana dopuszczenia aplikacji budzi `io_worker`. Sprawdzanie tarczy co 1 s zostaje (tylko przy widocznej tarczy).
+- Fakt: iniekcja NACK (`RS1 IMUNACK`, tylko build deweloperski) nie powoduje TWDT, resetu ani Safe Mode; nieudany odczyt trwa 234–482 µs. Znaleziony i naprawiony błąd: nieudany start czujnika w czasie NACK zostawiał usługę bez próbek dla kolejnych subskrypcji; teraz start i odczyt ponawiane z backoffem 100 ms → 1 s; czysty cykl po iniekcji PASS.
+- Fakt: rollback — uzbrojony obraz `0.3.182-rollback-test` zresetował się przed potwierdzeniem, powrót do 0.3.181 VALID (drugi slot ABORTED); kolejne OTA 0.3.183 VALID.
+- Fakt (0.3.183, produkcyjny): pełny runner REP4 64 PASS, 0 FAIL; `rep4_bench` bez regresji (`latency_max_us` 120 → 122, `callback_max_us` 299 → 311, 0 przekroczeń budżetu, 0 zgubionych); benchmark pełnych klatek GUI 25,0 fps (sufit 33 ms przy 100 Hz); host 319 PASS, 1 pominięty; sześć wariantów firmware i desktop bez ostrzeżeń.
+- PENDING: fizyczny test przytrzymania, przeciągania i zwolnienia dotyku oraz debouncingu BOOT; pobór prądu (brak miernika); hipoteza magistrali trzymanej w stanie zajętości (tylko oszacowanie ze źródła); panika w animacji spinnera po ~66 h przy rozładowanej baterii (hipoteza, test długotrwały na zasilaniu USB).
 
 ## EABI-F — uporządkowanie kontraktu przed zamrożeniem
 
@@ -273,4 +286,4 @@ Wspólny zakres obejmuje worker sieciowy, konfigurację z Managera, ograniczone 
 - Tarcze w stylu VFD i C64 korzystają z istniejącego RWF, jego typografii i kolorów. To osobna dostawa od REP i nie wymaga nowego API grafiki.
 - i18n: wybór języka interfejsu i kontrola kompletności tłumaczeń w buildzie. Korzysta z istniejącego UI i ustawień, bez nowego enablera.
 
-**Kolejność** E0 → EABI → E1 → E2 → E4a/b/c → E3 → E5 → E5a → **E5b → EABI-F → E6 (`input` 1.0 i `draw` 1.0) → ABI 4 `ui` → walidacja wydajności i współbieżności → zamrożenie ABI 4** → E7a/b/c → E8 (decyzja 2026-12-10). E4a może ruszyć przed ukończeniem E2 z widokiem tekstowym. Zadania wypełniające można realizować niezależnie. Przed 1.0 zaprojektować i zwalidować wymagane podpisy, po czym zamrozić sprawdzony format i ABI.
+**Kolejność** E0 → EABI → E1 → E2 → E4a/b/c → E3 → E5 → E5a → **E5b → E5b.1 → EABI-F → E6 (`input` 1.0 i `draw` 1.0) → ABI 4 `ui` → walidacja wydajności i współbieżności → zamrożenie ABI 4** → E7a/b/c → E8 (decyzja 2026-12-10). E4a może ruszyć przed ukończeniem E2 z widokiem tekstowym. Zadania wypełniające można realizować niezależnie. Przed 1.0 zaprojektować i zwalidować wymagane podpisy, po czym zamrozić sprawdzony format i ABI.

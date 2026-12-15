@@ -536,6 +536,11 @@ The question here is whether work happens only when needed.
 **E5b status (fact, 2026-12-10):** P1–P4 and P6 are fixed; P5 and P9 are
 analysed only. Results: performance-tracing.md §9.
 
+**E5b.1 status (fact, 2026-12-15):** the GUI waits for touch and BOOT
+interrupts and real deadlines instead of the 33 ms poll; the UI transition
+wait is a semaphore; idle heartbeats are 5 s; a fault-injected QMI8658 NACK
+starves nothing. Results: performance-tracing.md §10.
+
 **Energy (fact):**
 - `CONFIG_PM_ENABLE` is off, so there is no DFS and no automatic light sleep.
 - Light sleep is manual (menu or RW1) and refused while an application is

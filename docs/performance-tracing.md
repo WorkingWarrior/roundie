@@ -341,13 +341,130 @@ power loss mid-write, USB mass-storage changes, cache rebuild. Not in E5b.
 
 ### 9.7 Remaining issues
 
-- **I²C / motion starvation (hypothesis).** On the P6 instrumented layout
-  only, a QMI8658 NACK made the priority-4 motion task (core 1) busy-wait in
-  the I²C driver and starve the priority-2 executor until the TWDT fired. Not
-  reproduced on production images. Pending: fault-injected NACK, measure the
-  executor gap.
-- The GUI 33 ms poll (§9.1) remains, and so does the UI transition wait: the
-  caller (an application UI transition, bounded at 1 s) polls for completion
-  every 10 ms.
-- Heartbeats of 1 s in `system_worker` and `io_worker`.
-- Energy PENDING.
+Status after E5b.1 (§10): the GUI 33 ms poll, the 10 ms transition poll and
+the 1 s heartbeats are resolved or justified there (§10.1, §10.3); the
+QMI8658 NACK was fault-injected (§10.4). Energy remains PENDING.
+
+## 10. E5b.1: completing idle discipline
+
+### 10.1 Changes (fact: source)
+
+| Area | Before (E5b) | After (E5b.1) |
+|---|---|---|
+| GUI wait | at most `GUI_POLL_MS` (33 ms): LVGL's touch read timer, BOOT and the power policy were polled | until a wake or the earliest real deadline: next LVGL timer, power policy (`roundie_power_gui_deadline`: screen timeout, BOOT debounce, pending actions, inhibitor expiry, power4 lease reap), face boundary, launcher, self-test, visible sensor labels; a wait over `GUI_WATCHDOG_WAIT_MS` (2 s) leaves the TWDT and rejoins it on wake |
+| Touch | LVGL indev timer every 33 ms | touch IRQ (existing driver interrupt) and a BOOT any-edge GPIO interrupt call the board's `input_wake` hook (gives the GUI semaphore); the LVGL read timer runs only while a touch is in progress (IRQ pending or the driver still polling a held contact) and is paused one pass after release, so hold, drag and release keep the 33 ms read cadence |
+| BOOT | sampled every pass | each edge wakes the GUI; the power policy's existing debounce runs on its own deadline |
+| Boards without the interrupts | — | `roundie_board_set_input_wake` reports it; the GUI keeps `GUI_POLL_MS` (also for the storage screen, which has no wake) |
+| Transition wait | the application's UI transition polled completion every 10 ms (bounded 1 s) | `roundie_ui_set_transition_wait(block, done)`: the caller blocks on its own binary semaphore, the GUI pump gives it when the transition finishes; the GUI wake semaphore and the LCD DMA notification stay separate |
+| Spinners | the diagnostic screen's spinner (behind the face and launcher) and the launcher's spinner animated while hidden or off-screen; LVGL was due every ~33 ms | animations run only while the spinner is shown on the active screen (`LV_EVENT_SCREEN_LOADED`/`UNLOADED`) |
+| GUI benchmark | relied on the poll for back-to-back frames | `BENCH` wakes the GUI and, while active, sets an immediate deadline (one tick apart, as before) |
+| `system_worker` | 1 s heartbeat | 5 s once BootGuard is STABLE (TWDT 10 s); 1 s before; edges of the application admission policy now wake `io_worker` |
+| `io_worker` | 1 s heartbeat | 1 s only while a transfer or lifecycle deadline can be pending (face status, upload, ELF busy); otherwise 5 s |
+| Motion sampler | a failed read retried every period; a failed start was recorded as served, so the service stayed without samples | failed reads and failed starts back off 100 ms, doubling to 1 s; a demand change ends the wait; one log line per run |
+
+### 10.2 Idle measurement (fact, 1.85B, trace build 0.3.179-e5b1t)
+
+SystemView, no application, trace tasks excluded
+(`tools/trace/baselines/i179-idle-e5b1-screen-on.json`, `-screen-off.json`):
+
+| | E5b (0.3.173) screen on | E5b.1 screen on | E5b.1 screen off |
+|---|---|---|---|
+| core 0 task runs/s | 50.3 | 5.9 | 4.1 |
+| GUI (`main`) runs/s | 46.1 | 2.4 | 0 (not scheduled in 18 s) |
+| `system_worker` runs/s | 2.3 | 2.2 | 2.9 |
+| `io_worker` runs/s | 0.9 + 0.1 | 0.2 | 0.2 |
+| core 0 busy (without trace tasks) | 4.2 % | 0.62 % | 0.38 % |
+| core 1 task runs/s | — | 0.0 | 0.0 |
+
+The busy share is the instrumented build's. The remaining `system_worker`
+runs are its sensor sampling and serial traffic of the capture itself
+(hypothesis: not attributed per wake). Idle spans still end at the 100 Hz
+SysTick; tickless idle needs `CONFIG_PM_ENABLE` (off, decision).
+
+Capture note (fact): after a stopped capture, the next `esp sysview start`
+can fail with "Invalid init seq" and record 0 bytes; a short throw-away
+capture first avoids it.
+
+### 10.3 Heartbeats (evaluation)
+
+- **`system_worker` 5 s after STABLE (decision).** Its periodic work is the
+  TWDT feed (timeout 10 s), BootGuard ticks, persistence sync and the OTA
+  claim release; OTA timeouts are checked only in RECEIVING/READY, during
+  which the worker runs at 10 ms. Every admission input (BootGuard stage, OTA
+  phase and claim, storage mode) changes inside `system_worker` or at boot,
+  so it detects the edge and wakes `io_worker`.
+- **`io_worker` 5 s when idle (decision).** The 1 s heartbeat only served the
+  10 s expiry of an interrupted transfer and lifecycle deadlines; it stays 1 s
+  while one can be pending.
+- **Watch face 1 s check (kept).** While the face is visible, `deliver_due`
+  checks at most every second, capped by the face's next boundary; it stops
+  with the screen.
+
+### 10.4 QMI8658 NACK fault injection (fact, 1.85B)
+
+Development-only `RS1 IMUNACK <ms>` (`CONFIG_ROUNDIE_DEV_ELF`) points the
+IMU transfers at address 0x6A (refused if a device ACKs it), so every
+transfer is NACKed for the given time. Run: motion diagnostic started, 30 s
+injection 1 s later, then a clean motion cycle.
+
+- Unfixed sampler (0.3.175-e5b1nack): the application timed out without
+  samples; no TWDT, no reset, reclaim PASS.
+- A failed `Motion start` during the injection left the service without
+  samples for every later subscription with the same demand: the next clean
+  cycle failed (0.3.175-e5b1, 2 PASS 1 FAIL). Fixed (0.3.177+): failed starts
+  retry with the backoff. The clean cycle after an injection passes
+  (0.3.178: 3 PASS, 0 FAIL).
+- Cost of one failed read under NACK (measurement build 0.3.180-e5b1m,
+  timed around `roundie_board_motion_read`): 234–482 µs (12 reads). IDF 6.1
+  busy-waits after a NACK while the bus is busy (`i2c_master.c`), which for
+  an address NACK ends at STOP. With the backoff the sampler spends at most
+  0.5 % of core 1 on failed reads.
+- No TWDT, reset or Safe Mode in any run; executor guard armed.
+
+**Not covered (hypothesis).** The original P6 observation may have been a
+bus held busy (SDA low), where each transfer busy-waits up to
+`I2C_TIMEOUT_MS` (50 ms). The backoff bounds that case at 50 ms per 150 ms
+for the first retry and about 5 % after that (from source, not measured).
+The trace build cannot load the motion application (executable-memory
+reserve), so the executor gap under NACK is not traced.
+
+### 10.5 OTA and rollback (fact, 1.85B)
+
+0.3.181-e5b1 (VALID) → armed `0.3.182-rollback-test`
+(`CONFIG_ROUNDIE_OTA_TEST_UNCONFIRMED_RESET=y`, the only sdkconfig
+difference): it logged "ARMED DEVELOPMENT TEST: reset before confirmation"
+and reset; the bootloader returned to 0.3.181, VALID, other slot ABORTED,
+BootGuard reason none, no Safe Mode. The next OTA, 0.3.183-e5b1, was written
+to the ABORTED slot and confirmed VALID.
+
+### 10.6 Regression (fact, 1.85B, 0.3.183-e5b1)
+
+Production images, after the rollback test above:
+
+| | E5b (0.3.172) | E5b.1 (0.3.183) |
+|---|---|---|
+| `rep4_bench` `callback_max_us` (20 s) | 299 | 311 |
+| `rep4_bench` `latency_max_us` | 120 | 122 |
+| events; over budget, coalesced, dropped | 1398; 0, 0, 0 | 1398; 0, 0, 0 |
+| `load_us` | 9470 | 9240 |
+| GUI full-frame benchmark (`roundie_display.py bench 120`) | — | 25.0 fps, frame max 43.4 ms |
+| Full REP4 runner (default steps: diag cycles, faults 1–6, ack, early) | 64 PASS | 64 PASS, 0 FAIL |
+
+25 fps is the known ceiling of a 33 ms LVGL period at 100 Hz. Since 0.3.183
+booted: no "LCD transfer completion timeout", the only resets are the
+runner's deliberate fault steps, and the board ends on 0.3.183, VALID, not
+in Safe Mode. Host: 319 PASS, 1 skip; six firmware variants and desktop
+build with 0 warnings.
+
+### 10.7 Pending
+
+- Physical touch hold, drag and release, and BOOT debounce on the board
+  (need a person). The code keeps the read cadence during a touch; the power
+  policy's debounce is host-tested (`tests/test_power.c`).
+- Current draw (no meter).
+- Diagnostic-screen spinner panic (hypothesis): on 0.3.174 after ~66 h, at a
+  depleted battery (SOC 0, 2855 mV), a LoadProhibited in
+  `lv_spinner` → `lv_arc_set_start_angle` → `get_selector_style_prop`. Cause
+  unknown (undervoltage or a heap fault). The spinner no longer animates in
+  the background, which removes this path while idle but does not explain
+  it. Pending: a soak on USB power.
