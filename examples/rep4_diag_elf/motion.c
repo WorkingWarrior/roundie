@@ -116,6 +116,12 @@ static struct {
     uint64_t subscribed_us;    /* when the current phase subscribed */
     int64_t first_us[PHASE_DONE]; /* subscribe to the first sample, per phase */
     uint32_t gyro_samples;
+    /* E5b.2 diagnosis: BOTH samples without GYRO_VALID; the first one's
+     * index (1-based), time after the subscription and flags. */
+    uint32_t gyro_invalid;
+    uint32_t gyro_invalid_first;
+    int64_t gyro_invalid_us;
+    uint32_t gyro_invalid_flags;
     uint64_t load_latency_sum_us;
     uint64_t load_latency_max_us;
     uint64_t load_interval_max_us;
@@ -298,6 +304,10 @@ static void write_second(void)
     field("first_gyro_us", diag.first_us[PHASE_GYRO]);
     field("first_load_us", diag.first_us[PHASE_LOAD]);
     field("gyro_samples", diag.gyro_samples);
+    field("gyro_invalid", diag.gyro_invalid);
+    field("gyro_invalid_first", diag.gyro_invalid_first);
+    field("gyro_invalid_us", diag.gyro_invalid_us);
+    field("gyro_invalid_flags", diag.gyro_invalid_flags);
     field("load_samples", diag.phase == PHASE_DONE ? LOAD_SAMPLES : 0);
     field("load_latency_mean_us", mean((int64_t)diag.load_latency_sum_us, LOAD_SAMPLES));
     field("load_latency_max_us", (int64_t)diag.load_latency_max_us);
@@ -519,6 +529,14 @@ static void sample_event(const rep_event_v4_t *event)
         check("granted-both", payload.period_us == BOTH_PERIOD_US);
         if ((diag.info.sensors & REP_MOTION_SENSOR_GYRO) != 0) {
             check("gyro-valid", (payload.flags & REP_MOTION_GYRO_VALID) != 0);
+            if ((payload.flags & REP_MOTION_GYRO_VALID) == 0) {
+                if (diag.gyro_invalid == 0) {
+                    diag.gyro_invalid_first = diag.samples;
+                    diag.gyro_invalid_us = (int64_t)event->monotonic_us - (int64_t)diag.subscribed_us;
+                    diag.gyro_invalid_flags = payload.flags;
+                }
+                diag.gyro_invalid++;
+            }
             for (uint32_t i = 0; i < 3U; i++) {
                 diag.gyro_sum[i] += payload.gyro_ddps[i];
                 uint32_t size = payload.gyro_ddps[i] < 0 ? (uint32_t)(-(int32_t)payload.gyro_ddps[i])

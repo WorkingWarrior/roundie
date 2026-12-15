@@ -6,10 +6,12 @@
  * and limits are learnt at run time, never from a board name.
  *
  * on_start: discovery, geometry, argument checks, the cost of state(), one
- * subscription, then a brightness lease (LEASE_PERCENT) and a keep-on lease.
- * The phases then follow the display events:
+ * subscription; after QUIET_US without work (E5b.2: nothing else wakes the
+ * GUI then) a brightness lease (LEASE_PERCENT) and a keep-on lease. The
+ * phases then follow the display events:
  *   APPLY    the state shows both leases (KEPT_ON, LEASED_BRIGHTNESS and the
- *            leased level): the GUI applied them; renew, then close the
+ *            leased level): the GUI applied them, within APPLIED_MAX_US of the
+ *            grant (the grant itself wakes the GUI); renew, then close the
  *            brightness lease.
  *   RELEASE  the state shows the user's level again without the flag.
  *   OFF      the host turns the screen off as the user would (RW1 SCREEN OFF):
@@ -37,6 +39,8 @@ REP4_MANIFEST(rep4_manifest, 0,
               REP4_REQUIRE(REP_SVC_STORAGE, 1, 0, 0, 0));
 
 #define TIMEOUT_US 40000000U
+#define QUIET_US 2000000U
+#define APPLIED_MAX_US 250000U
 #define LEASE_PERCENT 30U
 #define STATE_CALLS 200U
 #define FAILED_NAMES 160U
@@ -85,6 +89,7 @@ static struct {
     rep_handle_t keep;
     rep_handle_t bright;
     rep_handle_t timeout;
+    rep_handle_t quiet;
     rep_handle_t report_write;
 } diag;
 
@@ -307,6 +312,7 @@ static void state_event(const rep_event_v4_t *event)
     const uint8_t both = REP_DISPLAY_KEPT_ON | REP_DISPLAY_LEASED_BRIGHTNESS;
     if (diag.phase == PHASE_APPLY && payload.state == REP_DISPLAY_ON && (payload.flags & both) == both) {
         diag.applied_us = now - diag.acquired_us;
+        check("applied-prompt", diag.applied_us <= APPLIED_MAX_US);
         check("applied-level", diag.user_brightness == LEASE_PERCENT ? payload.brightness == LEASE_PERCENT + 10U
                                                                       : payload.brightness == LEASE_PERCENT);
         uint64_t begin = now_us();
@@ -415,8 +421,7 @@ static int32_t start(const rep_context_v4_t *context)
         write_report();
         return REP_OK;
     }
-    lease_checks();
-    diag.phase = PHASE_APPLY;
+    check("quiet-timer", core->timer_start(instance, QUIET_US, REP_TIMER_F_ONE_SHOT, &diag.quiet) == REP_OK);
     log_line("DIAG display started");
     return REP_OK;
 }
@@ -428,6 +433,9 @@ static int32_t on_event(const rep_context_v4_t *context, const rep_event_v4_t *e
         state_event(event);
     } else if (event->service == REP_SVC_POWER && event->kind == REP_EVENT_COMPLETED) {
         lease_end(event);
+    } else if (event->service == REP_SVC_CORE && event->handle == diag.quiet && diag.phase == PHASE_START) {
+        lease_checks();
+        diag.phase = PHASE_APPLY;
     } else if (event->service == REP_SVC_CORE && event->handle == diag.timeout) {
         check("timeout", diag.phase == PHASE_DONE);
         write_report();
