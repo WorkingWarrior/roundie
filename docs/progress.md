@@ -281,3 +281,35 @@ Rules (from the task, binding for every session):
   - If CI fails: fix, commit, push, repeat.
   - If a merge condition cannot be met, or the merge conflicts in a way that needs a design decision: leave the PR open, give the reason in the PR and here, and stop.
 - Continuity: if the session context grows large, close the current subphase, update this file and stop, so a new session can continue from the repo alone.
+
+## Stage E5b.2 (branch eabi): IN PROGRESS, NO-GO (P0 open)
+
+Recorded 2026-12-15 from the local repository on the development host, its commits and the local evidence in `trace-archive/e5b2/` (git-ignored, host-local; checksums in `p0-twdt/SHA256SUMS`). Between EABI P1 and E5b.1 this file was not updated; the state of E1–E5b.1 is in the "Stan" paragraphs of docs/roadmap.md.
+
+- Scope and acceptance criteria: the user's E5b.2 task (2026-12-15), summarised in docs/roadmap.md "E5b.2". Start point 0.3.183-e5b1. ABI 4 stays unfrozen.
+- Commits so far (not yet validated as a stage):
+  - 1d5b914 motion: restart the sampler after a driver-side stop or a failed stop;
+  - be5394c power: wake the GUI when an application lease is granted;
+  - 5b50a58 launcher: never reach the spinner after the screen is cleaned;
+  - 8fbbbfa ui: render label updates made after the LVGL timer handler;
+  - c2e820c diag: watchdog feed gaps, input latency, soak stack telemetry;
+  - 60fbaa7 rep4 diagnostics: lease wake check, gyro-valid detail;
+  - 7ed8a58, 5585fb8 HIL: repeatable soak runner (`tools/hardware_validation/soak_e5b2.py`) and its feed-gap limit;
+  - f743eef, 2bc7b53 board: QMI8658 6DOF outputs held until the gyroscope starts (gyro-valid fix candidate).
+- Device results, 1.85B (board ...98:7C), `rep4_motion` cycles:
+  - 0.3.183-e5b1 (before the fixes): 23 cycles, 12 FAIL `gyro-valid` (`m183_motion100`).
+  - 0.3.184-e5b2: 10 cycles, 1 FAIL `gyro-valid` (`m184_motion10`).
+  - 0.3.185-e5b2 (2bc7b53): 15 cycles PASS, then an unintended TWDT reset in cycle 16 (`m185_motion100`). The gyro-valid fix is therefore NOT validated: 15 of the required ≥ 100 cycles.
+- Other runs on 0.3.185: full REP4 runner stopped by a refused upload (`package-count-limit`, see blockers), restarted run 25 PASS before it was stopped for P0 (`reg185`, `reg185b`); GUI full-frame benchmark 18.6 fps against the E5b.1 baseline 25.0 fps (period ≈ 54 ms), UNEXPLAINED, needs a comparable rerun; dispatch benchmark and service suites NOT run (runner aborted).
+- Host and firmware builds per commit (`commit-check.txt`): 6 firmware variants and desktop build OK, 0 warnings for 1d5b914..c2e820c. Host tests pass only with `managed_components` present; without them the Xtensa compatibility probe fails (`TLS-symbol`). f743eef and 2bc7b53 have no recorded per-commit check.
+- **P0 BLOCKER, OPEN: TWDT in `qmi8658_stop` on 0.3.185-e5b2.**
+  - Verified: IDF v6.1 `fff9895c`, `i2c_master.c` sha256 `3ebaeee1…`; ELF sha256 `3780bd22…` equals the panic's ELF hash; firmware commit 2bc7b53.
+  - Verified: SUSPEND → `qmi8658_stop` about 30 ms after a sensor restart → RTC and gauge report `ESP_ERR_TIMEOUT` (bus lock held by motion) → TWDT exactly 10.000 s later, IDLE1 starved, CPU1 running `motion`. Backtrace: `s_i2c_start_end_command` ← `s_i2c_send_commands` ← `s_i2c_transaction_start` ← `i2c_master_transmit` ← `qmi8658_stop` ← `roundie_board_motion_stop` ← motion sampler. The task was runnable, not blocked, for 10 s inside one transfer with a 50 ms timeout.
+  - Verified: the earlier TWDT/StoreProhibited resets in the same host log (11:05–11:06) are intended `DIAG fault` injections on 0.3.183.
+  - History: the host log available from 10:11 (0.3.174 onwards) contains no other unintended TWDT; 0.3.183 (23 cycles) and 0.3.184 (10 cycles) did not hit it. E5b recorded an unconfirmed "executor starved by `motion` during QMI8658 NACK" on the P6 instrumented build. Whether the hang predates E5b.2 is NOT established.
+  - Hypotheses (unconfirmed): driver loop without progress (`cmd_count`/`trans_idx`), stale `contains_read` after an aborted read on the shared bus, interrupt storm keeping `cmd_semphr` available. Analysis and plan: `trace-archive/e5b2/p0-twdt/analysis.md`.
+- Other open items:
+  - Package upload accepted at the count limit (8/8), then refused in phase 4 with the session left busy: rejection should come before the data transfer, and the terminal path must clean up. Not yet analysed.
+  - E5b.2 audit drafts (event inventory, §11.2) exist only as uncommitted notes in the archive (`p0-scratch-615cb6c6/inventory.md`).
+- PENDING / not run: ≥ 100 motion cycles after the fix; full REP4 runner and all service suites; dispatch and GUI benchmarks on comparable configurations; QMI8658 recovery test; lifecycle tests; ABI header invariance check; 72 h soak (mechanism exists, run PENDING); physical touch/BOOT tests (user); current draw (no meter). 1.75C: BLOCKED.
+- Next, in order: P0 root cause with evidence (bounded diagnostic experiments, no TWDT or timeout changes) → fix with a regression test → the E5b.2 validation above.

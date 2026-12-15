@@ -239,6 +239,14 @@ Użytkownik przyjął wnioski [przeglądu zgodności architektury](architecture-
 - Fakt: zestawy usług (power, display, motion ×10, audio out/in) 104 PASS, 1 FAIL — jedna próbka bez flagi `GYRO_VALID` w fazie akcelerometr + żyroskop; powtórka 10 cykli motion 21 PASS, 0 FAIL. Przyczyna nieznana (flaga pochodzi z bitu GYRO_NEW czujnika, którego E5b.1 nie zmienia).
 - PENDING: fizyczny test przytrzymania, przeciągania i zwolnienia dotyku oraz debouncingu BOOT; pobór prądu (brak miernika); hipoteza magistrali trzymanej w stanie zajętości (tylko oszacowanie ze źródła); panika w animacji spinnera po ~66 h przy rozładowanej baterii (hipoteza, test długotrwały na zasilaniu USB); częstość i przyczyna sporadycznego `gyro-valid`.
 
+## E5b.2 — poprawność i stabilność architektury zdarzeniowej
+
+**Zakres (zadanie użytkownika, 2026-12-15).** Audyt i weryfikacja ścieżek wybudzeń z E5b.1 (utracone wybudzenia, wyścigi, TOCTOU, zakleszczenia, ISR, przepełnienie ticków, ekran włączony/wyłączony); panika `LoadProhibited` w animacji spinnera (0.3.174, ~66 h); model recovery QMI8658 i sporadyczny `gyro-valid`; marginesy watchdogów i heartbeatów; latencja dotyku i BOOT; rozliczenie pozostałej aktywności CPU; powtarzalny soak test. Bez light sleep, tickless idle, zmian ticka, taktowania i DFS; bez zmian publicznego ABI; ABI 4 niezamrożone.
+
+**Bramka.** Każda poprawka z testem regresyjnym (mutacje, gdzie praktyczne). Co najmniej 100 cykli motion z raportem częstości błędów; wszystkie testy hosta, sześć wariantów firmware i desktop bez nowych ostrzeżeń; pełny runner REP4 i wszystkie zestawy usług; dispatch benchmark (`latency_max_us` 122, `callback_max_us` 311, 0 przekroczeń, 0 zgubionych) i benchmark GUI (25 fps) przy równoważnych warunkach; test recovery QMI8658; testy cyklu życia; niezmienność publicznych nagłówków ABI. Soak 72 h PENDING do faktycznego zakończenia.
+
+**Stan (2026-12-15): w toku, NO-GO.** Szczegóły i dowody: [progress.md, „Stage E5b.2”](progress.md). Poprawka `gyro-valid` (2bc7b53) przeszła 15 cykli, po czym 0.3.185 zresetował TWDT w `qmi8658_stop` (P0, otwarty, przyczyna nieustalona). Benchmark GUI 18,6 fps wobec 25 fps — niewyjaśnione.
+
 ## EABI-F — uporządkowanie kontraktu przed zamrożeniem
 
 **Zakres.** Przegląd §16, pozycje 1–8, oraz poprawki dokumentacji D12, zgodnie z decyzjami powyżej. Bramka: testy hosta, mutacje zmienionych sprawdzeń, sześć wariantów firmware i desktop, 1.85B. **M.**
@@ -287,4 +295,4 @@ Wspólny zakres obejmuje worker sieciowy, konfigurację z Managera, ograniczone 
 - Tarcze w stylu VFD i C64 korzystają z istniejącego RWF, jego typografii i kolorów. To osobna dostawa od REP i nie wymaga nowego API grafiki.
 - i18n: wybór języka interfejsu i kontrola kompletności tłumaczeń w buildzie. Korzysta z istniejącego UI i ustawień, bez nowego enablera.
 
-**Kolejność** E0 → EABI → E1 → E2 → E4a/b/c → E3 → E5 → E5a → **E5b → E5b.1 → EABI-F → E6 (`input` 1.0 i `draw` 1.0) → ABI 4 `ui` → walidacja wydajności i współbieżności → zamrożenie ABI 4** → E7a/b/c → E8 (decyzja 2026-12-10). E4a może ruszyć przed ukończeniem E2 z widokiem tekstowym. Zadania wypełniające można realizować niezależnie. Przed 1.0 zaprojektować i zwalidować wymagane podpisy, po czym zamrozić sprawdzony format i ABI.
+**Kolejność** E0 → EABI → E1 → E2 → E4a/b/c → E3 → E5 → E5a → **E5b → E5b.1 → E5b.2 → EABI-F → E6 (`input` 1.0 i `draw` 1.0) → ABI 4 `ui` → walidacja wydajności i współbieżności → zamrożenie ABI 4** → E7a/b/c → E8 (decyzja 2026-12-10). E4a może ruszyć przed ukończeniem E2 z widokiem tekstowym. Zadania wypełniające można realizować niezależnie. Przed 1.0 zaprojektować i zwalidować wymagane podpisy, po czym zamrozić sprawdzony format i ABI.
