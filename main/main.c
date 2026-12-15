@@ -42,6 +42,7 @@
 #include "roundie_trace.h"
 #include "roundie_elf_power.h"
 #include "roundie_elf_motion.h"
+#include "roundie_motion_sampler.h"
 #include "roundie_elf_audio.h"
 #include "roundie_platform.h"
 #include "rep/rep4_motion.h"
@@ -257,23 +258,13 @@ static uint32_t power4_features(void)
  * otherwise (no wake-up, sensor disabled). */
 static TaskHandle_t motion_task;
 
-/* E5b.1: after a failed read the sampler waits before the next attempt,
- * doubling from MOTION_RETRY_MIN_MS to MOTION_RETRY_MAX_MS. On an address
- * NACK the IDF 6.1 I2C master busy-waits until the bus is idle, up to the
- * transfer timeout (esp_driver_i2c/i2c_master.c, s_i2c_send_commands), and
+/* E5b.1: after a failed read, start or stop the sampler waits before the
+ * next attempt, doubling from ROUNDIE_MOTION_RETRY_MIN_MS to _MAX_MS. On an
+ * address NACK the IDF 6.1 I2C master busy-waits until the bus is idle, up to
+ * the transfer timeout (esp_driver_i2c/i2c_master.c, s_i2c_send_commands), and
  * this task runs at priority 4 on the executor's core: retried at the sample
- * period it could starve the executor (docs/performance-tracing.md). */
-#define MOTION_RETRY_MIN_MS 100U
-#define MOTION_RETRY_MAX_MS 1000U
-
-static uint32_t motion_backoff(uint32_t retry_ms)
-{
-    if (retry_ms == 0) {
-        return MOTION_RETRY_MIN_MS;
-    }
-    return retry_ms * 2U < MOTION_RETRY_MAX_MS ? retry_ms * 2U : MOTION_RETRY_MAX_MS;
-}
-
+ * period it could starve the executor (docs/performance-tracing.md). The
+ * decisions are host-tested (roundie_motion_sampler.h, E5b.2). */
 static void motion_demand_changed(void)
 {
     if (motion_task != NULL) {
@@ -284,11 +275,8 @@ static void motion_demand_changed(void)
 static void motion_sampler(void *argument)
 {
     roundie_board_t *board = argument;
-    uint32_t run_sensors = 0;
-    uint32_t run_period_us = 0;
-    bool running = false;
-    bool read_failed = false;
-    uint32_t retry_ms = 0;
+    roundie_motion_sampler_t sampler;
+    roundie_motion_sampler_init(&sampler);
     /* Power-down until a subscription asks: done here, not at board start,
      * because the chip needs 15 ms after its reset and runs its accelerometer
      * once first (components/roundie_board/qmi8658.h). */
@@ -300,38 +288,26 @@ static void motion_sampler(void *argument)
     for (;;) {
         uint32_t period_us = 0;
         uint32_t sensors = roundie_elf_motion4_demand(&period_us);
-        if (sensors != run_sensors || period_us != run_period_us) {
+        if (roundie_motion_sampler_differs(&sampler, sensors, period_us)) {
             esp_err_t error = ESP_OK;
             if (sensors == 0) {
                 error = roundie_board_motion_stop(board);
-                running = false;
             } else {
                 error = roundie_board_motion_start(board, (sensors & REP_MOTION_SENSOR_GYRO) != 0, period_us);
-                running = error == ESP_OK;
             }
-            if (error != ESP_OK && !(sensors != 0 && retry_ms != 0)) {
-                /* A retried start is logged once. */
+            if (error != ESP_OK && sampler.retry_ms == 0) {
+                /* A retried start or stop is logged once. */
                 ESP_LOGE(TAG, "Motion %s: %s", sensors == 0 ? "stop" : "start", esp_err_to_name(error));
             }
-            read_failed = false;
+            uint32_t wait_ms = roundie_motion_sampler_applied(&sampler, sensors, period_us, error == ESP_OK);
             wake = xTaskGetTickCount();
-            if (sensors != 0 && error != ESP_OK) {
-                /* E5b.1: retried with the read backoff while the demand
-                 * lasts. Recorded as served, a failed start left the service
-                 * without samples for every later subscription with the same
-                 * demand (found by IMUNACK fault injection). UINT32_MAX makes
-                 * any demand, a stop too, differ from it. */
-                run_sensors = UINT32_MAX;
-                run_period_us = 0;
-                retry_ms = motion_backoff(retry_ms);
-                (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(retry_ms));
+            if (wait_ms > 0) {
+                /* A demand change (its notification) ends the wait early. */
+                (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(wait_ms));
                 continue;
             }
-            run_sensors = sensors;
-            run_period_us = period_us;
-            retry_ms = 0;
         }
-        if (!running) {
+        if (!sampler.running) {
             (void)ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
             continue;
         }
@@ -339,6 +315,12 @@ static void motion_sampler(void *argument)
         ROUNDIE_TRACE_BEGIN(ROUNDIE_TRACE_MOTION_READ);
         esp_err_t error = roundie_board_motion_read(board, &reading);
         ROUNDIE_TRACE_END(ROUNDIE_TRACE_MOTION_READ);
+        roundie_motion_read_t result = ROUNDIE_MOTION_READ_OK;
+        if (error == ESP_ERR_INVALID_STATE) {
+            result = ROUNDIE_MOTION_READ_NOT_RUNNING;
+        } else if (error != ESP_OK) {
+            result = ROUNDIE_MOTION_READ_FAILED;
+        }
         if (error == ESP_OK) {
             roundie_elf_motion_sample_t sample = {
                 .accel_valid = reading.accel_valid,
@@ -348,20 +330,20 @@ static void motion_sampler(void *argument)
             memcpy(sample.accel_mg, reading.accel_mg, sizeof(sample.accel_mg));
             memcpy(sample.gyro_ddps, reading.gyro_ddps, sizeof(sample.gyro_ddps));
             roundie_elf_motion4_update(&sample);
-            retry_ms = 0;
-        } else {
-            if (!read_failed) {
-                /* Logged once per run: a sample is simply missed. */
-                ESP_LOGW(TAG, "Motion read: %s", esp_err_to_name(error));
-                read_failed = true;
-            }
-            retry_ms = motion_backoff(retry_ms);
+        } else if (!sampler.read_failed || result == ROUNDIE_MOTION_READ_NOT_RUNNING) {
+            /* Logged once per run: a sample is simply missed, or the sensor
+             * the driver stopped is started again. */
+            ESP_LOGW(TAG, "Motion read: %s%s", esp_err_to_name(error),
+                     result == ROUNDIE_MOTION_READ_NOT_RUNNING ? " (sensor stopped, restarting)" : "");
+        }
+        uint32_t wait_ms = roundie_motion_sampler_read_done(&sampler, result);
+        if (wait_ms > 0) {
             /* A demand change (its notification) ends the wait early. */
-            (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(retry_ms));
+            (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(wait_ms));
             wake = xTaskGetTickCount();
             continue;
         }
-        TickType_t ticks = pdMS_TO_TICKS(run_period_us / 1000U);
+        TickType_t ticks = pdMS_TO_TICKS(sampler.run_period_us / 1000U);
         if (xTaskDelayUntil(&wake, ticks > 0 ? ticks : 1) == pdFALSE) {
             /* Behind schedule (a slow read): restart the period instead of
              * reading back to back to catch up. */

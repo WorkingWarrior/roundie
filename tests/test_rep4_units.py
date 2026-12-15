@@ -21,7 +21,7 @@ UNITS = {
     "lease": ("tests/test_rep4_lease.c", "components/roundie_elf/power4_lease.c",
               "components/roundie_elf/display4_state.c"),
     "motion": ("tests/test_rep4_motion.c", "components/roundie_elf/motion4_state.c",
-               "components/roundie_board/qmi8658.c"),
+               "components/roundie_board/qmi8658.c", "components/roundie_elf/motion_sampler.c"),
     "audio": ("tests/test_rep4_audio.c", "components/roundie_elf/audio4_state.c"),
     "audio_in": ("tests/test_rep4_audio_in.c", "components/roundie_elf/audio_in4_state.c"),
 }

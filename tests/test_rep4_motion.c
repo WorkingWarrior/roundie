@@ -7,6 +7,7 @@
 #include <string.h>
 #include "../components/roundie_board/qmi8658.h"
 #include "../components/roundie_elf/motion4_state.h"
+#include "roundie_motion_sampler.h"
 
 #define ACCEL REP_MOTION_SENSOR_ACCEL
 #define GYRO REP_MOTION_SENSOR_GYRO
@@ -259,8 +260,192 @@ static void test_rate_code(void)
     assert(qmi8658_rate_code(1) == 0x05);
 }
 
+/* E5b.2: the sampler task's decisions (roundie_motion_sampler.h), driven by
+ * a model of the task loop in main/main.c with a scripted sensor. */
+typedef struct {
+    roundie_motion_sampler_t state;
+    uint32_t demand;          /* sensors the service asks for */
+    uint32_t demand_period_us;
+    bool start_ok;            /* scripted outcome of the next starts */
+    bool stop_ok;
+    roundie_motion_read_t read_result;
+    uint32_t starts;
+    uint32_t stops;
+    uint32_t reads;
+    uint32_t last_start_sensors;
+    uint32_t last_wait_ms;    /* the wait of the last pass, 0: the period */
+    bool idle_wait;           /* the last pass waits for a demand change only */
+} sampler_model_t;
+
+static void model_init(sampler_model_t *model)
+{
+    memset(model, 0, sizeof(*model));
+    roundie_motion_sampler_init(&model->state);
+    model->start_ok = true;
+    model->stop_ok = true;
+    model->read_result = ROUNDIE_MOTION_READ_OK;
+}
+
+/* One pass of the loop, up to its wait. */
+static void model_pass(sampler_model_t *model)
+{
+    model->last_wait_ms = 0;
+    model->idle_wait = false;
+    if (roundie_motion_sampler_differs(&model->state, model->demand, model->demand_period_us)) {
+        bool ok = true;
+        if (model->demand == 0) {
+            model->stops++;
+            ok = model->stop_ok;
+        } else {
+            model->starts++;
+            model->last_start_sensors = model->demand;
+            ok = model->start_ok;
+        }
+        uint32_t wait_ms = roundie_motion_sampler_applied(&model->state, model->demand, model->demand_period_us, ok);
+        if (wait_ms > 0) {
+            model->last_wait_ms = wait_ms;
+            return;
+        }
+    }
+    if (!model->state.running) {
+        model->idle_wait = true;
+        return;
+    }
+    model->reads++;
+    model->last_wait_ms = roundie_motion_sampler_read_done(&model->state, model->read_result);
+}
+
+static void test_sampler_start_retry(void)
+{
+    sampler_model_t model;
+    model_init(&model);
+    model_pass(&model);
+    assert(model.idle_wait && model.starts == 0 && model.stops == 0); /* no demand: no I2C */
+    model.demand = ACCEL;
+    model.demand_period_us = 20000;
+    model.start_ok = false;
+    const uint32_t expected[] = {100, 200, 400, 800, 1000, 1000};
+    for (uint32_t i = 0; i < sizeof(expected) / sizeof(expected[0]); i++) {
+        model_pass(&model);
+        assert(model.starts == i + 1U && model.last_wait_ms == expected[i] && model.reads == 0);
+    }
+    model.start_ok = true;
+    model_pass(&model);
+    assert(model.starts == 7 && model.reads == 1 && model.last_wait_ms == 0 && model.state.retry_ms == 0);
+    model_pass(&model);
+    assert(model.starts == 7 && model.reads == 2); /* served: no further start */
+}
+
+static void test_sampler_stop_retry(void)
+{
+    sampler_model_t model;
+    model_init(&model);
+    model.demand = ACCEL | GYRO;
+    model.demand_period_us = 100000;
+    model_pass(&model);
+    assert(model.starts == 1 && model.reads == 1);
+    model.demand = 0;
+    model.stop_ok = false;
+    model_pass(&model);
+    assert(model.stops == 1 && model.last_wait_ms == 100 && !model.state.running);
+    /* A failed stop is not served: the sensor would stay powered. */
+    model_pass(&model);
+    assert(model.stops == 2 && model.last_wait_ms == 200 && model.reads == 1);
+    model.stop_ok = true;
+    model_pass(&model);
+    assert(model.stops == 3 && model.idle_wait && model.state.retry_ms == 0);
+    model_pass(&model);
+    assert(model.stops == 3 && model.idle_wait);
+}
+
+static void test_sampler_driver_stopped(void)
+{
+    sampler_model_t model;
+    model_init(&model);
+    model.demand = ACCEL;
+    model.demand_period_us = 20000;
+    model_pass(&model);
+    assert(model.starts == 1 && model.reads == 1);
+    /* A transfer failure: the sensor keeps running, reads back off. */
+    model.read_result = ROUNDIE_MOTION_READ_FAILED;
+    model_pass(&model);
+    assert(model.last_wait_ms == 100 && model.state.read_failed && model.state.running);
+    model_pass(&model);
+    assert(model.last_wait_ms == 200 && model.starts == 1 && model.reads == 3);
+    /* The driver's own restart failed: the same demand is started again
+     * (before E5b.2 every later read failed until the demand changed). */
+    model.read_result = ROUNDIE_MOTION_READ_NOT_RUNNING;
+    model_pass(&model);
+    assert(model.last_wait_ms == 400 && !model.state.running && model.reads == 4);
+    model.read_result = ROUNDIE_MOTION_READ_OK;
+    model.start_ok = false;
+    model_pass(&model);
+    assert(model.starts == 2 && model.last_wait_ms == 800 && model.reads == 4);
+    model.start_ok = true;
+    model_pass(&model);
+    assert(model.starts == 3 && model.reads == 5 && model.last_wait_ms == 0 && !model.state.read_failed);
+}
+
+static void test_sampler_demand_during_backoff(void)
+{
+    sampler_model_t model;
+    model_init(&model);
+    model.demand = ACCEL;
+    model.demand_period_us = 20000;
+    model.start_ok = false;
+    model_pass(&model);
+    assert(model.starts == 1 && model.last_wait_ms == 100);
+    /* The subscription closes during the backoff: stop, no start. */
+    model.demand = 0;
+    model_pass(&model);
+    assert(model.starts == 1 && model.stops == 1 && model.idle_wait);
+    /* A new subscription during a later backoff, another mode: started
+     * with the new demand. */
+    model.demand = GYRO;
+    model.demand_period_us = 100000;
+    model_pass(&model);
+    assert(model.starts == 2 && model.last_wait_ms == 100);
+    model.demand = ACCEL | GYRO;
+    model.start_ok = true;
+    model_pass(&model);
+    assert(model.starts == 3 && model.last_start_sensors == (ACCEL | GYRO) && model.reads == 1);
+    /* Mode changes restart the sensor once each. */
+    model.demand = ACCEL;
+    model_pass(&model);
+    model.demand = GYRO;
+    model_pass(&model);
+    model.demand_period_us = 20000;
+    model_pass(&model);
+    assert(model.starts == 6 && model.reads == 4 && model.last_start_sensors == GYRO);
+}
+
+static void test_sampler_bounded_waits(void)
+{
+    /* Every failure waits at least ROUNDIE_MOTION_RETRY_MIN_MS and at most
+     * ROUNDIE_MOTION_RETRY_MAX_MS: no back-to-back retries, no unbounded
+     * silence while the demand lasts. */
+    sampler_model_t model;
+    model_init(&model);
+    model.demand = ACCEL;
+    model.demand_period_us = 20000;
+    model_pass(&model);
+    model.read_result = ROUNDIE_MOTION_READ_FAILED;
+    for (uint32_t i = 0; i < 50; i++) {
+        model_pass(&model);
+        assert(model.last_wait_ms >= ROUNDIE_MOTION_RETRY_MIN_MS && model.last_wait_ms <= ROUNDIE_MOTION_RETRY_MAX_MS);
+    }
+    model.read_result = ROUNDIE_MOTION_READ_OK;
+    model_pass(&model);
+    assert(model.last_wait_ms == 0 && model.state.retry_ms == 0);
+}
+
 int main(void)
 {
+    test_sampler_start_retry();
+    test_sampler_stop_retry();
+    test_sampler_driver_stopped();
+    test_sampler_demand_during_backoff();
+    test_sampler_bounded_waits();
     test_configure();
     test_admit();
     test_demand_pause();
