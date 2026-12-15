@@ -47,7 +47,7 @@ CRITERIA = (
     ("alloc_failed", "no failed allocation"),
     ("heap", "internal free and largest block show no steady decline (first vs last hour, same state)"),
     ("stacks", "every reported stack high water mark stays above 512 bytes"),
-    ("watchdog", "no watchdog feed gap above half of the 10 s timeout"),
+    ("watchdog", "no watchdog feed gap above 6 s (5 s heartbeat plus 1 s; 4 s margin to the 10 s timeout)"),
 )
 PACKAGES = (
     ("rep4_motion.app.elf", diag.MOTION_ID, "REP4 motion"),
@@ -58,7 +58,9 @@ PACKAGES = (
     ("rep4_bench.app.elf", diag.BENCH_ID, "REP4 bench"),
 )
 STACK_MIN = 512
-GAP_LIMIT_US = 5_000_000
+# The heartbeats feed every 5 s, so an idle gap is 5 s plus scheduling
+# jitter (5.010 s measured on 0.3.184); the limit keeps 4 s to the TWDT.
+GAP_LIMIT_US = 6_000_000
 
 stopping = False
 
