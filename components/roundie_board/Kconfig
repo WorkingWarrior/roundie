@@ -58,3 +58,51 @@ config ROUNDIE_LCD_DOUBLE_BUFFER
         stays two.
 
 endmenu
+
+config ROUNDIE_I2C_TWDT_DUMP
+    bool "Dump the shared I2C master state when the task watchdog fires"
+    default n
+    help
+        P0 diagnostic build only (docs/progress.md, E5b.2). Adds a task
+        watchdog user handler that prints the I2C master driver state,
+        SDA/SCL levels and I2C0 registers before the configured watchdog
+        panic. Reads private ESP-IDF driver structures of the pinned IDF
+        revision. The watchdog timeout and panic behavior are unchanged.
+        Never in production or CI firmware.
+
+config ROUNDIE_P0_ALLOCA_STRESS
+    bool "P0 experiment: spill windows and allocate a VLA on CPU1 in a loop"
+    default n
+    help
+        P0 diagnostic build only. A priority-1 task on CPU1 repeatedly spills
+        the register windows and then allocates a VLA, so each MOVSP takes
+        the alloca exception. Tests whether the executor stack monitor can
+        keep CPU1 from progressing at a MOVSP. Never in production or CI.
+
+config ROUNDIE_P0_MONITOR_HOLD
+    bool "P0 experiment: leave the executor stack monitor off after its self-test"
+    default n
+    help
+        P0 diagnostic build only. The executor stack-pointer monitor is turned
+        off after its boot self-test and never re-enabled, so a deliberate
+        executor stack overflow exercises the red zone and the unmapped guard
+        page alone. Never in production or CI.
+
+config ROUNDIE_P0_GUARD_PROBE
+    bool "P0 experiment: a core-0 task reads the executor guard page"
+    default n
+    help
+        P0 diagnostic build only. 30 s after the executor stack is first
+        armed, a core-0 task reads the unmapped guard page, a system fault
+        that must not be attributed to the running application. The board
+        panics and restarts. Never in production or CI.
+
+config ROUNDIE_P0_CACHE_OFF_PANIC
+    bool "P0 experiment: the probe faults with the cache disabled instead"
+    depends on ROUNDIE_P0_GUARD_PROBE
+    default n
+    help
+        P0 diagnostic build only. The probe task disables the caches and
+        stalls the other core, as a Flash write does, then executes an
+        illegal instruction from IRAM. Tests the panic path, including the
+        Roundie crash hook, with the cache unavailable.

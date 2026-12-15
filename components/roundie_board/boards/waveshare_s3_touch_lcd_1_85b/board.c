@@ -27,6 +27,15 @@
 #include "lcd_init_tables.h"
 #include "board_pins.h"
 #include "qmi8658.h"
+#if CONFIG_ROUNDIE_I2C_TWDT_DUMP
+#include "i2c_twdt_dump.h"
+#endif
+#if CONFIG_ROUNDIE_P0_ALLOCA_STRESS
+#include "p0_alloca_stress.h"
+#endif
+#if CONFIG_ROUNDIE_P0_GUARD_PROBE
+#include "p0_guard_probe.h"
+#endif
 
 /* Assumption (2026-12-09): the chip's axes are the screen's. Checked on the
  * board only with the board lying still (z); the six orientations are a
@@ -102,6 +111,15 @@ static esp_err_t start_i2c(roundie_board_t *board, roundie_board_status_t *statu
         status->gauge = error;
         return error;
     }
+#if CONFIG_ROUNDIE_I2C_TWDT_DUMP
+    roundie_i2c_twdt_dump_register(board->i2c_bus, BOARD_I2C_SDA, BOARD_I2C_SCL);
+#endif
+#if CONFIG_ROUNDIE_P0_ALLOCA_STRESS
+    roundie_p0_alloca_stress_start();
+#endif
+#if CONFIG_ROUNDIE_P0_GUARD_PROBE
+    roundie_p0_guard_probe_start();
+#endif
 
     status->touch = i2c_master_probe(board->i2c_bus, BOARD_TOUCH_ADDRESS, I2C_TIMEOUT_MS);
     status->rtc = i2c_master_probe(board->i2c_bus, BOARD_RTC_ADDRESS, I2C_TIMEOUT_MS);
