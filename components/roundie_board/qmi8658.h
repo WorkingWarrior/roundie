@@ -71,6 +71,13 @@ typedef struct {
     uint32_t same_in_row;
     uint32_t recoveries;    /* stop and start after stopped outputs */
     uint32_t stamp_back;    /* output counter went backwards */
+    /* E5b.2 diagnosis of gyro-valid: fresh 6DOF outputs with aDA but no
+     * gDA, and the first one: read index, time after settling, STATUSINT
+     * (high byte) and STATUS0 (low byte). */
+    uint32_t without_gyro;
+    uint32_t first_without_gyro_read;
+    int64_t first_without_gyro_us;
+    uint16_t first_without_gyro_status;
 } qmi8658_t;
 
 /* Board start: probes and resets; the configuration (power-down, sensors

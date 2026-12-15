@@ -227,6 +227,12 @@ static void log_run(const qmi8658_t *imu, const char *why)
                       " stamp back",
                  why, imu->reads, imu->fresh, imu->without_flag, imu->same_stamp, imu->outputs, imu->recoveries,
                  imu->stamp_back);
+        if (imu->without_gyro > 0) {
+            ESP_LOGW(TAG, "QMI8658 run (%s): %" PRIu32 " fresh without gDA, first at read %" PRIu32 ", %" PRId64
+                          " us after settling, STATUSINT 0x%02x STATUS0 0x%02x",
+                     why, imu->without_gyro, imu->first_without_gyro_read, imu->first_without_gyro_us,
+                     (unsigned)(imu->first_without_gyro_status >> 8), (unsigned)(imu->first_without_gyro_status & 0xFFU));
+        }
     }
 }
 
@@ -368,6 +374,7 @@ esp_err_t qmi8658_start(qmi8658_t *imu, bool gyro, uint32_t period_us)
     imu->recoveries = 0;
     imu->stamp_back = 0;
     imu->outputs = 0;
+    imu->without_gyro = 0;
     return error;
 }
 
@@ -430,6 +437,14 @@ esp_err_t qmi8658_read(qmi8658_t *imu, roundie_motion_reading_t *out)
     imu->timestamp = stamp;
     imu->have_timestamp = true;
     imu->fresh++;
+    if (imu->gyro && !out->gyro_valid) {
+        if (imu->without_gyro == 0) {
+            imu->first_without_gyro_read = imu->reads;
+            imu->first_without_gyro_us = esp_timer_get_time() - imu->settled_us;
+            imu->first_without_gyro_status = (uint16_t)(((uint16_t)block[0] << 8) | block[1]);
+        }
+        imu->without_gyro++;
+    }
     return ESP_OK;
 }
 
