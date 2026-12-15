@@ -18,6 +18,9 @@
 #include "esp_timer.h"
 #include "sdkconfig.h"
 #include "roundie_elf_crash.h"
+#if CONFIG_ROUNDIE_DEV_ELF
+#include "roundie_board.h"
+#endif
 #include "io_worker.h"
 #if CONFIG_ROUNDIE_APP_RUNTIME
 #include "app_runtime.h"
@@ -552,6 +555,18 @@ void roundie_recovery_command(char *line, bool discard)
                     unsigned long stall_ms = strtoul(operation + 8, &end, 10);
                     if (end != operation + 8 && *end == '\0' && stall_ms >= 1 && stall_ms <= 30000) {
                         roundie_io_worker_stall((uint32_t)stall_ms);
+                        error = ESP_OK;
+                    } else {
+                        error = ESP_ERR_INVALID_ARG;
+                    }
+                } else if (strncmp(operation, "IMUNACK ", 8) == 0) {
+                    /* Development only (E5b.1): the motion sensor NACKs every
+                     * transfer for the given time. */
+                    char *end = NULL;
+                    unsigned long nack_ms = strtoul(operation + 8, &end, 10);
+                    if ((ROUNDIE_BOARD_CAPABILITIES & ROUNDIE_BOARD_CAP_MOTION) != 0 && end != operation + 8 &&
+                        *end == '\0' && nack_ms >= 1 && nack_ms <= 60000) {
+                        roundie_board_motion_inject_nack((uint32_t)nack_ms);
                         error = ESP_OK;
                     } else {
                         error = ESP_ERR_INVALID_ARG;

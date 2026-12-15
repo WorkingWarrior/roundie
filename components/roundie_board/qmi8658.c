@@ -128,15 +128,65 @@ void qmi8658_convert(const uint8_t block[QMI8658_BLOCK_BYTES], bool gyro, const 
 
 static const char *TAG = "qmi8658";
 
+#if CONFIG_ROUNDIE_DEV_ELF
+#include <stdatomic.h>
+/* E5b.1 development fault injection (roundie_board_motion_inject_nack): until
+ * the deadline every transfer goes to an address no device answers, so the
+ * bus sees a real address NACK through the same driver path. 0x6A is the
+ * QMI8658 address with SA0 low; the chip answers at 0x6B only. */
+#define NACK_ADDRESS (QMI8658_ADDRESS ^ 0x01)
+static _Atomic int64_t nack_until_us;
+static i2c_master_bus_handle_t nack_bus;
+static uint32_t nack_scl_hz;
+static i2c_master_dev_handle_t nack_device;
+static bool nack_refused;
+
+void roundie_board_motion_inject_nack(uint32_t duration_ms)
+{
+    atomic_store(&nack_until_us, esp_timer_get_time() + (int64_t)duration_ms * 1000);
+    ESP_LOGW(TAG, "Development NACK injection for %" PRIu32 " ms", duration_ms);
+}
+
+/* Called only from the task that uses the sensor. */
+static i2c_master_dev_handle_t device_for(qmi8658_t *imu)
+{
+    if (esp_timer_get_time() >= atomic_load(&nack_until_us) || nack_bus == NULL || nack_refused) {
+        return imu->device;
+    }
+    if (nack_device == NULL) {
+        if (i2c_master_probe(nack_bus, NACK_ADDRESS, I2C_TIMEOUT_MS) == ESP_OK) {
+            ESP_LOGE(TAG, "0x%02x answers: NACK injection refused", NACK_ADDRESS);
+            nack_refused = true;
+            return imu->device;
+        }
+        const i2c_device_config_t config = {
+            .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+            .device_address = NACK_ADDRESS,
+            .scl_speed_hz = nack_scl_hz,
+        };
+        if (i2c_master_bus_add_device(nack_bus, &config, &nack_device) != ESP_OK) {
+            nack_refused = true;
+            return imu->device;
+        }
+    }
+    return nack_device;
+}
+#else
+static i2c_master_dev_handle_t device_for(qmi8658_t *imu)
+{
+    return imu->device;
+}
+#endif
+
 static esp_err_t write_register(qmi8658_t *imu, uint8_t reg, uint8_t value)
 {
     const uint8_t bytes[2] = {reg, value};
-    return i2c_master_transmit(imu->device, bytes, sizeof(bytes), I2C_TIMEOUT_MS);
+    return i2c_master_transmit(device_for(imu), bytes, sizeof(bytes), I2C_TIMEOUT_MS);
 }
 
 static esp_err_t read_registers(qmi8658_t *imu, uint8_t reg, uint8_t *data, size_t length)
 {
-    return i2c_master_transmit_receive(imu->device, &reg, 1, data, length, I2C_TIMEOUT_MS);
+    return i2c_master_transmit_receive(device_for(imu), &reg, 1, data, length, I2C_TIMEOUT_MS);
 }
 
 /* CTRL9 protocol (datasheet section 5.9): the command, CmdDone in STATUSINT
@@ -229,6 +279,10 @@ esp_err_t qmi8658_attach(qmi8658_t *imu, i2c_master_bus_handle_t bus, uint32_t s
     if (error != ESP_OK) {
         return error;
     }
+#if CONFIG_ROUNDIE_DEV_ELF
+    nack_bus = bus;
+    nack_scl_hz = scl_hz;
+#endif
     uint8_t identity = 0;
     error = read_registers(imu, REG_WHO_AM_I, &identity, 1);
     if (error == ESP_OK && identity != WHO_AM_I_VALUE) {

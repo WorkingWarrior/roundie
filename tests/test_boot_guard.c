@@ -14,6 +14,7 @@
 #include "esp_heap_caps.h"
 #include "freertos/task.h"
 #include "roundie_storage_mode.h"
+#include "roundie_board.h"
 
 static uint8_t image[32] = {1};
 static uint8_t blob[16];
@@ -38,6 +39,13 @@ static bool nvs_ok = true;
 static bool write_ok = true;
 static unsigned writes, commits, resets, selections;
 static esp_reset_reason_t raw_reset;
+
+/* IMUNACK (development): no motion sensor on the host (mock capabilities 0). */
+void roundie_board_motion_inject_nack(uint32_t duration_ms)
+{
+    (void)duration_ms;
+    assert(false);
+}
 static char response[2048];
 static roundie_ota_status_t ota;
 static bool elf_busy;

@@ -223,6 +223,11 @@ void roundie_board_battery_read(roundie_board_t *board,
 bool roundie_board_motion_limits(roundie_board_t *board, roundie_motion_limits_t *out);
 esp_err_t roundie_board_motion_start(roundie_board_t *board, bool gyro, uint32_t period_us);
 esp_err_t roundie_board_motion_read(roundie_board_t *board, roundie_motion_reading_t *out);
+/* Development only (E5b.1), defined only with CONFIG_ROUNDIE_DEV_ELF: for
+ * duration_ms every QMI8658 transfer is sent to an address no device
+ * answers, a real bus NACK, to test that a failing sensor cannot starve the
+ * runtime. */
+void roundie_board_motion_inject_nack(uint32_t duration_ms);
 esp_err_t roundie_board_motion_stop(roundie_board_t *board);
 
 /* Gauge capacity configuration (1.85B BQ27220 CEDV profile 1; types in
