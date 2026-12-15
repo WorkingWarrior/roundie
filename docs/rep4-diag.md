@@ -106,6 +106,40 @@ or panic and keeps the panic output in the log. One tool at a time uses the
 link. Verified on the 1.85B on 2026-12-09: OTA uploads, package installs and
 every step below ran through it with the log captured.
 
+### Board ownership
+
+Several agents (Claude Code, Codex) and projects share this host and its
+boards. The tty lock (pyserial and esptool flock the port) lasts only for one
+open, and OpenOCD does not open the tty at all. `tools/hw_lock.py` adds one
+lock per physical board, keyed by its `/dev/serial/by-id` name (USB serial
+number, i.e. the MAC), not by the ttyACM number:
+
+- `roundie_time.open_serial`, the serial hub, `flash_rep.py` and
+  `flash_bringup.py` take it themselves and hold it until they exit. The hub
+  therefore owns the board for its whole life, including the gap while the
+  board re-enumerates after a reset. Tools on the hub's pty need no lock.
+- Anything else that reaches the board (OpenOCD, `idf.py flash`, `esptool`,
+  a monitor) runs under it:
+  `python3 tools/hw_lock.py run --port <by-id path> --owner <session> -- <command>`.
+- `python3 tools/hw_lock.py status` lists each board, the lock owner (pid,
+  owner label, command, cwd, since) and every process with the tty open.
+  Check it before hardware work and again after a resumed or interrupted task;
+  `hw_lock.py check --port <by-id path>` exits 0 only when the calling
+  process tree holds the lock.
+- The kernel drops the lock when its holder exits or is killed, so no stale
+  lock remains. A busy board is refused at once (exit 75) with the owner's
+  details; never stop another owner's process to take a board.
+- The lock is advisory. A program that neither uses this tool nor flocks
+  `/tmp/hw-locks/<by-id name>.lock` (other projects use
+  `flock -n /tmp/hw-locks/<by-id name>.lock <command>`) is not stopped.
+  A hub or tool started before this lock existed holds only the tty lock;
+  `status` shows it as an open tty with the board lock free.
+
+Parallel work: give each independent stream its own Git worktree with its own
+build directory, `sdkconfig` and `managed_components`; do not share
+`managed_components` through writable symlinks. Only read-only caches (the
+ESP-IDF tools and the component download cache) are shared.
+
 ## Unattended runner
 
 `tools/hardware_validation/run_rep4_diag.py` runs steps 2–7 through the hub

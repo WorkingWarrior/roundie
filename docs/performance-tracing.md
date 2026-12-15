@@ -33,9 +33,11 @@ which otherwise lands in the serial protocol (a corrupted package upload,
 
 ## 2. Capture and analysis
 
-OpenOCD on the board by its USB serial number (never another attached board):
+OpenOCD on the board by its USB serial number (never another attached board),
+under the board lock (docs/rep4-diag.md, "Board ownership"):
 
 ```bash
+python3 tools/hw_lock.py run --port /dev/serial/by-id/<by-id name> --owner <session> -- \
 openocd -c "adapter serial <serial>" -f board/esp32s3-builtin.cfg -c "telnet_port 4444" -c "gdb_port disabled"
 ```
 

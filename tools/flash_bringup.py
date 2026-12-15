@@ -99,6 +99,12 @@ def main():
     if bootloader_read_size > 0x8000:
         raise ValueError("built bootloader overlaps the installed partition table")
 
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from hw_lock import BoardBusy, acquire_port
+    try:
+        acquire_port(args.port)  # esptool children inherit it
+    except BoardBusy as error:
+        raise OSError(str(error)) from None  # stops before any read
     with tempfile.TemporaryDirectory(prefix="roundie-preflight-") as directory:
         temporary = Path(directory)
         table = read_device(args.port, 0x8000, 0x1000, temporary / "table.bin")

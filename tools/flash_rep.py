@@ -73,6 +73,9 @@ def main():
     require(port is not None and port.vid == 0x303a and port.pid == 0x1001,
             "expected local Espressif USB Serial/JTAG interface")
     require(port.serial_number is not None, "USB serial identity unavailable")
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from hw_lock import acquire_port
+    acquire_port(args.port)  # BoardBusy ends the run before any Flash access
     with esptool.detect_chip(args.port) as device:
         require(device.CHIP_NAME == "ESP32-S3", "target is not ESP32-S3")
         require(bytes(device.read_mac()).hex() == port.serial_number.replace(":", "").lower(),

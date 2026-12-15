@@ -203,6 +203,12 @@ def open_serial(path):
         import serial
     except ImportError as error:
         raise TransportError("pyserial is required: python -m pip install pyserial") from error
+    from hw_lock import BoardBusy, acquire_port
+    try:
+        # Held until this process exits; a pty (serial hub link) needs none.
+        acquire_port(path)
+    except BoardBusy as error:
+        raise TransportError(str(error)) from error
     try:
         # Linux CDC ACM asserts both lines on open. Keep that pair: forcing both
         # low with separate pyserial ioctls resets this ESP32-S3 USB peripheral.

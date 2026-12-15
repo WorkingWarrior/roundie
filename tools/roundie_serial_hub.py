@@ -171,6 +171,16 @@ def main():
     parser.add_argument("--log", required=True, help="log file, appended")
     args = parser.parse_args()
     from roundie_time import open_serial
+    from hw_lock import BoardBusy, acquire_port
+
+    # The hub owns the board for its whole life, also while the board is
+    # away after a reset, so no other tool can take it in that gap.
+    try:
+        if acquire_port(args.port) is None:
+            parser.error(f"{args.port} is not a board under /dev/serial/by-id")
+    except BoardBusy as error:
+        print(f"roundie_serial_hub: {error}", file=sys.stderr)
+        sys.exit(75)
 
     stopping = []
     signal.signal(signal.SIGTERM, lambda *_: stopping.append(True))
