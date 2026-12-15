@@ -91,6 +91,9 @@ static bool swipe_armed;
  * due every refresh period on a static display. */
 static void spinner_update(void)
 {
+    if (spinner == NULL) {
+        return;
+    }
     bool run = spinner_wanted && lv_screen_active() == screen;
     if (run && !spinner_running) {
         lv_spinner_set_anim_duration(spinner, lv_spinner_get_anim_duration(spinner));
@@ -102,6 +105,10 @@ static void spinner_update(void)
 
 static void spinner_show(bool shown)
 {
+    if (spinner == NULL) {
+        spinner_wanted = false;
+        return;
+    }
     if (shown) {
         lv_obj_remove_flag(spinner, LV_OBJ_FLAG_HIDDEN);
     } else {
@@ -115,6 +122,17 @@ static void spinner_screen_event(lv_event_t *event)
 {
     (void)event;
     spinner_update();
+}
+
+/* E5b.2: a clean of the launcher screen (the runtime Safe Mode switch,
+ * main.c) deletes the spinner but keeps the screen's SCREEN_LOADED and
+ * SCREEN_UNLOADED handlers above; they must not reach the freed spinner. */
+static void spinner_deleted(lv_event_t *event)
+{
+    (void)event;
+    spinner = NULL;
+    spinner_wanted = false;
+    spinner_running = false;
 }
 
 static uint32_t elapsed_us(int64_t later, int64_t earlier)
@@ -433,6 +451,7 @@ static bool create(void)
         lv_obj_add_flag(spinner, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_event_cb(screen, spinner_screen_event, LV_EVENT_SCREEN_LOADED, NULL);
         lv_obj_add_event_cb(screen, spinner_screen_event, LV_EVENT_SCREEN_UNLOADED, NULL);
+        lv_obj_add_event_cb(spinner, spinner_deleted, LV_EVENT_DELETE, NULL);
     }
     edge = lv_obj_create(lv_layer_top());
     bottom = lv_obj_create(lv_layer_top());

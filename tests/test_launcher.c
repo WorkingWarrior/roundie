@@ -271,6 +271,36 @@ int main(int argc, char **argv)
         puts("launcher face boot: Home before admission, one scan, list on first open");
         return 0;
     }
+    if (argc > 1 && strcmp(argv[1], "spinner-clean") == 0) {
+        /* E5b.2: the Safe Mode switch cleans the launcher screen, deleting
+         * the spinner while the screen's load/unload handlers stay
+         * registered. A later screen change must not reach the freed
+         * spinner (LV_ASSERT_OBJ aborts on a stale object). */
+        poll(true, false);
+        packages.count = 1;
+        entry(0, "org.roundie.hello", 1, ROUNDIE_PACKAGE_OK);
+        assert(roundie_launcher_refresh() == ESP_OK);
+        poll(true, false);
+        select_id("org.roundie.hello");
+        poll(true, false);
+        assert(nav.state == ROUNDIE_NAV_LOADING);
+        lv_obj_t *root = lv_screen_active();
+        lv_obj_t *spinner = NULL;
+        for (uint32_t i = 0; i < lv_obj_get_child_count(root); i++) {
+            if (lv_obj_check_type(lv_obj_get_child(root, (int32_t)i), &lv_spinner_class)) {
+                spinner = lv_obj_get_child(root, (int32_t)i);
+            }
+        }
+        assert(spinner != NULL && !lv_obj_has_flag(spinner, LV_OBJ_FLAG_HIDDEN));
+        lv_obj_clean(root);
+        lv_obj_t *other = lv_obj_create(NULL);
+        lv_screen_load(other); /* SCREEN_UNLOADED on the cleaned launcher screen */
+        lv_screen_load(root);  /* SCREEN_LOADED */
+        lv_timer_handler();
+        lv_deinit();
+        puts("launcher spinner-clean: deleted spinner is never reached");
+        return 0;
+    }
     if (argc > 1) {
         lv_mem_monitor_t memory;
         lv_mem_monitor(&memory);
