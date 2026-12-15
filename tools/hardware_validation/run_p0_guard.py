@@ -213,6 +213,7 @@ class GuardRunner(rep4.Runner):
             off_share_pct=round(100.0 * off_ms / (elapsed * 1000.0), 3),
             rearm_mean_us=round(1000.0 * off_ms / deferred) if deferred else None,
             off_max_us=g1["off_max_us"], usable_min=g1["usable_min"],
+            since_boot_before={key: g0[key] for key in ("spurious", "deferred", "off_ms", "off_max_us")},
             internal_free=after.get("internal_free"), internal_min=after.get("internal_min"),
             extra=extra)
         # Coverage is measured, not judged here; a reset or watchdog fails it.
