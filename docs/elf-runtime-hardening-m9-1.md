@@ -212,6 +212,140 @@ rises back above the limit before the interrupt is taken. Then the hit is
 ignored. The writes stayed in the mapped red zone, so no other memory was
 touched. A descent that continues reaches the guard page.
 
+### P0 (E5b.2): monitor livelock in the alloca exception (verified)
+
+**Symptom.** 0.3.185-e5b2 and 0.3.186 reset by the task watchdog in the
+`motion` task on core 1 (`qmi8658_stop`/start); the backtrace ended at the
+`movsp` of the VLA at `i2c_master.c:436` (IDF v6.1). The I²C driver is the
+victim, not the cause.
+
+**Root cause (verified, 0.3.189-e5b2s, no debugger, TWDT 10 s with panic;
+evidence in `trace-archive/e5b2/p0-stress189/`, not committed).**
+
+- A diagnostic task on core 1 spills the register windows and then allocates a
+  VLA, so every `movsp` takes the alloca exception (`_xt_alloca_exc`). Three
+  minutes with the monitor not yet armed: no hang. 10 s after the first arm
+  (first application launch): TWDT, `IDLE1` starved, core 1 at that `movsp`.
+- At the TWDT the monitor's latched PC was `_xt_alloca_exc`
+  (`xtensa_vectors.S:2107`, after `rotw -1`), and the ignored-hit counter grew
+  by about 300 per millisecond (about 3·10⁵ interrupts/s) with no progress.
+- Mechanism: the monitor stays armed for every task on core 1. Inside the
+  alloca handler the comparator sees a rotated register as `a1` below `SP_MIN`
+  and latches. The level-3 interrupt is taken on the return to the retried
+  `movsp`; interrupt entry spills all windows; `movsp` raises the alloca
+  exception again; the monitor fires again. The ISR re-enabled the monitor on
+  every ignored hit, which closed the loop.
+- The executor itself is affected the same way (0.3.185, `fault_elf alloca`,
+  see below): TWDT 13 s after launch, `rep_executor` and `IDLE1` starved, PC at
+  the application's `movsp`.
+
+**Change (decision, approved 2026-12-15).** The ISR still re-enables the
+monitor at once for up to 4 ignored hits per core-1 tick. Past that budget it
+leaves the monitor off; a core-1 FreeRTOS tick hook (`monitor_tick`, IRAM,
+registered once by `roundie_elf_stack_arm()`) clears the latch and re-enables
+it. The abort path (executor interrupted with its saved SP below the limit) is
+unchanged, as are the self-test, `SP_UNSTABLE`, the recheck after sleep and
+every watchdog. `RS1 HEALTH` `executor_guard` adds `deferred` (hits past the
+budget), `off_max_us` (longest time off) and `off_ms` (total time off). Not
+changed: the I²C driver, the VLA, TWDT settings, ESP-IDF.
+
+**Guard-page attribution (decision, approved 2026-12-15, option 1).** With the
+monitor off, an overflow that continues reaches the unmapped guard page. That
+raises no exception on core 1: the cache reports an MMU entry fault through the
+cache error interrupt, which IDF takes on core 0 as "Cache error / MMU entry
+fault error" and cannot attribute to a core. The panic hook
+(`crash_target.c`) reads `EXTMEM_CACHE_MMU_FAULT_VADDR`, valid while
+`EXTMEM_MMU_ENTRY_FAULT_ST` is set (IDF clears it at boot, never in the panic
+path), and counts the fault as an executor stack overflow only if all hold
+(`roundie_elf_crash_guard_overflow`):
+
+- the address lies in the guard page, no deeper than 32 KiB below its top
+  (the largest frame one `entry` allocates; a deeper first access needs
+  `movsp`/alloca);
+- the executor is the task running on core 1;
+- the executor's red zone was really used: the lowest red-zone word no longer
+  holding the FreeRTOS fill pattern (0xa5) lies below the monitor limit. The
+  per-boot self-test descends relative to the current SP and never reaches the
+  red zone. The address alone is not evidence: any core can touch the guard
+  page and the cache does not say which.
+
+Otherwise the existing conservative classification stays
+(`core_while_app_active` while an application is loaded, Safe Mode `core`).
+Then the existing classifier applies: `app_stack_overflow` in the `load` or
+`callback` phase (an application fault: the image is blocked, no Safe Mode,
+docs/safe-mode.md), `executor_stack_overflow` otherwise.
+
+`CONFIG_ESP_PANIC_HANDLER_IRAM=y` (`sdkconfig.defaults`) is required: with the
+panic handler in Flash, the guard-page cache error took a nested exception
+(`IllegalInstruction` on 0.3.193, `LoadProhibited` on 0.3.196) in the IDF
+panic code. IDF re-enables the cache before any panic hook runs
+(`panic_enable_cache`), so the hook can read the red zone even after a fault
+with the cache disabled. Cost (1.85B rep, 0.3.200 against the same build
+without the option): DIRAM static +5,612 B,
+Flash code −3,640 B, Flash data −2,384 B, image +400 B; free internal heap
+at runtime −5,984 B idle (77,655 against 83,639 B), minimum since boot
+−6,136 B (44,144 against 50,280 B), largest free block unchanged (31,744 B). All six CI configurations build with it,
+0 warnings.
+
+Properties (code review, then measurement):
+
+- The time off is not bounded by the 10 ms tick period. It ends at the next
+  core-1 tick that is actually serviced, later if interrupts are masked or a
+  higher-level interrupt runs. Tickless idle and `PM_ENABLE` are not set in
+  this configuration, so the tick runs while the core idles; explicit light
+  sleep is followed by the executor's guard recheck, which also clears the
+  deferred state on failure. The measured maxima (9.95–9.98 ms) are
+  observations of these workloads, not a guarantee.
+- Concurrency: while the monitor is off its level-3 interrupt cannot fire, so
+  the ISR and the tick hook never run against each other on the pending flag.
+  The recheck skips the "enable lost" check while a re-enable is pending.
+- While the monitor is off, the red zone and the guard page remain. An overflow
+  that continues is stopped by the guard page and attributed as above. A
+  descent into the red zone that returns is not detected (the same class as a
+  masked crossing): it corrupts nothing, the red zone being reserved, but the
+  near-overflow goes unreported. A first access more than 32 KiB below the
+  guard top (alloca larger than that) stays `core_while_app_active`.
+- Residual ambiguity: a core-0 system access into the top 32 KiB of the guard
+  while the executor runs with its red zone already used would be attributed
+  to the executor. No system code holds guard addresses.
+
+**Monitor coverage, measured (0.3.200-e5b2, production configuration, no
+debugger, TWDT active; `run_p0_guard.py --case load --seconds 120`, each
+workload after a planned restart; `trace-archive/e5b2/mon200/`).** Off share
+is time off over the window; the mean re-arm time is `off_ms` over
+`deferred`; the maximum is `off_max_us` since that boot (it includes the arming
+launch, about 9.95 ms in every run).
+
+| Workload (120 s) | Ignored hits/s | Deferred/s | Off share | Mean re-arm | Max off |
+|---|---|---|---|---|---|
+| idle, monitor armed | 0 | 0 | 0 % | – | 9.95 ms |
+| watch | 1.0 | 0 | 0 % | – | 9.95 ms |
+| stopwatch | 0 | 0 | 0 % | – | 9.95 ms |
+| watch + GUI full-frame benchmarks | 14.3 | 2.24 | 1.26 % | 5.6 ms | 9.95 ms |
+| watch + screen off/on every 8 s | 1.6 | 0.01 | 0.007 % | 8.0 ms | 9.95 ms |
+| `fault_elf alloca` (synthetic MOVSP load) | 199.7 | 39.9 | 38.6 % | 9.7 ms | 9.98 ms |
+
+The earlier statement that normal workloads defer nothing was wrong: GUI
+benchmarks produce bursts of more than 4 hits per tick. Light sleep is not
+measured (BLOCKED, timer wake not authorised, section 9).
+
+**Device results (no debugger, TWDT active; `tools/hardware_validation/run_p0_guard.py`,
+evidence in `trace-archive/e5b2/p0-guard/` and `reg200/`, not committed).**
+
+| Image | Test | Result |
+|---|---|---|
+| 0.3.185 (before) | `fault_elf alloca` in the executor (20-deep VLA descent, 1000× per 50 ms timer) | TWDT after 13 s, PC at the app's `movsp` |
+| 0.3.191 (after, diagnostic) | same, 3 × 200 s with stop, unload, relaunch | PASS, 0 TWDT, about 3,990 callbacks per cycle, callback max 12.3 ms |
+| 0.3.192 (with the core-1 stress task) | `run_rep4_diag --only motion --cycles 100` | 201 PASS, 0 FAIL, 0 TWDT |
+| 0.3.191 | `fault_elf stack` (destructive overflow), monitor active | caught by the monitor, `app_stack_overflow`, no Safe Mode |
+| 0.3.193 (monitor held off, old hook) | `fault_elf stack` | stopped by the guard page; `core_while_app_active`, Safe Mode `core`; nested `IllegalInstruction` (handler in Flash) |
+| 0.3.196 (held off, attribution, handler in Flash) | `fault_elf stack` | `app_stack_overflow`, but a nested `LoadProhibited` in the IDF panic code |
+| 0.3.198 (held off, final attribution, handler in IRAM) | `fault_elf stack` | one panic (cache error, MMU entry fault, `vaddr` 0x3c14fdf0), no nesting, `app_stack_overflow`, no Safe Mode, recovered |
+| 0.3.199 (core-0 probe) | core 0 reads the guard top − 0x200 while `fault_elf alloca` runs | one panic, no nesting, `core_while_app_active`, address not taken (red zone untouched), Safe Mode `core`: the system fault is not charged to the application |
+| 0.3.200 (production) | `fault_elf stack`, monitor active | caught by the monitor, `app_stack_overflow`, no Safe Mode |
+| 0.3.203 (core-0 probe, caches disabled) | `spi_flash_disable_interrupts_caches_and_other_cpu()`, then `ill`, while `fault_elf alloca` runs | one panic (cache error from the exception vector), no nesting, crash record stored, `origin core`, Safe Mode `core`: the Roundie panic path works when the fault happens with the cache unavailable |
+| 0.3.200 | full REP4 runner, including faults 1–6 | 64 PASS, 0 FAIL. Faults 2 and 3 `app_code`, fault 4 (stack) `app_stack_overflow`; each image blocked; `app_faults` 1, 2, 3, and the third in a row entered Safe Mode `core` (docs/safe-mode.md) |
+
 ## 4. Crash attribution (record v2)
 
 See [crash-diagnostics.md](crash-diagnostics.md) for the fields and the origin
@@ -327,14 +461,15 @@ After the run:
 
 ## 9. PENDING
 
-- **Destructive overflow on the device (`fault_elf stack` on 0.3.60).** Expected
-  result: an abort by the monitor, or an MMU fault in the guard, with
-  `origin app_stack_overflow`. It is not run: the task rules forbid a
-  deliberate overflow without a verified automatic recovery path and a clear
-  need. Evidence so far:
-  - the per-boot self-test (positive, recursion and negative);
-  - the guard map check;
-  - the host model.
+- **Destructive overflow on the device (resolved, verified in E5b.2,
+  section 3).** Monitor path and guard-page path both give
+  `app_stack_overflow` with no Safe Mode, the guard path with the panic
+  handler in IRAM and no nested exception. The core-1 Dbus reject address
+  reads `0xffffffff` for this fault and is not used.
+- **Executor-context system fault in the guard page.** Not device-tested: no
+  injector runs firmware code on the executor that overflows into the guard.
+  Host tests cover the classification (`executor_stack_overflow` outside the
+  `load` and `callback` phases).
 - **Cause of the spurious hits.** `SP_UNSTABLE` does not remove them (section 3).
   Also open: the register's power-on value, measured by reading it once after a
   power cycle, which needs a physical cable change.

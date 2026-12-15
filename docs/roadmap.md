@@ -245,7 +245,7 @@ Użytkownik przyjął wnioski [przeglądu zgodności architektury](architecture-
 
 **Bramka.** Każda poprawka z testem regresyjnym (mutacje, gdzie praktyczne). Co najmniej 100 cykli motion z raportem częstości błędów; wszystkie testy hosta, sześć wariantów firmware i desktop bez nowych ostrzeżeń; pełny runner REP4 i wszystkie zestawy usług; dispatch benchmark (`latency_max_us` 122, `callback_max_us` 311, 0 przekroczeń, 0 zgubionych) i benchmark GUI (25 fps) przy równoważnych warunkach; test recovery QMI8658; testy cyklu życia; niezmienność publicznych nagłówków ABI. Soak 72 h PENDING do faktycznego zakończenia.
 
-**Stan (2026-12-15): w toku, NO-GO.** Szczegóły i dowody: [progress.md, „Stage E5b.2”](progress.md). Poprawka `gyro-valid` (2bc7b53) przeszła 15 cykli, po czym 0.3.185 zresetował TWDT w `qmi8658_stop` (P0, otwarty, przyczyna nieustalona). Benchmark GUI 18,6 fps wobec 25 fps — niewyjaśnione.
+**Stan (2026-12-15): w toku, NO-GO.** Szczegóły i dowody: [progress.md, „Stage E5b.2”](progress.md). P0 rozwiązany: TWDT w `qmi8658_stop` był zakleszczeniem monitora stosu M9.1 w wyjątku alloca (c01b8d0, decyzja z 2026-12-15, opcja 1), potwierdzonym reproduktorem bez I²C i walidacją na płytce. Na 0.3.200: REP4 64 PASS, usługi 105 PASS, dispatch 119/312 µs, GUI 25,0 fps, nagłówki ABI bez zmian. Otwarte: 100 cykli motion i regresja M9.1 na 0.3.200, test recovery QMI8658, pozostałe punkty audytu, soak 72 h.
 
 ## EABI-F — uporządkowanie kontraktu przed zamrożeniem
 
