@@ -217,6 +217,23 @@ static uint32_t power4_features(void)
  * otherwise (no wake-up, sensor disabled). */
 static TaskHandle_t motion_task;
 
+/* E5b.1: after a failed read the sampler waits before the next attempt,
+ * doubling from MOTION_RETRY_MIN_MS to MOTION_RETRY_MAX_MS. On an address
+ * NACK the IDF 6.1 I2C master busy-waits until the bus is idle, up to the
+ * transfer timeout (esp_driver_i2c/i2c_master.c, s_i2c_send_commands), and
+ * this task runs at priority 4 on the executor's core: retried at the sample
+ * period it could starve the executor (docs/performance-tracing.md). */
+#define MOTION_RETRY_MIN_MS 100U
+#define MOTION_RETRY_MAX_MS 1000U
+
+static uint32_t motion_backoff(uint32_t retry_ms)
+{
+    if (retry_ms == 0) {
+        return MOTION_RETRY_MIN_MS;
+    }
+    return retry_ms * 2U < MOTION_RETRY_MAX_MS ? retry_ms * 2U : MOTION_RETRY_MAX_MS;
+}
+
 static void motion_demand_changed(void)
 {
     if (motion_task != NULL) {
@@ -231,6 +248,7 @@ static void motion_sampler(void *argument)
     uint32_t run_period_us = 0;
     bool running = false;
     bool read_failed = false;
+    uint32_t retry_ms = 0;
     /* Power-down until a subscription asks: done here, not at board start,
      * because the chip needs 15 ms after its reset and runs its accelerometer
      * once first (components/roundie_board/qmi8658.h). */
@@ -251,13 +269,27 @@ static void motion_sampler(void *argument)
                 error = roundie_board_motion_start(board, (sensors & REP_MOTION_SENSOR_GYRO) != 0, period_us);
                 running = error == ESP_OK;
             }
-            if (error != ESP_OK) {
+            if (error != ESP_OK && !(sensors != 0 && retry_ms != 0)) {
+                /* A retried start is logged once. */
                 ESP_LOGE(TAG, "Motion %s: %s", sensors == 0 ? "stop" : "start", esp_err_to_name(error));
+            }
+            read_failed = false;
+            wake = xTaskGetTickCount();
+            if (sensors != 0 && error != ESP_OK) {
+                /* E5b.1: retried with the read backoff while the demand
+                 * lasts. Recorded as served, a failed start left the service
+                 * without samples for every later subscription with the same
+                 * demand (found by IMUNACK fault injection). UINT32_MAX makes
+                 * any demand, a stop too, differ from it. */
+                run_sensors = UINT32_MAX;
+                run_period_us = 0;
+                retry_ms = motion_backoff(retry_ms);
+                (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(retry_ms));
+                continue;
             }
             run_sensors = sensors;
             run_period_us = period_us;
-            read_failed = false;
-            wake = xTaskGetTickCount();
+            retry_ms = 0;
         }
         if (!running) {
             (void)ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
@@ -276,13 +308,25 @@ static void motion_sampler(void *argument)
             memcpy(sample.accel_mg, reading.accel_mg, sizeof(sample.accel_mg));
             memcpy(sample.gyro_ddps, reading.gyro_ddps, sizeof(sample.gyro_ddps));
             roundie_elf_motion4_update(&sample);
-        } else if (!read_failed) {
-            /* Logged once per run: a sample is simply missed. */
-            ESP_LOGW(TAG, "Motion read: %s", esp_err_to_name(error));
-            read_failed = true;
+            retry_ms = 0;
+        } else {
+            if (!read_failed) {
+                /* Logged once per run: a sample is simply missed. */
+                ESP_LOGW(TAG, "Motion read: %s", esp_err_to_name(error));
+                read_failed = true;
+            }
+            retry_ms = motion_backoff(retry_ms);
+            /* A demand change (its notification) ends the wait early. */
+            (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(retry_ms));
+            wake = xTaskGetTickCount();
+            continue;
         }
         TickType_t ticks = pdMS_TO_TICKS(run_period_us / 1000U);
-        xTaskDelayUntil(&wake, ticks > 0 ? ticks : 1);
+        if (xTaskDelayUntil(&wake, ticks > 0 ? ticks : 1) == pdFALSE) {
+            /* Behind schedule (a slow read): restart the period instead of
+             * reading back to back to catch up. */
+            wake = xTaskGetTickCount();
+        }
     }
 }
 
