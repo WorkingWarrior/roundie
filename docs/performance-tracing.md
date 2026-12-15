@@ -450,6 +450,14 @@ Production images, after the rollback test above:
 | GUI full-frame benchmark (`roundie_display.py bench 120`) | — | 25.0 fps, frame max 43.4 ms |
 | Full REP4 runner (default steps: diag cycles, faults 1–6, ack, early) | 64 PASS | 64 PASS, 0 FAIL |
 
+Service suites (`--only power,display,motion,audio_out,audio_in`, 10 motion
+cycles): 104 PASS, 1 FAIL. The failure: in one motion cycle a single sample
+of the accelerometer-and-gyroscope phase arrived with
+`REP_MOTION_GYRO_VALID` clear (`gyro-valid`); no I²C error was logged. A
+repeat of 10 motion cycles passed (21 PASS, 0 FAIL). The flag comes from the
+chip's GYRO_NEW status bit (`qmi8658_convert`), which E5b.1 does not touch;
+no earlier record of this failure exists. Pending: its rate and cause.
+
 25 fps is the known ceiling of a 33 ms LVGL period at 100 Hz. Since 0.3.183
 booted: no "LCD transfer completion timeout", the only resets are the
 runner's deliberate fault steps, and the board ends on 0.3.183, VALID, not
@@ -462,6 +470,7 @@ build with 0 warnings.
   (need a person). The code keeps the read cadence during a touch; the power
   policy's debounce is host-tested (`tests/test_power.c`).
 - Current draw (no meter).
+- Rate and cause of the sporadic `gyro-valid` failure (§10.6).
 - Diagnostic-screen spinner panic (hypothesis): on 0.3.174 after ~66 h, at a
   depleted battery (SOC 0, 2855 mV), a LoadProhibited in
   `lv_spinner` → `lv_arc_set_start_angle` → `get_selector_style_prop`. Cause

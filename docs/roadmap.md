@@ -236,7 +236,8 @@ Użytkownik przyjął wnioski [przeglądu zgodności architektury](architecture-
 - Fakt: iniekcja NACK (`RS1 IMUNACK`, tylko build deweloperski) nie powoduje TWDT, resetu ani Safe Mode; nieudany odczyt trwa 234–482 µs. Znaleziony i naprawiony błąd: nieudany start czujnika w czasie NACK zostawiał usługę bez próbek dla kolejnych subskrypcji; teraz start i odczyt ponawiane z backoffem 100 ms → 1 s; czysty cykl po iniekcji PASS.
 - Fakt: rollback — uzbrojony obraz `0.3.182-rollback-test` zresetował się przed potwierdzeniem, powrót do 0.3.181 VALID (drugi slot ABORTED); kolejne OTA 0.3.183 VALID.
 - Fakt (0.3.183, produkcyjny): pełny runner REP4 64 PASS, 0 FAIL; `rep4_bench` bez regresji (`latency_max_us` 120 → 122, `callback_max_us` 299 → 311, 0 przekroczeń budżetu, 0 zgubionych); benchmark pełnych klatek GUI 25,0 fps (sufit 33 ms przy 100 Hz); host 319 PASS, 1 pominięty; sześć wariantów firmware i desktop bez ostrzeżeń.
-- PENDING: fizyczny test przytrzymania, przeciągania i zwolnienia dotyku oraz debouncingu BOOT; pobór prądu (brak miernika); hipoteza magistrali trzymanej w stanie zajętości (tylko oszacowanie ze źródła); panika w animacji spinnera po ~66 h przy rozładowanej baterii (hipoteza, test długotrwały na zasilaniu USB).
+- Fakt: zestawy usług (power, display, motion ×10, audio out/in) 104 PASS, 1 FAIL — jedna próbka bez flagi `GYRO_VALID` w fazie akcelerometr + żyroskop; powtórka 10 cykli motion 21 PASS, 0 FAIL. Przyczyna nieznana (flaga pochodzi z bitu GYRO_NEW czujnika, którego E5b.1 nie zmienia).
+- PENDING: fizyczny test przytrzymania, przeciągania i zwolnienia dotyku oraz debouncingu BOOT; pobór prądu (brak miernika); hipoteza magistrali trzymanej w stanie zajętości (tylko oszacowanie ze źródła); panika w animacji spinnera po ~66 h przy rozładowanej baterii (hipoteza, test długotrwały na zasilaniu USB); częstość i przyczyna sporadycznego `gyro-valid`.
 
 ## EABI-F — uporządkowanie kontraktu przed zamrożeniem
 
