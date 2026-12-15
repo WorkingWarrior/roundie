@@ -26,6 +26,7 @@
 #include "roundie_storage_io.h"
 #include "storage_import.h"
 #include "time_protocol.h"
+#include "watchdog_gap.h"
 
 static_assert(ROUNDIE_IO_LINE_CAPACITY == ROUNDIE_TIME_LINE_CAPACITY,
               "a forwarded line must fit the framer's line");
@@ -332,7 +333,7 @@ static void burn_task(void *argument)
 
 static void dev_reply(const char *id, int code, const char *body)
 {
-    char reply[256];
+    char reply[288];
     int length = snprintf(reply, sizeof(reply), "\n!RS1 %s %d {\"format\":1,%s}\n", id, code, body);
     if (length > 0 && (size_t)length < sizeof(reply)) {
         usb_serial_jtag_write_bytes(reply, (size_t)length, pdMS_TO_TICKS(100));
@@ -343,15 +344,19 @@ static void dev_reply(const char *id, int code, const char *body)
 bool roundie_io_worker_dev_command(const char *operation, const char *id)
 {
 #if CONFIG_ROUNDIE_APP_RUNTIME && CONFIG_ROUNDIE_DEV_ELF
-    char body[200];
+    char body[240];
     if (strcmp(operation, "IOSTAT") == 0 || strcmp(operation, "IOSTAT RESET") == 0) {
         snprintf(body, sizeof(body),
                  "\"iodev\":\"IOSTAT\",\"feed_gap_max_us\":%lld,\"parks\":%" PRIu32
-                 ",\"park_max_us\":%lld,\"park_timeouts\":%" PRIu32 ",\"priority\":%u",
+                 ",\"park_max_us\":%lld,\"park_timeouts\":%" PRIu32 ",\"priority\":%u"
+                 ",\"gui_gap_max_us\":%lld,\"system_gap_max_us\":%lld",
                  (long long)atomic_load(&feed_gap_max_us), atomic_load(&park_count),
                  (long long)atomic_load(&park_max_us), atomic_load(&park_timeouts),
-                 task != NULL ? (unsigned)uxTaskPriorityGet(task) : 0U);
+                 task != NULL ? (unsigned)uxTaskPriorityGet(task) : 0U,
+                 (long long)roundie_watchdog_gap_max_us(ROUNDIE_WATCHDOG_GAP_GUI),
+                 (long long)roundie_watchdog_gap_max_us(ROUNDIE_WATCHDOG_GAP_SYSTEM));
         if (operation[6] != '\0') {
+            roundie_watchdog_gap_clear();
             atomic_store(&feed_gap_max_us, 0);
             atomic_store(&park_count, 0);
             atomic_store(&park_max_us, 0);

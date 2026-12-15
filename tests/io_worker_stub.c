@@ -26,3 +26,13 @@ bool roundie_io_worker_dev_command(const char *operation, const char *id)
     (void)id;
     return false;
 }
+
+/* Stand-in for main/input_latency.c (FreeRTOS-only): no INLAT on the host. */
+#include "input_latency.h"
+
+bool roundie_input_latency_command(const char *operation, const char *id)
+{
+    (void)operation;
+    (void)id;
+    return false;
+}

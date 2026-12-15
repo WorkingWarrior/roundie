@@ -43,6 +43,8 @@
 #include "roundie_elf_power.h"
 #include "roundie_elf_motion.h"
 #include "roundie_motion_sampler.h"
+#include "watchdog_gap.h"
+#include "input_latency.h"
 #include "roundie_elf_audio.h"
 #include "roundie_platform.h"
 #include "rep/rep4_motion.h"
@@ -123,6 +125,7 @@ static void gui_wake(void)
 /* Interrupt context: the board's touch and BOOT interrupts (E5b.1). */
 static void gui_wake_from_isr(void)
 {
+    roundie_input_latency_isr();
     SemaphoreHandle_t semaphore = gui_wake_semaphore;
     BaseType_t woken = pdFALSE;
     if (semaphore != NULL) {
@@ -739,6 +742,7 @@ static void sensor_worker(void *argument)
     if (watchdog_error != ESP_OK) {
         ESP_LOGE(TAG, "System worker watchdog: %s", esp_err_to_name(watchdog_error));
     }
+    roundie_watchdog_gap_subscribed(ROUNDIE_WATCHDOG_GAP_SYSTEM);
     system_worker_wake_init();
     int64_t next_sample_us = esp_timer_get_time() + 5000000;
     int64_t next_health_log_us = esp_timer_get_time() + 300000000;
@@ -750,6 +754,7 @@ static void sensor_worker(void *argument)
     for (;;) {
         if (watchdog_error == ESP_OK) {
             esp_task_wdt_reset();
+            roundie_watchdog_gap_fed(ROUNDIE_WATCHDOG_GAP_SYSTEM);
         }
         uint32_t wait_ms = SYSTEM_BUSY_MS;
         int64_t until_sample_ms = (next_sample_us - esp_timer_get_time()) / 1000;
@@ -1029,6 +1034,7 @@ static void wait_for_display(lv_display_t *display)
 static void flush_display(lv_display_t *display, const lv_area_t *area,
                           uint8_t *pixels)
 {
+    roundie_input_latency_flush();
     gui_state_t *state = lv_display_get_user_data(display);
     if (state->display_fault) {
         lv_display_flush_ready(display);
@@ -1179,6 +1185,7 @@ static void wait_for_scaled_display(lv_display_t *display)
  * chunk transfers; only the last strip of a refresh keeps flushing set. */
 static void flush_scaled(lv_display_t *display, const lv_area_t *area, uint8_t *pixels)
 {
+    roundie_input_latency_flush();
     gui_state_t *state = lv_display_get_user_data(display);
     if (state->display_fault) {
         state->carry.active = false;
@@ -1280,6 +1287,7 @@ static void display_event(lv_event_t *event)
 
 static void read_touch(lv_indev_t *device, lv_indev_data_t *data)
 {
+    roundie_input_latency_read();
     gui_state_t *state = lv_indev_get_user_data(device);
     bool pressed = false;
     uint16_t x = state->last_x;
@@ -1368,6 +1376,9 @@ static void gui_watchdog(bool subscribe)
         roundie_boot_diag_restart_site(ROUNDIE_RESTART_SITE_GUI_WATCHDOG, esp_timer_get_time());
         esp_restart();
         abort();
+    }
+    if (subscribe) {
+        roundie_watchdog_gap_subscribed(ROUNDIE_WATCHDOG_GAP_GUI);
     }
 }
 
@@ -1907,6 +1918,7 @@ void app_main(void)
         ESP_LOGE(TAG, "GUI watchdog registration: %s", esp_err_to_name(error));
         headless_recovery();
     }
+    roundie_watchdog_gap_subscribed(ROUNDIE_WATCHDOG_GAP_GUI);
     gui_wake_semaphore = xSemaphoreCreateBinary();
     if (gui_wake_semaphore == NULL) {
         ESP_LOGE(TAG, "GUI wake semaphore: no memory");
@@ -1949,6 +1961,7 @@ void app_main(void)
     int64_t expected_wake_us = 0;
     while (true) {
         int64_t iteration_at = esp_timer_get_time();
+        roundie_input_latency_pass();
         uint32_t wake_us = expected_wake_us > 0 && iteration_at > expected_wake_us ?
             (uint32_t)(iteration_at - expected_wake_us) : 0;
 #if CONFIG_ROUNDIE_DEV_PACKAGES
@@ -1967,6 +1980,7 @@ void app_main(void)
                 esp_restart();
                 abort();
             }
+            roundie_watchdog_gap_fed(ROUNDIE_WATCHDOG_GAP_GUI);
             /* The resume (a phase change) wakes it (E5b.1: no timeout). */
             gui_watchdog(false);
             (void)xSemaphoreTake(gui_wake_semaphore, portMAX_DELAY);
@@ -2053,6 +2067,7 @@ void app_main(void)
             esp_restart();
             abort();
         }
+        roundie_watchdog_gap_fed(ROUNDIE_WATCHDOG_GAP_GUI);
 #if DISPLAY_SCALED
         /* Chunks still on the bus at the end of a refresh finish later. */
         collect_chunks(&state);

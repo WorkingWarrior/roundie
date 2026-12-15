@@ -22,6 +22,7 @@
 #include "roundie_board.h"
 #endif
 #include "io_worker.h"
+#include "input_latency.h"
 #if CONFIG_ROUNDIE_APP_RUNTIME
 #include "app_runtime.h"
 #include "roundie_elf.h"
@@ -39,6 +40,7 @@ static atomic_uint_least32_t failed_allocation_caps;
  * not found reports -1. */
 static const char *const HEALTH_TASKS[] = {
     "main", "system_worker", "rep_executor", "audio", "esp_timer", "ipc0", "ipc1", "IDLE0", "IDLE1",
+    "io_worker", "motion", /* E5b.2: soak stack margins */
 };
 
 static void count_failed_allocation(size_t size, uint32_t caps, const char *function_name)
@@ -447,6 +449,9 @@ void roundie_recovery_command(char *line, bool discard)
                 const char *operation = line + 14;
 #if CONFIG_ROUNDIE_DEV_ELF
                 if (roundie_io_worker_dev_command(operation, id)) {
+                    return;
+                }
+                if (roundie_input_latency_command(operation, id)) {
                     return;
                 }
 #endif
