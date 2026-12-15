@@ -329,6 +329,30 @@ The earlier statement that normal workloads defer nothing was wrong: GUI
 benchmarks produce bursts of more than 4 hits per tick. Light sleep is not
 measured (BLOCKED, timer wake not authorised, section 9).
 
+**Protection and diagnostic coverage are different properties (accepted
+2026-12-15 with the P0 closure; no hardware timer, option 2 not approved).**
+
+- *Memory protection* does not depend on the monitor. The 40 KiB red zone and
+  the unmapped 64 KiB guard page stay in place at all times. An executor stack
+  overflow cannot write past the guard into other memory while the monitor is
+  off; it stops at the guard page with a cache error (device: 0.3.198).
+- *Diagnostic coverage* does. While the monitor is off:
+  - a descent into the red zone that returns is not seen, so a near-overflow
+    goes unreported (no counter, no record);
+  - an overflow is caught later, at the guard page instead of the red-zone
+    limit, and is attributed by the three-condition rule above instead of the
+    monitor's own trap (`caught_by` guard, not monitor);
+  - a first access deeper than 32 KiB below the guard top, or an overflow
+    whose red zone shows no use, stays `core_while_app_active` and enters
+    Safe Mode `core`: conservative, never charged to the application.
+- Measured diagnostic coverage is therefore workload-dependent: 100 % for idle,
+  watch and stopwatch in the windows above, 98.7 % with GUI full-frame
+  benchmarks, and **61.4 % under the synthetic MOVSP/alloca load (38.6 % of the
+  time off)**. An application that uses alloca or VLAs heavily in callbacks
+  gets near-overflow detection for roughly that share of time only, while
+  protection stays complete. These shares are measurements of the listed
+  workloads, not bounds for other applications.
+
 **Device results (no debugger, TWDT active; `tools/hardware_validation/run_p0_guard.py`,
 evidence in `trace-archive/e5b2/p0-guard/` and `reg200/`, not committed).**
 
