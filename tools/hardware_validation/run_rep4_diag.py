@@ -57,6 +57,12 @@ Steps:
          closed session must free the microphones; audio_in.txt is read with
          RE1 APPDATA, then STOP, UNLOAD, the accounting and RA1 STATUS (no
          capture left); --cycles times. The room should be quiet.
+  motion_recovery QMI8658 recovery (docs/performance-tracing.md section 10.4):
+         RS1 IMUNACK (development image) makes the motion sensor NACK every
+         transfer for --nack-ms; a motion cycle runs during it (its checks are
+         recorded as INFO: samples are lost by design, but its reclaim must
+         pass), then, after the injection, a clean motion cycle must pass and
+         the board must not have reset (RS1 HEALTH uptime_us); --cycles times.
 """
 
 import argparse
@@ -154,11 +160,22 @@ class Runner:
             time.sleep(0.2)
         return None
 
-    def record(self, name, passed, **details):
-        self.report["steps"].append({"step": name, "result": "PASS" if passed else "FAIL", **details})
-        print(f"{'PASS' if passed else 'FAIL'} {name} {json.dumps(details)[:600]}", flush=True)
+    def record(self, name, passed, informative=False, **details):
+        result = "PASS" if passed else "FAIL"
+        if informative:
+            # Recorded, never a failure: a check that cannot hold by design.
+            result = "INFO"
+            details["passed"] = bool(passed)
+        self.report["steps"].append({"step": name, "result": result, **details})
+        print(f"{result} {name} {json.dumps(details)[:600]}", flush=True)
         self.report_path.write_text(json.dumps(self.report, indent=1))
         return passed
+
+    def rs1(self, operation, timeout=4.0):
+        import run_e0_stall
+        with open_serial(self.port) as port:
+            code, payload, _, _, _ = run_e0_stall.exchange(port, "!RS1", operation, timeout)
+        return code, json.loads(payload)
 
     def package(self, elf, package_id, name):
         rpk = self.work / f"{package_id}.rpk"
@@ -524,7 +541,30 @@ class Runner:
             "handler_max_us": bench["handler_max_us"],
         }
 
-    def motion_cycle(self, index):
+    def motion_recovery(self, cycles, nack_ms):
+        install_s = self.install(self.elf_dir / "rep4_motion.app.elf", MOTION_ID, "REP4 motion")
+        self.record("motion install", True, install_s=round(install_s, 2))
+        try:
+            for index in range(cycles):
+                _, before = self.rs1("HEALTH")
+                code, body = self.rs1(f"IMUNACK {nack_ms}")
+                started = time.monotonic()
+                if not self.record(f"motion_nack[{index}] inject", code == 0, body=body):
+                    continue
+                self.motion_cycle(index, label="motion_nack", informative=True)
+                remaining = nack_ms / 1000.0 - (time.monotonic() - started)
+                if remaining > 0:
+                    time.sleep(remaining)
+                time.sleep(1.0)
+                self.motion_cycle(index, label="motion_after_nack")
+                _, after = self.rs1("HEALTH")
+                self.record(f"motion_nack[{index}] no reset", after.get("uptime_us", 0) > before.get("uptime_us", 0),
+                            uptime_before_us=before.get("uptime_us"), uptime_after_us=after.get("uptime_us"),
+                            injection_s=round(time.monotonic() - started, 1))
+        finally:
+            self.remove(MOTION_ID)
+
+    def motion_cycle(self, index, label="motion", informative=False):
         offset, running = self.launch(MOTION_ID)
         instance = running["instance"]
         # The marker only times the suspend; the file carries the result.
@@ -549,12 +589,12 @@ class Runner:
         fresh = report.get("instance") == str(instance) and report.get("done") == "1"
         values = {key: int(value) for key, value in report.items() if re.fullmatch(r"-?\d+", value)}
         checks = fresh and values.get("fail", 1) == 0 and values.get("pass", 0) > 0 and values.get("phase") == 8 and fresh_second
-        self.record(f"motion[{index}] checks", checks and STATES[suspended["state"]] == "SUSPENDED" and
-                    STATES[resumed["state"]] == "RUNNING" and idle is not None and loaded is not None, report=report,
-                    ready_marker=ready, load_idle=idle, load_motion=loaded)
+        self.record(f"{label}[{index}] checks", checks and STATES[suspended["state"]] == "SUSPENDED" and
+                    STATES[resumed["state"]] == "RUNNING" and idle is not None and loaded is not None,
+                    informative=informative, report=report, ready_marker=ready, load_idle=idle, load_motion=loaded)
         stopped, unloaded, took = self.stop_unload(instance)
         account = self.accounting(unloaded)
-        self.record(f"motion[{index}] reclaim", account["state"] == "UNLOADED" and account["alloc"] == 0 and
+        self.record(f"{label}[{index}] reclaim", account["state"] == "UNLOADED" and account["alloc"] == 0 and
                     account["outstanding"] == 0 and account["error"] == "" and
                     account["acquired"] == account["released"] + account["reclaimed"],
                     stop_unload_s=round(took, 3), stopped=STATES[stopped["state"]], **account)
@@ -780,6 +820,7 @@ def main():
     parser.add_argument("--faults", default="1,2,3,4,5,6")
     parser.add_argument("--seed", type=int, default=4)
     parser.add_argument("--bench-seconds", type=float, default=20.0)
+    parser.add_argument("--nack-ms", type=int, default=30000, help="motion_recovery: injection time (1..60000)")
     args = parser.parse_args()
     runner = Runner(args)
     only = set(args.only.split(","))
@@ -797,6 +838,8 @@ def main():
             runner.display(args.cycles)
         if "motion" in only:
             runner.motion(args.cycles)
+        if "motion_recovery" in only:
+            runner.motion_recovery(args.cycles, args.nack_ms)
         if "audio_out" in only:
             runner.audio_out(args.cycles)
         if "audio_in" in only:
@@ -810,8 +853,9 @@ def main():
         runner.report["finished"] = time.strftime("%Y-%m-%dT%H:%M:%S")
         runner.report["final"] = runner.status()
         runner.report_path.write_text(json.dumps(runner.report, indent=1))
-    failed = [step["step"] for step in runner.report["steps"] if step["result"] != "PASS"]
-    print(f"{len(runner.report['steps']) - len(failed)} PASS, {len(failed)} FAIL: {failed}")
+    failed = [step["step"] for step in runner.report["steps"] if step["result"] == "FAIL"]
+    passed = [step["step"] for step in runner.report["steps"] if step["result"] == "PASS"]
+    print(f"{len(passed)} PASS, {len(failed)} FAIL: {failed}")
     sys.exit(1 if failed else 0)
 
 
