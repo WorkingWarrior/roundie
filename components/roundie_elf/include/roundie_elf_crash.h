@@ -123,6 +123,22 @@ uint32_t roundie_elf_crash_current_phase(void);
  * armed: the layout copied into every later fault. */
 void roundie_elf_crash_executor(const roundie_elf_crash_stack_t *stack);
 void roundie_elf_crash_executor_layout(roundie_elf_crash_stack_t *out);
+/* Panic hook only (IRAM-safe): whether a cache MMU fault at `address` is
+ * evidence of an executor stack overflow. The address alone is not: any core
+ * can touch the guard page, and the cache cannot say which one did. All must
+ * hold:
+ *  - the executor is the task running on its core;
+ *  - the address lies in the guard page no deeper than
+ *    ROUNDIE_ELF_CRASH_GUARD_WINDOW below its top (the largest frame one
+ *    `entry` can allocate; a deeper first access needs `movsp`/alloca);
+ *  - the executor's stack was really used below the monitor limit:
+ *    `lowest_used`, the lowest red-zone address no longer holding the
+ *    FreeRTOS fill pattern, is below `limit` (the per-boot self-test only
+ *    descends relative to the current SP, never into the red zone).
+ * Anything else keeps the conservative classification. */
+#define ROUNDIE_ELF_CRASH_GUARD_WINDOW 32768U
+bool roundie_elf_crash_guard_overflow(const roundie_elf_crash_stack_t *stack, uint32_t address,
+                                      bool executor_current, uint32_t lowest_used);
 /* Stack-pointer monitor interrupt only (IRAM-safe): the PC it latched and
  * whether the executor was the running task, just before it aborts. */
 void roundie_elf_crash_monitor(uint32_t pc, bool executor);
@@ -130,6 +146,15 @@ void roundie_elf_crash_monitor(uint32_t pc, bool executor);
  * the count is reported by RS1 HEALTH. */
 void roundie_elf_crash_monitor_spurious(void);
 uint32_t roundie_elf_crash_monitor_spurious_count(void);
+/* Same interrupt: an ignored trigger past the per-tick budget left the monitor
+ * off until the next tick of its core (P0). Then the tick hook: the monitor is
+ * back on after `off_us`. Both IRAM-safe; RS1 HEALTH reports the count, the
+ * longest time off and the total time off. */
+void roundie_elf_crash_monitor_deferred(void);
+void roundie_elf_crash_monitor_rearmed(uint32_t off_us);
+uint32_t roundie_elf_crash_monitor_deferred_count(void);
+uint32_t roundie_elf_crash_monitor_off_max_us(void);
+uint32_t roundie_elf_crash_monitor_off_total_ms(void);
 /* Panic handler only: IRAM-safe, no locks, no libc. Adds the phase, the
  * monitor state and the executor layout to the given details. */
 void roundie_elf_crash_fault(const roundie_elf_crash_fault_t *fault);

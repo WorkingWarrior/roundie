@@ -645,7 +645,7 @@ int main(void)
     assert(strstr(response, "\"internal_min\":90000,\"internal_largest\":80000") != NULL);
     assert(strstr(response, "\"alloc_failed\":1,\"alloc_failed_size\":64,\"alloc_failed_caps\":4,\"tasks\":7") != NULL);
     assert(strstr(response, "\"stacks\":{\"main\":1234,\"system_worker\":-1,") != NULL);
-    assert(strstr(response, "\"IDLE1\":-1,\"io_worker\":-1,\"motion\":-1},\"executor_guard\":{\"armed\":0,\"limit\":0,\"usable_min\":-1,\"spurious\":0}}\n") != NULL);
+    assert(strstr(response, "\"IDLE1\":-1,\"io_worker\":-1,\"motion\":-1},\"executor_guard\":{\"armed\":0,\"limit\":0,\"usable_min\":-1,\"spurious\":0,\"deferred\":0,\"off_max_us\":0,\"off_ms\":0}}\n") != NULL);
     assert(!command("HEALTH extra", false));
     assert(command("CRASH", false) && strcmp(response, "\n!RS1 1234abcd 0 {\"crash\":{\"valid\":0}}\n") == 0);
     roundie_elf_crash_boot();
@@ -901,7 +901,7 @@ int main(void)
     memset(ota.other.elf, 'b', sizeof(ota.other.elf) - 1);
     response[0] = '\0';
     assert(command("HEALTH", false) && strstr(response, status().fault_app) != NULL);
-    assert(strstr(response, "\"spurious\":0}}\n") != NULL);
+    assert(strstr(response, "\"spurious\":0,\"deferred\":0,\"off_max_us\":0,\"off_ms\":0}}\n") != NULL);
     ota = saved_ota;
     for (int reason = ESP_RST_UNKNOWN; reason <= ESP_RST_CPU_LOCKUP; reason++) {
         raw_reset = (esp_reset_reason_t)reason;

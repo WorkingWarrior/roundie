@@ -34,3 +34,7 @@ bool roundie_elf_stack_arm(void);
  * mapped again, or an unmapped stack page, is not repaired: false. false:
  * native applications must not run (fail closed, as M9.1). */
 bool roundie_elf_stack_recheck(uint32_t *lost);
+
+/* Panic hook (IRAM, no locks): whether the executor is the task running on
+ * its core. With that core stalled by the panic, the answer is stable. */
+bool roundie_elf_stack_executor_current(void);

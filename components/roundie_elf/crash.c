@@ -36,6 +36,10 @@ static volatile uint32_t crash_phase_now;
 static volatile uint32_t crash_trigger_now;
 static volatile uint32_t crash_monitor_pc;
 static volatile uint32_t crash_monitor_spurious;
+static volatile uint32_t crash_monitor_deferred;
+static volatile uint32_t crash_monitor_off_max_us;
+static volatile uint32_t crash_monitor_off_total_ms;
+static uint32_t crash_monitor_off_rest_us; /* the tick hook is the only writer */
 static roundie_elf_crash_stack_t crash_stack_now;
 static uint8_t crash_firmware_now[ROUNDIE_ELF_CRASH_FIRMWARE];
 
@@ -155,6 +159,51 @@ void CRASH_IRAM roundie_elf_crash_monitor_spurious(void)
 uint32_t roundie_elf_crash_monitor_spurious_count(void)
 {
     return crash_monitor_spurious;
+}
+
+void CRASH_IRAM roundie_elf_crash_monitor_deferred(void)
+{
+    crash_monitor_deferred = crash_monitor_deferred + 1U;
+}
+
+void CRASH_IRAM roundie_elf_crash_monitor_rearmed(uint32_t off_us)
+{
+    if (off_us > crash_monitor_off_max_us) {
+        crash_monitor_off_max_us = off_us;
+    }
+    uint32_t rest = crash_monitor_off_rest_us + off_us;
+    crash_monitor_off_total_ms = crash_monitor_off_total_ms + rest / 1000U;
+    crash_monitor_off_rest_us = rest % 1000U;
+}
+
+uint32_t roundie_elf_crash_monitor_deferred_count(void)
+{
+    return crash_monitor_deferred;
+}
+
+uint32_t roundie_elf_crash_monitor_off_max_us(void)
+{
+    return crash_monitor_off_max_us;
+}
+
+uint32_t roundie_elf_crash_monitor_off_total_ms(void)
+{
+    return crash_monitor_off_total_ms;
+}
+
+bool CRASH_IRAM roundie_elf_crash_guard_overflow(const roundie_elf_crash_stack_t *stack, uint32_t address,
+                                                  bool executor_current, uint32_t lowest_used)
+{
+    if (!executor_current || stack->stack_high == 0U || stack->stack_low <= stack->guard_low) {
+        return false;
+    }
+    uint32_t window = stack->stack_low - stack->guard_low;
+    if (window > ROUNDIE_ELF_CRASH_GUARD_WINDOW) {
+        window = ROUNDIE_ELF_CRASH_GUARD_WINDOW;
+    }
+    bool near_top = address < stack->stack_low && address >= stack->stack_low - window;
+    bool red_zone_used = lowest_used >= stack->stack_low && lowest_used < stack->limit;
+    return near_top && red_zone_used;
 }
 
 void CRASH_IRAM roundie_elf_crash_fault(const roundie_elf_crash_fault_t *fault)

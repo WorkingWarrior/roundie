@@ -2739,6 +2739,34 @@ static void crash_classify_tests(void)
     uint32_t spurious = roundie_elf_crash_monitor_spurious_count();
     roundie_elf_crash_monitor_spurious();
     assert(roundie_elf_crash_monitor_spurious_count() == spurious + 1U);
+    uint32_t deferred = roundie_elf_crash_monitor_deferred_count();
+    roundie_elf_crash_monitor_deferred();
+    assert(roundie_elf_crash_monitor_deferred_count() == deferred + 1U);
+    uint32_t off_ms = roundie_elf_crash_monitor_off_total_ms();
+    roundie_elf_crash_monitor_rearmed(1500U);
+    roundie_elf_crash_monitor_rearmed(700U);
+    /* The total keeps sub-millisecond remainders: 1500 + 700 + 800 us = 3 ms. */
+    roundie_elf_crash_monitor_rearmed(800U);
+    assert(roundie_elf_crash_monitor_off_total_ms() == off_ms + 3U);
+    assert(roundie_elf_crash_monitor_off_max_us() >= 1500U);
+    uint32_t longest = roundie_elf_crash_monitor_off_max_us();
+    roundie_elf_crash_monitor_rearmed(longest + 1U);
+    assert(roundie_elf_crash_monitor_off_max_us() == longest + 1U);
+    /* A cache MMU fault counts as an overflow only with the executor running
+     * on its core, the address in the top 32 KiB of the guard, and the red
+     * zone used (layout: guard 3c200000, red zone 3c210000, limit 3c21a000). */
+    const uint32_t used = 0x3c2100c0;
+    assert(roundie_elf_crash_guard_overflow(&layout, 0x3c20fdf0, true, used));
+    assert(roundie_elf_crash_guard_overflow(&layout, 0x3c20fffc, true, used));
+    assert(roundie_elf_crash_guard_overflow(&layout, 0x3c208000, true, 0x3c219ffc));
+    assert(!roundie_elf_crash_guard_overflow(&layout, 0x3c207ffc, true, used)); /* deeper: ambiguous */
+    assert(!roundie_elf_crash_guard_overflow(&layout, 0x3c210000, true, used)); /* red zone, mapped */
+    assert(!roundie_elf_crash_guard_overflow(&layout, 0x3c1ffffc, true, used)); /* below the guard */
+    assert(!roundie_elf_crash_guard_overflow(&layout, 0x3c20fdf0, false, used)); /* executor not running */
+    assert(!roundie_elf_crash_guard_overflow(&layout, 0x3c20fdf0, true, 0x3c21a000)); /* red zone untouched */
+    assert(!roundie_elf_crash_guard_overflow(&layout, 0x3c20fdf0, true, 0x3c21c000)); /* used only above */
+    roundie_elf_crash_stack_t no_stack = {0};
+    assert(!roundie_elf_crash_guard_overflow(&no_stack, 0x3c20fdf0, true, used));
     assert(crash_trigger_now == ROUNDIE_ELF_TRIGGER_EXCEPTION && crash_monitor_pc == 0);
     roundie_elf_crash_monitor(0x42010020, true);
     /* The panicking image's identity is stamped by the fault itself, not

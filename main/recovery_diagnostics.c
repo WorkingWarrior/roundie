@@ -110,9 +110,13 @@ static int append_health(char *response, size_t capacity, int length)
         usable_min = free_bytes > red_zone ? free_bytes - red_zone : 0;
     }
     added = snprintf(response + length, capacity - (size_t)length,
-                     "},\"executor_guard\":{\"armed\":%lu,\"limit\":%lu,\"usable_min\":%ld,\"spurious\":%lu}",
+                     "},\"executor_guard\":{\"armed\":%lu,\"limit\":%lu,\"usable_min\":%ld,\"spurious\":%lu,"
+                     "\"deferred\":%lu,\"off_max_us\":%lu,\"off_ms\":%lu}",
                      (unsigned long)guard.armed, (unsigned long)guard.limit, usable_min,
-                     (unsigned long)roundie_elf_crash_monitor_spurious_count());
+                     (unsigned long)roundie_elf_crash_monitor_spurious_count(),
+                     (unsigned long)roundie_elf_crash_monitor_deferred_count(),
+                     (unsigned long)roundie_elf_crash_monitor_off_max_us(),
+                     (unsigned long)roundie_elf_crash_monitor_off_total_ms());
     if (added < 0 || (size_t)added >= capacity - (size_t)length) {
         return -1;
     }

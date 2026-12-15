@@ -11,6 +11,10 @@ CONFIG_ESP_TASK_WDT_EN=y
 CONFIG_ESP_TASK_WDT_INIT=y
 CONFIG_ESP_TASK_WDT_PANIC=y
 CONFIG_ESP_TASK_WDT_TIMEOUT_S=10
+# Panic handler in IRAM (E5b.2/P0): an executor overflow into the unmapped
+# guard page raises a cache error; with the handler in Flash IDF takes a
+# nested exception and the guard-page attribution is lost (device test).
+CONFIG_ESP_PANIC_HANDLER_IRAM=y
 # Explicitly enabled development interface; disable before production.
 CONFIG_ESP_CONSOLE_SECONDARY_USB_SERIAL_JTAG=y
 CONFIG_ROUNDIE_DEV_TIME_SYNC=y
