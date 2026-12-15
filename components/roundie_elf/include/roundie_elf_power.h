@@ -53,6 +53,10 @@ void roundie_elf_power4_poll(int64_t now_us, uint8_t user_brightness, roundie_el
  * closing a lease handle does not wake the GUI. */
 #define ROUNDIE_ELF_POWER4_REAP_US 250000
 int64_t roundie_elf_power4_next_poll(int64_t now_us);
+/* E5b.2, once at start: `wake` (any task, no lock held) is called after a
+ * lease is granted, so the GUI applies it without waiting for a deadline.
+ * NULL disables it. */
+void roundie_elf_power4_set_gui_wake(void (*wake)(void));
 /* GUI task: user input (touch, button) restarts the lease cap; actions
  * (ROUNDIE_ELF_USER_*) revoke the matching leases for the instance. */
 void roundie_elf_power4_user(int64_t now_us, uint32_t actions);

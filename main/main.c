@@ -1923,6 +1923,7 @@ void app_main(void)
 #if CONFIG_ROUNDIE_APP_RUNTIME
     roundie_launcher_set_gui_wake(gui_wake);
     roundie_watchface_set_gui_wake(gui_wake);
+    roundie_elf_power4_set_gui_wake(gui_wake);
 #endif
     /* E5b.1: with interrupts for every input, LVGL reads touch only while a
      * touch is in progress; otherwise GUI_POLL_MS polls touch and BOOT. */

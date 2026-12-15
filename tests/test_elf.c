@@ -3598,6 +3598,14 @@ static void lease_run(unsigned action)
     assert(lease_action == LEASE_ACT_NONE);
 }
 
+/* E5b.2: roundie_elf_power4_set_gui_wake(); a grant wakes the GUI. */
+static unsigned lease_gui_wakes;
+
+static void lease_gui_wake(void)
+{
+    lease_gui_wakes++;
+}
+
 static roundie_elf_power_effects_t lease_poll(uint8_t user_brightness)
 {
     roundie_elf_power_effects_t effects;
@@ -3623,9 +3631,12 @@ static void abi4_lease_tests(const unsigned char *declared)
 {
     power_reset(POWER_LEASE);
     lease_end_count = 0;
+    lease_gui_wakes = 0;
+    roundie_elf_power4_set_gui_wake(lease_gui_wake);
     abi4_load(7, declared, fixture_size);
     uint32_t generation = status.instance;
     assert(status.state == ROUNDIE_ELF_RUNNING);
+    assert(lease_gui_wakes == 2); /* keep-on and brightness granted at start */
     roundie_elf_status_t result;
     roundie_elf_status(&result);
     uint32_t outstanding = result.resources_outstanding;
@@ -3635,6 +3646,7 @@ static void abi4_lease_tests(const unsigned char *declared)
     /* Closed by the application: no event, the next one granted at once. */
     lease_run(LEASE_ACT_CLOSE_KEEP);
     assert(lease_results[0] == REP_ERR_STALE && lease_results[1] == REP_OK);
+    assert(lease_gui_wakes == 3); /* the new keep-on */
     roundie_elf_status(&result);
     assert(result.resources_outstanding == outstanding);
     effects = lease_poll(50);
@@ -3655,6 +3667,7 @@ static void abi4_lease_tests(const unsigned char *declared)
     assert(!effects.keep_on && effects.brightness_set && effects.brightness == 70);
     lease_run(LEASE_ACT_ACQUIRE);
     assert(lease_results[0] == REP_ERR_DENIED && lease_results[1] == REP_ERR_BUSY);
+    assert(lease_gui_wakes == 4); /* only grants wake: brightness earlier, not these refusals */
     roundie_elf_status(&result);
     assert(result.resources_outstanding == outstanding - 1);
 

@@ -5,6 +5,7 @@
  * hysteresis, dead bands), keeps the latest one and posts it to the
  * subscriptions. Applications only read the copy: no call reaches the
  * hardware, and nothing here knows the board. */
+#include <stdatomic.h>
 #include <string.h>
 #include "manager_private.h"
 #include "power4_lease.h"
@@ -16,6 +17,13 @@ static roundie_lock_t power_lock = ROUNDIE_LOCK_INITIALIZER;
 static rep4_power_state_t power_state;
 static uint32_t power_features;
 static rep4_leases_t leases; /* minor 1, under power_lock */
+/* E5b.2: roundie_elf_power4_set_gui_wake(); called after a grant, no lock held. */
+static void (*_Atomic gui_wake)(void);
+
+void roundie_elf_power4_set_gui_wake(void (*wake)(void))
+{
+    atomic_store(&gui_wake, wake);
+}
 
 void roundie_elf_power4_configure(uint32_t features)
 {
@@ -248,6 +256,14 @@ static int32_t power_acquire_lease(uint32_t instance, uint32_t kind, uint32_t va
     roundie_unlock(&power_lock);
     if (wake) {
         roundie_elf_wake();
+    }
+    if (result == REP_OK) {
+        /* E5b.2: the GUI applies a lease in roundie_elf_power4_poll(); with no
+         * lease held it has no deadline for that, so the grant wakes it. */
+        void (*gui)(void) = atomic_load(&gui_wake);
+        if (gui != NULL) {
+            gui();
+        }
     }
     *out = handle;
     return result;
