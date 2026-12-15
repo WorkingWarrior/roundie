@@ -23,6 +23,8 @@ static lv_obj_t *quick_battery;
 static lv_obj_t *quick_brightness;
 static const roundie_launcher_quick_t *quick_actions;
 static lv_obj_t *spinner;
+static bool spinner_wanted;
+static bool spinner_running;
 static lv_obj_t *result_value;
 static lv_obj_t *result_detail;
 static lv_obj_t *back_button;
@@ -83,6 +85,37 @@ static bool swipe_armed;
 #define LIST_END_SPACE 120 /* lets the last item scroll up from the bottom edge */
 #define FADE_START 110     /* distance of an item's centre from the screen centre */
 #define SCREEN_RADIUS ROUNDIE_UI_CENTER
+
+/* E5b.1: the spinner animates only while it is shown on the active screen.
+ * Hidden, or behind the watch face, its animation would keep LVGL's timer
+ * due every refresh period on a static display. */
+static void spinner_update(void)
+{
+    bool run = spinner_wanted && lv_screen_active() == screen;
+    if (run && !spinner_running) {
+        lv_spinner_set_anim_duration(spinner, lv_spinner_get_anim_duration(spinner));
+    } else if (!run && spinner_running) {
+        lv_anim_delete(spinner, NULL);
+    }
+    spinner_running = run;
+}
+
+static void spinner_show(bool shown)
+{
+    if (shown) {
+        lv_obj_remove_flag(spinner, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_add_flag(spinner, LV_OBJ_FLAG_HIDDEN);
+    }
+    spinner_wanted = shown;
+    spinner_update();
+}
+
+static void spinner_screen_event(lv_event_t *event)
+{
+    (void)event;
+    spinner_update();
+}
 
 static uint32_t elapsed_us(int64_t later, int64_t earlier)
 {
@@ -393,6 +426,14 @@ static bool create(void)
     message = label(screen, 250, 55, 64);
     list = lv_obj_create(screen);
     spinner = lv_spinner_create(screen);
+    if (spinner != NULL) {
+        lv_anim_delete(spinner, NULL); /* started when shown: spinner_update() */
+        spinner_wanted = false;
+        spinner_running = false;
+        lv_obj_add_flag(spinner, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_event_cb(screen, spinner_screen_event, LV_EVENT_SCREEN_LOADED, NULL);
+        lv_obj_add_event_cb(screen, spinner_screen_event, LV_EVENT_SCREEN_UNLOADED, NULL);
+    }
     edge = lv_obj_create(lv_layer_top());
     bottom = lv_obj_create(lv_layer_top());
     exit_pill = lv_obj_create(lv_layer_top());
@@ -560,6 +601,17 @@ static uint32_t count_objects(lv_obj_t *object)
     return count;
 }
 
+int64_t roundie_launcher_gui_deadline(void)
+{
+    if (gui_task == ROUNDIE_THREAD_NONE || roundie_thread_self() != gui_task || disabled) {
+        return INT64_MAX;
+    }
+    if (quick_actions == NULL || quick == NULL || lv_obj_has_flag(quick, LV_OBJ_FLAG_HIDDEN)) {
+        return INT64_MAX;
+    }
+    return quick_battery_read_us + QUICK_BATTERY_PERIOD_US;
+}
+
 void roundie_launcher_gui_pump(bool safe)
 {
     if (gui_task == ROUNDIE_THREAD_NONE || roundie_thread_self() != gui_task) {
@@ -609,6 +661,8 @@ void roundie_launcher_gui_pump(bool safe)
             lv_obj_delete(screen);
             screen = NULL;
         }
+        spinner_wanted = false;
+        spinner_running = false;
         creation_failed = true;
         failed_revision = model.revision;
         roundie_launcher_gui_failed();
@@ -688,7 +742,7 @@ void roundie_launcher_gui_pump(bool safe)
             lv_obj_add_flag(message, LV_OBJ_FLAG_HIDDEN);
             lv_obj_set_pos(retry, SCREEN_RADIUS - 70, LIST_FIRST_ROW + (int32_t)model.count * ROW_STEP + 6);
             lv_obj_remove_flag(list, LV_OBJ_FLAG_HIDDEN);
-            lv_obj_add_flag(spinner, LV_OBJ_FLAG_HIDDEN);
+            spinner_show(false);
             if (painted_list_revision != model.revision) {
                 painted_list_revision = model.revision;
                 lv_obj_scroll_to_y(list, 0, LV_ANIM_OFF);
@@ -700,9 +754,9 @@ void roundie_launcher_gui_pump(bool safe)
             lv_obj_remove_flag(message, LV_OBJ_FLAG_HIDDEN);
             lv_obj_add_flag(list, LV_OBJ_FLAG_HIDDEN);
             if (result) {
-                lv_obj_add_flag(spinner, LV_OBJ_FLAG_HIDDEN);
+                spinner_show(false);
             } else {
-                lv_obj_remove_flag(spinner, LV_OBJ_FLAG_HIDDEN);
+                spinner_show(true);
             }
         }
         swipe_armed = false;

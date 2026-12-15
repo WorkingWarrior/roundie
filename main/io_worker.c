@@ -42,8 +42,16 @@ static const char *TAG = "io_worker";
  * request, a park). The heartbeat bounds the sleep for what has no wake:
  * its task watchdog (CONFIG_ESP_TASK_WDT_TIMEOUT_S), the 10 s expiry of an
  * interrupted transfer (packages, faces, RE1) and a change of the admission
- * policy. An active import is stepped every IO_IMPORT_STEP_MS. */
+ * policy. An active import is stepped every IO_IMPORT_STEP_MS.
+ *
+ * E5b.1: IO_HEARTBEAT_MS applies only while one of those deadlines can be
+ * pending: a transfer (package, face or RE1 staging) or an application
+ * lifecycle with stop timeouts. A change of the admission policy wakes this
+ * worker from system_worker, where all its inputs change. Otherwise the
+ * worker only keeps its watchdog, every IO_IDLE_HEARTBEAT_MS (half of the
+ * 10 s CONFIG_ESP_TASK_WDT_TIMEOUT_S). */
 #define IO_HEARTBEAT_MS 1000
+#define IO_IDLE_HEARTBEAT_MS 5000
 #define IO_IMPORT_STEP_MS 10
 
 static TaskHandle_t task;
@@ -170,6 +178,14 @@ static void execute(roundie_io_line_t *item)
 #endif
 }
 
+/* A deadline of a transfer or a lifecycle may be pending (IO_HEARTBEAT_MS). */
+static bool transfer_pending(void)
+{
+    roundie_watchface_status_t face;
+    roundie_watchface_status(&face);
+    return face.phase != ROUNDIE_WATCHFACE_IDLE || roundie_app_runtime_upload_busy() || roundie_elf_busy();
+}
+
 static void io_worker(void *argument)
 {
     (void)argument;
@@ -202,7 +218,11 @@ static void io_worker(void *argument)
          * a wake: the notification count keeps one given after the checks
          * below, so none is lost. */
         if (!more) {
-            TickType_t wait = pdMS_TO_TICKS(importing ? IO_IMPORT_STEP_MS : IO_HEARTBEAT_MS);
+            uint32_t wait_ms = transfer_pending() ? IO_HEARTBEAT_MS : IO_IDLE_HEARTBEAT_MS;
+            if (importing) {
+                wait_ms = IO_IMPORT_STEP_MS;
+            }
+            TickType_t wait = pdMS_TO_TICKS(wait_ms);
             (void)ulTaskNotifyTake(pdTRUE, wait);
         }
         bool received = xQueueReceive(queue, &item, 0) == pdTRUE;

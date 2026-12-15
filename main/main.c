@@ -1,5 +1,6 @@
 #include <inttypes.h>
 #include <fcntl.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -94,14 +95,17 @@ _Static_assert(ROUNDIE_BOARD_DISPLAY_ALIGN == 1, "the direct path sends LVGL are
 #endif
 _Static_assert((ROUNDIE_BOARD_CAPABILITIES & ROUNDIE_BOARD_CAP_ROUND_DISPLAY) != 0,
                "the launcher and round UI need a round panel");
-/* E5b: the GUI sleeps until a wake (an application UI command, transition or
- * injected value, a launcher status change, a power change) or its next
- * deadline: the next LVGL timer, at most GUI_POLL_MS. GUI_POLL_MS is the period
- * of what has no wake: LVGL's touch read timer (LV_DEF_REFR_PERIOD), the BOOT
- * key and the power policy (roundie_power_gui_poll), the face and storage
- * screens and DMA completion. Event-mode touch and a BOOT interrupt would
- * remove it; they are not part of E5b. */
+/* E5b/E5b.1: the GUI sleeps until a wake (a touch interrupt or BOOT edge, an
+ * application UI command, transition or injected value, a launcher status
+ * change, an offered face, a power change) or its next deadline: the next
+ * LVGL timer and the earliest deadline of the power policy, the face, quick
+ * settings, the self-test and the visible sensor labels (gui_next_deadline).
+ * LVGL reads touch (LV_DEF_REFR_PERIOD) only while a touch is in progress.
+ * GUI_POLL_MS remains the period of what has no wake: the storage screen, and
+ * touch and BOOT on a board without their interrupts. */
 #define GUI_POLL_MS 33U
+/* A longer wait leaves the task watchdog (a waiting task cannot hang). */
+#define GUI_WATCHDOG_WAIT_MS 2000U
 /* A binary semaphore, not the GUI task's notification: that one is the LCD
  * transfer completion (flush_done), which a wake must not satisfy. */
 static SemaphoreHandle_t gui_wake_semaphore;
@@ -114,6 +118,42 @@ static void gui_wake(void)
         (void)xSemaphoreGive(semaphore);
     }
 }
+
+/* Interrupt context: the board's touch and BOOT interrupts (E5b.1). */
+static void gui_wake_from_isr(void)
+{
+    SemaphoreHandle_t semaphore = gui_wake_semaphore;
+    BaseType_t woken = pdFALSE;
+    if (semaphore != NULL) {
+        (void)xSemaphoreGiveFromISR(semaphore, &woken);
+    }
+    if (woken == pdTRUE) {
+        portYIELD_FROM_ISR();
+    }
+}
+
+/* E5b.1: the executor waits here for the GUI to complete a UI transition
+ * (roundie_ui_set_transition_wait). Its own semaphore: neither the GUI wake
+ * nor a task notification, which belong to other waits. */
+static SemaphoreHandle_t transition_semaphore;
+
+static void transition_block(uint32_t timeout_ms)
+{
+    TickType_t ticks = pdMS_TO_TICKS(timeout_ms);
+    if (ticks == 0) {
+        ticks = 1;
+    }
+    (void)xSemaphoreTake(transition_semaphore, ticks);
+}
+
+static void transition_done(void)
+{
+    (void)xSemaphoreGive(transition_semaphore);
+}
+
+/* LCD transfer errors, published by the GUI for the system worker's health
+ * log (E5b.1: the GUI no longer wakes for it). */
+static _Atomic unsigned gui_lcd_errors;
 #define GUI_PRIORITY 3
 
 static const char *TAG = "roundie";
@@ -590,8 +630,17 @@ static void poll_time_commands(int serial_fd, sensor_state_t *shared,
  * sleep for what has no wake: its task watchdog (CONFIG_ESP_TASK_WDT_TIMEOUT_S),
  * BootGuard's ticks and persistence sync, and the OTA claim release. While the
  * boot check, an OTA transfer, a deferred Safe Mode restart or a power command
- * or sleep is in progress it polls every SYSTEM_BUSY_MS, as before E5b. */
+ * or sleep is in progress it polls every SYSTEM_BUSY_MS, as before E5b.
+ *
+ * E5b.1: SYSTEM_HEARTBEAT_MS applies only until BootGuard is STABLE, whose
+ * operational-stability transition is a tick here. Afterwards nothing above
+ * needs it: the BootGuard latch is only changed by this worker (recovery
+ * commands, the power worker, the OTA verdict) and synced in the same pass,
+ * OTA work runs in busy mode, and the 5 s sensor sample wakes the worker well
+ * inside the 10 s watchdog. SYSTEM_IDLE_HEARTBEAT_MS is therefore that sample
+ * period, so a STABLE idle system wakes this worker once per sample. */
 #define SYSTEM_HEARTBEAT_MS 1000
+#define SYSTEM_IDLE_HEARTBEAT_MS 5000
 #define SYSTEM_BUSY_MS 10
 static int system_wake_fd = -1;
 
@@ -710,7 +759,12 @@ static void sensor_worker(void *argument)
     }
     system_worker_wake_init();
     int64_t next_sample_us = esp_timer_get_time() + 5000000;
+    int64_t next_health_log_us = esp_timer_get_time() + 300000000;
     bool busy = true;
+    bool stable = false;
+#if CONFIG_ROUNDIE_APP_RUNTIME
+    bool admission = false;
+#endif
     for (;;) {
         if (watchdog_error == ESP_OK) {
             esp_task_wdt_reset();
@@ -718,7 +772,7 @@ static void sensor_worker(void *argument)
         uint32_t wait_ms = SYSTEM_BUSY_MS;
         int64_t until_sample_ms = (next_sample_us - esp_timer_get_time()) / 1000;
         if (!busy) {
-            wait_ms = SYSTEM_HEARTBEAT_MS;
+            wait_ms = stable ? SYSTEM_IDLE_HEARTBEAT_MS : SYSTEM_HEARTBEAT_MS;
             if (until_sample_ms < (int64_t)wait_ms) {
                 wait_ms = until_sample_ms > SYSTEM_BUSY_MS ? (uint32_t)until_sample_ms : SYSTEM_BUSY_MS;
             }
@@ -748,11 +802,34 @@ static void sensor_worker(void *argument)
          * wake with the watchdog restarted. */
         busy = roundie_power_worker_poll(esp_timer_get_time()) || busy;
 #endif
+        roundie_boot_status_t boot_state;
+        roundie_boot_status(&boot_state);
+        stable = boot_state.stage == ROUNDIE_BOOT_STABLE;
+#if CONFIG_ROUNDIE_APP_RUNTIME
+        /* E5b.1: every input of the admission policy (BootGuard stage, OTA
+         * phase and claim, USB storage mode) changes in this worker, so it
+         * wakes io_worker on a change instead of io_worker polling for it. */
+        bool admitted = roundie_app_runtime_allowed();
+        if (admitted != admission) {
+            admission = admitted;
+            roundie_io_worker_wake();
+        }
+#endif
 #if CONFIG_ROUNDIE_DEV_TIME_SYNC || CONFIG_ROUNDIE_RECOVERY_USB
         if (serial_fd >= 0) {
             poll_time_commands(serial_fd, shared, &frame, &started_us);
         }
 #endif
+        if (esp_timer_get_time() >= next_health_log_us) {
+            ESP_LOGI(TAG,
+                     "Health SRAM free/largest %zu/%zu, PSRAM free/largest %zu/%zu, LCD errors %u",
+                     heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                     heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                     heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+                     heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM),
+                     atomic_load(&gui_lcd_errors));
+            next_health_log_us = esp_timer_get_time() + 300000000;
+        }
         if (esp_timer_get_time() < next_sample_us) {
             continue;
         }
@@ -1274,6 +1351,44 @@ static void read_touch(lv_indev_t *device, lv_indev_data_t *data)
     }
 }
 
+/* E5b.1, GUI task: whether LVGL must keep reading touch: a touch interrupt
+ * awaits its read, a press is tracked until its release, or the power policy
+ * withholds a touch until it ends. A scroll throw after the release is an
+ * LVGL animation and needs no reads. */
+static bool touch_in_progress(gui_state_t *state, lv_indev_t *input)
+{
+    if (roundie_board_touch_active(state->board)) {
+        return true;
+    }
+    if (lv_indev_get_state(input) == LV_INDEV_STATE_PRESSED) {
+        return true;
+    }
+#if CONFIG_ROUNDIE_POWER
+    if (roundie_power_gui_touch_held()) {
+        return true;
+    }
+#endif
+    return false;
+}
+
+static int64_t earliest(int64_t first, int64_t second)
+{
+    return first < second ? first : second;
+}
+
+/* E5b.1: a GUI wait longer than GUI_WATCHDOG_WAIT_MS leaves the task watchdog
+ * and rejoins it on wake. */
+static void gui_watchdog(bool subscribe)
+{
+    esp_err_t error = subscribe ? esp_task_wdt_add(NULL) : esp_task_wdt_delete(NULL);
+    if (error != ESP_OK) {
+        ESP_LOGE(TAG, "GUI watchdog %s: %s", subscribe ? "add" : "delete", esp_err_to_name(error));
+        roundie_boot_diag_restart_site(ROUNDIE_RESTART_SITE_GUI_WATCHDOG, esp_timer_get_time());
+        esp_restart();
+        abort();
+    }
+}
+
 static lv_obj_t *make_label(lv_obj_t *parent, const char *text, int y,
                             lv_color_t color)
 {
@@ -1390,6 +1505,20 @@ static void make_color_swatches(lv_obj_t *parent)
     }
 }
 
+/* E5b.1: a spinner animates only while its screen is shown. This screen
+ * stays alive behind the watch face and launcher, and its animation would
+ * keep LVGL's timer due every refresh period on a static display. */
+static void spinner_follow_screen(lv_event_t *event)
+{
+    lv_obj_t *screen = lv_event_get_current_target(event);
+    lv_obj_t *spinner = lv_event_get_user_data(event);
+    if (lv_screen_active() == screen) {
+        lv_spinner_set_anim_duration(spinner, lv_spinner_get_anim_duration(spinner));
+    } else {
+        lv_anim_delete(spinner, NULL);
+    }
+}
+
 static void make_screen(gui_state_t *state,
                         const roundie_board_status_t *status,
                         uint32_t flash_bytes, size_t psram_bytes)
@@ -1461,6 +1590,14 @@ static void make_screen(gui_state_t *state,
     lv_obj_t *spinner = lv_spinner_create(screen);
     lv_obj_set_size(spinner, 25, 25);
     lv_obj_align(spinner, LV_ALIGN_BOTTOM_MID, 0, -12);
+    /* The Safe Mode switch rebuilds this screen: drop the old spinner's. */
+    while (lv_obj_remove_event_cb(screen, spinner_follow_screen) != 0) {
+    }
+    lv_obj_add_event_cb(screen, spinner_follow_screen, LV_EVENT_SCREEN_LOADED, spinner);
+    lv_obj_add_event_cb(screen, spinner_follow_screen, LV_EVENT_SCREEN_UNLOADED, spinner);
+    if (lv_screen_active() != screen) {
+        lv_anim_delete(spinner, NULL);
+    }
 }
 
 static void headless_recovery(void)
@@ -1793,10 +1930,26 @@ void app_main(void)
         ESP_LOGE(TAG, "GUI wake semaphore: no memory");
         headless_recovery();
     }
+    transition_semaphore = xSemaphoreCreateBinary();
+    if (transition_semaphore == NULL) {
+        ESP_LOGE(TAG, "UI transition semaphore: no memory");
+        headless_recovery();
+    }
     roundie_ui_set_gui_wake(gui_wake);
+    roundie_gui_set_wake(gui_wake);
+    roundie_ui_set_transition_wait(transition_block, transition_done);
 #if CONFIG_ROUNDIE_APP_RUNTIME
     roundie_launcher_set_gui_wake(gui_wake);
+    roundie_watchface_set_gui_wake(gui_wake);
 #endif
+    /* E5b.1: with interrupts for every input, LVGL reads touch only while a
+     * touch is in progress; otherwise GUI_POLL_MS polls touch and BOOT. */
+    bool inputs_interrupt = roundie_board_set_input_wake(board, gui_wake_from_isr);
+    lv_timer_t *touch_timer = NULL;
+    if (input != NULL && inputs_interrupt) {
+        touch_timer = lv_indev_get_read_timer(input);
+    }
+    ESP_LOGI(TAG, "GUI input: %s", touch_timer != NULL ? "interrupts" : "polled");
 #if CONFIG_ROUNDIE_POWER
     roundie_power_set_gui_wake(gui_wake);
 #endif
@@ -1809,7 +1962,6 @@ void app_main(void)
     roundie_wall_clock_publish();
     bool health_sent = false;
     int64_t self_test_at_us = esp_timer_get_time() + 1000000;
-    int64_t next_health_log_us = esp_timer_get_time() + 300000000;
     int64_t next_ui_update_us = esp_timer_get_time() + 1000000;
     int64_t expected_wake_us = 0;
     while (true) {
@@ -1832,7 +1984,10 @@ void app_main(void)
                 esp_restart();
                 abort();
             }
-            (void)xSemaphoreTake(gui_wake_semaphore, pdMS_TO_TICKS(GUI_POLL_MS)); /* resume wakes it */
+            /* The resume (a phase change) wakes it (E5b.1: no timeout). */
+            gui_watchdog(false);
+            (void)xSemaphoreTake(gui_wake_semaphore, portMAX_DELAY);
+            gui_watchdog(true);
             expected_wake_us = 0;
             continue;
         }
@@ -1862,12 +2017,25 @@ void app_main(void)
             if (input != NULL) {
                 lv_indev_enable(input, false);
             }
+            if (touch_timer != NULL) {
+                lv_timer_pause(touch_timer);
+                touch_timer = NULL; /* Safe Mode: polled from here on */
+            }
             lv_obj_clean(lv_screen_active());
             make_screen(&state, &status, flash_bytes, psram_bytes);
             recovery_screen = true;
         }
         if (!recovery_screen && roundie_gui_bench_due()) {
             lv_obj_invalidate(lv_screen_active());
+        }
+        /* Decided before the handler, so its next-timer time is exact; a
+         * release thus costs one more pass, LV_DEF_REFR_PERIOD later. */
+        if (touch_timer != NULL) {
+            if (touch_in_progress(&state, input)) {
+                lv_timer_resume(touch_timer);
+            } else {
+                lv_timer_pause(touch_timer);
+            }
         }
         int64_t handler_at = esp_timer_get_time();
         uint32_t next_timer_ms = lv_timer_handler();
@@ -1886,16 +2054,7 @@ void app_main(void)
             update_sensor_labels(&state);
             next_ui_update_us = esp_timer_get_time() + 1000000;
         }
-        if (esp_timer_get_time() >= next_health_log_us) {
-            ESP_LOGI(TAG,
-                     "Health SRAM free/largest %zu/%zu, PSRAM free/largest %zu/%zu, LCD errors %u",
-                     heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
-                     heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
-                     heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
-                     heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM),
-                     state.transfer_errors);
-            next_health_log_us = esp_timer_get_time() + 300000000;
-        }
+        atomic_store(&gui_lcd_errors, state.transfer_errors);
         error = esp_task_wdt_reset();
         if (error != ESP_OK) {
             ESP_LOGE(TAG, "GUI watchdog feed: %s", esp_err_to_name(error));
@@ -1912,20 +2071,58 @@ void app_main(void)
         portEXIT_CRITICAL(&state.dma_lock);
         roundie_gui_record(iteration_at, pump_us, handler_us, wake_us, ui_before.pending,
             app_ui.pending, applied, &state.work, state.transfer_errors, dma_completions);
-        if (next_timer_ms > GUI_POLL_MS) {
-            next_timer_ms = GUI_POLL_MS;
+        /* E5b.1: the earliest deadline; INT64_MAX waits for a wake only. */
+        int64_t now_us = esp_timer_get_time();
+        int64_t deadline_us = INT64_MAX;
+        if (next_timer_ms != LV_NO_TIMER_READY) {
+            deadline_us = now_us + (int64_t)next_timer_ms * 1000;
         }
-        TickType_t delay_ticks = pdMS_TO_TICKS(next_timer_ms);
-        if (delay_ticks == 0) {
-            delay_ticks = 1;
+        if (touch_timer == NULL || storage_mode) {
+            deadline_us = earliest(deadline_us, now_us + (int64_t)GUI_POLL_MS * 1000);
         }
-        expected_wake_us = esp_timer_get_time() + (int64_t)delay_ticks * portTICK_PERIOD_MS * 1000;
-        if (next_timer_ms == 0 || xSemaphoreTake(gui_wake_semaphore, 0) == pdTRUE) {
-            /* LVGL is due or work arrived during this pass: sleep one tick, as
-             * before E5b, so the GUI never runs back to back and idle tasks
-             * keep their watchdog. A wake given meanwhile stays pending. */
+        if (!recovery_screen && roundie_gui_bench_due()) {
+            /* A benchmark invalidates the screen every pass: back to back
+             * frames, one tick apart (below). */
+            deadline_us = now_us;
+        }
+#if CONFIG_ROUNDIE_POWER
+        deadline_us = earliest(deadline_us, roundie_power_gui_deadline());
+#endif
+#if CONFIG_ROUNDIE_APP_RUNTIME
+        if (!recovery_screen) {
+            deadline_us = earliest(deadline_us, roundie_watchface_gui_deadline(now_us));
+            deadline_us = earliest(deadline_us, roundie_launcher_gui_deadline());
+        }
+#endif
+        if (!health_sent) {
+            deadline_us = earliest(deadline_us, self_test_at_us);
+        }
+        if (!recovery_screen && lv_obj_get_screen(state.ota_label) == lv_screen_active()) {
+            deadline_us = earliest(deadline_us, next_ui_update_us);
+        }
+        const int64_t tick_us = (int64_t)portTICK_PERIOD_MS * 1000;
+        if (deadline_us - now_us < tick_us || xSemaphoreTake(gui_wake_semaphore, 0) == pdTRUE) {
+            /* Due or work arrived during this pass: sleep one tick, as before
+             * E5b, so the GUI never runs back to back and idle tasks keep
+             * their watchdog. A wake given meanwhile stays pending. */
+            expected_wake_us = now_us + tick_us;
             vTaskDelay(1);
+        } else if (deadline_us == INT64_MAX || deadline_us - now_us > (int64_t)GUI_WATCHDOG_WAIT_MS * 1000) {
+            TickType_t delay_ticks = portMAX_DELAY;
+            expected_wake_us = 0;
+            if (deadline_us != INT64_MAX) {
+                int64_t ticks = (deadline_us - now_us) / tick_us;
+                if (ticks < (int64_t)portMAX_DELAY) {
+                    delay_ticks = (TickType_t)ticks;
+                    expected_wake_us = now_us + ticks * tick_us;
+                }
+            }
+            gui_watchdog(false);
+            (void)xSemaphoreTake(gui_wake_semaphore, delay_ticks);
+            gui_watchdog(true);
         } else {
+            TickType_t delay_ticks = (TickType_t)((deadline_us - now_us) / tick_us);
+            expected_wake_us = now_us + (int64_t)delay_ticks * tick_us;
             (void)xSemaphoreTake(gui_wake_semaphore, delay_ticks);
         }
     }

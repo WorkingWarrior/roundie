@@ -352,6 +352,8 @@ static const roundie_watchface_entry_t *find_entry(const char *id)
 }
 
 /* Replaces an untaken offer; the replaced face is freed outside the lock. */
+static void (*_Atomic offer_wake)(void); /* roundie_watchface_set_gui_wake() */
+
 static uint32_t post(roundie_face_loaded_t *face, uint32_t purpose)
 {
     roundie_lock(&lock);
@@ -364,6 +366,10 @@ static uint32_t post(roundie_face_loaded_t *face, uint32_t purpose)
     status.pending = 1;
     roundie_unlock(&lock);
     roundie_face_loaded_free(replaced);
+    void (*wake)(void) = atomic_load(&offer_wake);
+    if (wake != NULL) {
+        wake(); /* the GUI takes the offer now (E5b.1) */
+    }
     return serial;
 }
 
@@ -800,6 +806,11 @@ static void (*_Atomic request_wake)(void);
 void roundie_watchface_set_wake(void (*wake)(void))
 {
     atomic_store(&request_wake, wake);
+}
+
+void roundie_watchface_set_gui_wake(void (*wake)(void))
+{
+    atomic_store(&offer_wake, wake);
 }
 
 /* After the unlock: a GUI request for roundie_watchface_poll() (E5b). */

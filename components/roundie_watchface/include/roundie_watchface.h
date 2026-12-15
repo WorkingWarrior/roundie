@@ -93,6 +93,9 @@ void roundie_watchface_poll(int64_t now_us);
 /* Set once at start (E5b): `wake` is called, any task, no lock held, after a
  * GUI request that roundie_watchface_poll() serves. */
 void roundie_watchface_set_wake(void (*wake)(void));
+/* Set once at start (E5b.1): `wake` is called, any task, no lock held, after
+ * a face is offered to the GUI, so the GUI task need not poll the mailbox. */
+void roundie_watchface_set_gui_wake(void (*wake)(void));
 /* Transfer (RF1 BEGIN/DATA/END/ABORT): staged in .transfer, validated at
  * finish. Nothing is installed or activated by a transfer. */
 esp_err_t roundie_watchface_begin(uint32_t session, size_t size, const uint8_t digest[32]);
@@ -127,6 +130,10 @@ void roundie_watchface_gui_bind(const roundie_watchface_gui_platform_t *platform
  * takes offered faces and delivers updates that are due (at most a time
  * check per second; the face is updated only when its data changed). */
 void roundie_watchface_gui_pump(bool home);
+/* E5b.1, GUI task: when roundie_watchface_gui_pump() has due work without a
+ * wake (INT64_MAX: none): the next time check of a visible, shown face, or
+ * now for a resume or a deferred offer. */
+int64_t roundie_watchface_gui_deadline(int64_t now_us);
 /* M8-B light sleep: park before the GUI parks; resume after the display is
  * restored and the power manager has resumed. */
 void roundie_watchface_gui_park(void);

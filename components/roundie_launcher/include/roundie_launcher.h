@@ -126,3 +126,6 @@ void roundie_launcher_gui_set_quick_settings(const roundie_launcher_quick_t *qui
 /* Existing GUI task only; safe closes UI admission before Safe Mode cleanup. */
 void roundie_launcher_gui_bind(void);
 void roundie_launcher_gui_pump(bool safe);
+/* E5b.1, GUI task: when roundie_launcher_gui_pump() has due work without a
+ * wake (INT64_MAX: none): the battery refresh of open quick settings. */
+int64_t roundie_launcher_gui_deadline(void);
