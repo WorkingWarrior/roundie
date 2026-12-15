@@ -7,9 +7,11 @@ execute_process(COMMAND ${REP_CC} -dumpfullversion OUTPUT_VARIABLE REP_GCC
 if(NOT REP_GCC STREQUAL "15.2.0")
     message(FATAL_ERROR "Use Roundie's pinned IDF v6.1 GCC 15.2.0 toolchain")
 endif()
-set(kind 0)
-foreach(name hang load store illegal fetch intwdt stack)
-    math(EXPR kind "${kind} + 1")
+# name:FAULT_KIND; 8 is the desktop-only signed overflow (tests/test_desktop.py).
+foreach(entry hang:1 load:2 store:3 illegal:4 fetch:5 intwdt:6 stack:7 alloca:9)
+    string(REPLACE ":" ";" pair "${entry}")
+    list(GET pair 0 name)
+    list(GET pair 1 kind)
     add_custom_command(OUTPUT ${name}.app.elf ${name}.app.debug.elf
         COMMAND ${REP_CC} -std=c11 -Os -Wall -Wextra -Werror -mlongcalls -DFAULT_KIND=${kind}
             -fPIC -fvisibility=hidden -ffunction-sections -fdata-sections
