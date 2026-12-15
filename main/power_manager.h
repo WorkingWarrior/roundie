@@ -17,6 +17,12 @@ bool roundie_power_gui_touch(int64_t now_us, bool pressed);
  * transfer has completed. Returns false while parked for light sleep; the
  * caller then skips LVGL and only feeds its watchdog. */
 bool roundie_power_gui_poll(int64_t now_us, bool dma_idle, bool keep_display);
+/* E5b.1, GUI task, after roundie_power_gui_poll() returned true: when it must
+ * run again without a wake (INT64_MAX: not before a wake). */
+int64_t roundie_power_gui_deadline(void);
+/* E5b.1, GUI task: the policy withholds a touch from LVGL until it is
+ * released or its window passes; the caller keeps reading touch meanwhile. */
+bool roundie_power_gui_touch_held(void);
 
 /* GUI task: quick settings actions. sleep returns whether the request was
  * accepted; admission (and unloading the home application) follows in the

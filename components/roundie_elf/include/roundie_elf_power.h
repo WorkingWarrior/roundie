@@ -48,6 +48,11 @@ typedef struct {
  * expired, were released or are refused by the battery; a change of the
  * user's brightness revokes a brightness lease. Writes what to apply. */
 void roundie_elf_power4_poll(int64_t now_us, uint8_t user_brightness, roundie_elf_power_effects_t *out);
+/* E5b.1: when the GUI must poll again (INT64_MAX: no lease is held). While
+ * one is held: its expiry, but at most ROUNDIE_ELF_POWER4_REAP_US away, since
+ * closing a lease handle does not wake the GUI. */
+#define ROUNDIE_ELF_POWER4_REAP_US 250000
+int64_t roundie_elf_power4_next_poll(int64_t now_us);
 /* GUI task: user input (touch, button) restarts the lease cap; actions
  * (ROUNDIE_ELF_USER_*) revoke the matching leases for the instance. */
 void roundie_elf_power4_user(int64_t now_us, uint32_t actions);

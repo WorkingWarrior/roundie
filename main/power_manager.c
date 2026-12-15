@@ -408,6 +408,7 @@ bool roundie_power_diagnostics_hold(uint32_t *handle, uint32_t kinds, uint32_t s
         }
     }
     portEXIT_CRITICAL(&roundie_power_shared.lock);
+    wake_tasks(false); /* the GUI applies a display inhibitor's change (E5b.1) */
     return held;
 }
 

@@ -51,9 +51,11 @@ static void keep_display_and_disabled_timeout(void)
     roundie_power_t power;
     roundie_power_init(&power, 30000, 0);
     assert(roundie_power_tick(&power, 60000 * MS, false, true) == ROUNDIE_POWER_NO_ACTION);
-    /* The timeout restarts when the inhibiting condition ends. */
+    /* The timeout restarts when the inhibiting condition ends: at the first
+     * tick without it, however long the GUI slept while it held (E5b.1). */
     assert(roundie_power_tick(&power, 89000 * MS, false, false) == ROUNDIE_POWER_NO_ACTION);
-    assert(roundie_power_tick(&power, 90000 * MS, false, false) == ROUNDIE_POWER_TURN_SCREEN_OFF);
+    assert(roundie_power_tick(&power, 118999 * MS, false, false) == ROUNDIE_POWER_NO_ACTION);
+    assert(roundie_power_tick(&power, 119000 * MS, false, false) == ROUNDIE_POWER_TURN_SCREEN_OFF);
 
     roundie_power_init(&power, 0, 0);
     assert(roundie_power_tick(&power, 3600000 * MS, false, false) == ROUNDIE_POWER_NO_ACTION);
@@ -183,8 +185,65 @@ static void sleep_admission(void)
     puts("sleep admission: PASS");
 }
 
+/* E5b.1: the GUI sleeps until this deadline; every action the tick would
+ * take without new input must fall due at it, and none before it. */
+static void next_deadline(void)
+{
+    roundie_power_t power;
+    int64_t now = 1000 * MS;
+    roundie_power_init(&power, 30000, now);
+    int64_t deadline = roundie_power_next_deadline(&power, now, false);
+    assert(deadline == now + 30000 * MS);
+    assert(roundie_power_tick(&power, deadline - 1, false, false) == ROUNDIE_POWER_NO_ACTION);
+    assert(roundie_power_tick(&power, deadline, false, false) == ROUNDIE_POWER_TURN_SCREEN_OFF);
+    /* Screen off: nothing falls due without input. */
+    assert(roundie_power_next_deadline(&power, deadline, false) == INT64_MAX);
+
+    /* BOOT: an edge recorded by a tick falls due at the end of the debounce. */
+    roundie_power_init(&power, 30000, now);
+    assert(roundie_power_tick(&power, now, true, false) == ROUNDIE_POWER_NO_ACTION);
+    deadline = roundie_power_next_deadline(&power, now, false);
+    assert(deadline == now + ROUNDIE_POWER_DEBOUNCE_US);
+    assert(roundie_power_tick(&power, deadline - 1, true, false) == ROUNDIE_POWER_NO_ACTION);
+    assert(roundie_power_tick(&power, deadline, true, false) == ROUNDIE_POWER_TOGGLE_MENU);
+    /* Held: no deadline but the timeout (the press was activity). */
+    assert(roundie_power_next_deadline(&power, deadline, false) == deadline + 30000 * MS);
+    /* A bounce shorter than the debounce: the release edge, then low again. */
+    int64_t at = deadline + 100 * MS;
+    assert(roundie_power_tick(&power, at, false, false) == ROUNDIE_POWER_NO_ACTION);
+    assert(roundie_power_next_deadline(&power, at, false) == at + ROUNDIE_POWER_DEBOUNCE_US);
+    assert(roundie_power_tick(&power, at + 5 * MS, true, false) == ROUNDIE_POWER_NO_ACTION);
+    assert(roundie_power_next_deadline(&power, at + 5 * MS, false) == deadline + 30000 * MS);
+    assert(roundie_power_tick(&power, at + 50 * MS, true, false) == ROUNDIE_POWER_NO_ACTION);
+
+    /* A pending action falls due at once. */
+    roundie_power_screen_off(&power);
+    assert(roundie_power_next_deadline(&power, at + 60 * MS, false) == at + 60 * MS);
+    assert(roundie_power_tick(&power, at + 60 * MS, true, false) == ROUNDIE_POWER_TURN_SCREEN_OFF);
+
+    /* keep_display: none while it holds; its start and its end fall due at
+     * once; the timeout then counts from the end. */
+    roundie_power_init(&power, 30000, now);
+    assert(roundie_power_next_deadline(&power, now + MS, true) == now + MS);
+    assert(roundie_power_tick(&power, now + MS, false, true) == ROUNDIE_POWER_NO_ACTION);
+    assert(roundie_power_next_deadline(&power, now + MS, true) == INT64_MAX);
+    int64_t ended = now + 600000 * MS;
+    assert(roundie_power_next_deadline(&power, ended, false) == ended);
+    assert(roundie_power_tick(&power, ended, false, false) == ROUNDIE_POWER_NO_ACTION);
+    assert(roundie_power_next_deadline(&power, ended, false) == ended + 30000 * MS);
+
+    /* Disabled timeout and light sleep: none. */
+    roundie_power_init(&power, 0, now);
+    assert(roundie_power_next_deadline(&power, now, false) == INT64_MAX);
+    roundie_power_init(&power, 30000, now);
+    roundie_power_sleep_entered(&power);
+    assert(roundie_power_next_deadline(&power, now, false) == INT64_MAX);
+    puts("next deadline: PASS");
+}
+
 int main(void)
 {
+    next_deadline();
     timeout_and_touch_wake();
     keep_display_and_disabled_timeout();
     boot_button();

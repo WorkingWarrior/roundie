@@ -112,6 +112,25 @@ void roundie_elf_power4_poll(int64_t now_us, uint8_t user_brightness, roundie_el
     out->brightness = effects.brightness;
 }
 
+int64_t roundie_elf_power4_next_poll(int64_t now_us)
+{
+    int64_t next = INT64_MAX;
+    roundie_lock(&power_lock);
+    for (uint32_t i = 0; i < REP4_LEASE_KINDS; i++) {
+        if (leases.leases[i].token == 0) {
+            continue;
+        }
+        int64_t expiry = rep4_lease_deadline(&leases, i);
+        int64_t reap = now_us + ROUNDIE_ELF_POWER4_REAP_US;
+        int64_t due = expiry < reap ? expiry : reap;
+        if (due < next) {
+            next = due;
+        }
+    }
+    roundie_unlock(&power_lock);
+    return next;
+}
+
 void roundie_elf_power4_user(int64_t now_us, uint32_t actions)
 {
     rep4_lease_end_t ends[REP4_LEASE_KINDS];

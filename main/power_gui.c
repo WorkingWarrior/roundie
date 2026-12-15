@@ -54,6 +54,13 @@ static uint32_t shown_alert;
 static bool screen_lit;
 static uint8_t screen_brightness;
 static roundie_elf_power_effects_t lease_effects;
+/* E5b.1: written by every roundie_power_gui_poll(). */
+static int64_t gui_deadline_us = INT64_MAX;
+
+static int64_t earlier(int64_t first, int64_t second)
+{
+    return first < second ? first : second;
+}
 
 static uint8_t wanted_brightness(void)
 {
@@ -307,14 +314,26 @@ static void unbind_for_recovery(void)
     ESP_LOGI(TAG, "Safe Mode: power management released, screen on");
 }
 
+int64_t roundie_power_gui_deadline(void)
+{
+    return gui_deadline_us;
+}
+
+bool roundie_power_gui_touch_held(void)
+{
+    return gui_board != NULL && policy.touch_held;
+}
+
 bool roundie_power_gui_poll(int64_t now_us, bool dma_idle, bool keep_display)
 {
+    gui_deadline_us = INT64_MAX;
     if (gui_board == NULL) {
         return true;
     }
     roundie_lock(&roundie_power_shared.lock);
     uint32_t expired = roundie_power_inhibit_expire(&roundie_power_shared.inhibitors, now_us);
     uint32_t inhibited = roundie_power_inhibit_active(&roundie_power_shared.inhibitors);
+    int64_t inhibit_expiry = roundie_power_inhibit_next_expiry(&roundie_power_shared.inhibitors);
     sleep_phase_t phase = roundie_power_shared.phase;
     bool user_wake = roundie_power_shared.user_wake;
     screen_request_t screen_request = roundie_power_shared.screen_request;
@@ -370,6 +389,7 @@ bool roundie_power_gui_poll(int64_t now_us, bool dma_idle, bool keep_display)
         roundie_unlock(&roundie_power_shared.lock);
         /* M8-B: the face resumes after the display restore, from fresh RTC time. */
         roundie_watchface_gui_resume();
+        gui_deadline_us = now_us; /* the policy runs on the next pass */
         return true;
     }
     if (roundie_recovery_active()) {
@@ -380,6 +400,8 @@ bool roundie_power_gui_poll(int64_t now_us, bool dma_idle, bool keep_display)
         close_menu();
         bool released = !policy.touch_held && now_us - last_touch_us >= PARK_AFTER_RELEASE_US;
         if (!dma_idle || !released) {
+            /* A held touch keeps the touch reads (and so the GUI) running. */
+            gui_deadline_us = dma_idle ? last_touch_us + PARK_AFTER_RELEASE_US : now_us;
             return true;
         }
         /* M8-B: the face parks (no LVGL work for it) before the GUI does. */
@@ -437,6 +459,13 @@ bool roundie_power_gui_poll(int64_t now_us, bool dma_idle, bool keep_display)
     roundie_lock(&roundie_power_shared.lock);
     roundie_power_shared.state = policy.state;
     roundie_unlock(&roundie_power_shared.lock);
+    int64_t deadline = roundie_power_next_deadline(&policy, now_us, keep_display);
+    deadline = earlier(deadline, inhibit_expiry);
+    deadline = earlier(deadline, roundie_elf_power4_next_poll(now_us));
+    if (restore_pending) {
+        deadline = now_us; /* waits for the LCD transfers to finish */
+    }
+    gui_deadline_us = deadline;
     return true;
 }
 #endif

@@ -84,7 +84,12 @@ roundie_power_action_t roundie_power_tick(roundie_power_t *power, int64_t now_us
     }
     if (keep_display) {
         power->last_activity_us = now_us;
+        power->display_kept = true;
         return ROUNDIE_POWER_NO_ACTION;
+    }
+    if (power->display_kept) {
+        power->display_kept = false;
+        power->last_activity_us = now_us;
     }
     if (power->state == ROUNDIE_POWER_ACTIVE && power->screen_timeout_ms > 0 &&
         now_us - power->last_activity_us >= (int64_t)power->screen_timeout_ms * 1000) {
@@ -92,6 +97,26 @@ roundie_power_action_t roundie_power_tick(roundie_power_t *power, int64_t now_us
         return ROUNDIE_POWER_TURN_SCREEN_OFF;
     }
     return ROUNDIE_POWER_NO_ACTION;
+}
+
+int64_t roundie_power_next_deadline(const roundie_power_t *power, int64_t now_us, bool keep_display)
+{
+    if (power->state == ROUNDIE_POWER_LIGHT_SLEEP) {
+        return INT64_MAX;
+    }
+    if (power->pending != ROUNDIE_POWER_NO_ACTION) {
+        return now_us;
+    }
+    if (power->button_sample != power->button_low) {
+        return power->button_changed_us + ROUNDIE_POWER_DEBOUNCE_US;
+    }
+    if (keep_display != power->display_kept) {
+        return now_us;
+    }
+    if (keep_display || power->state != ROUNDIE_POWER_ACTIVE || power->screen_timeout_ms == 0) {
+        return INT64_MAX;
+    }
+    return power->last_activity_us + (int64_t)power->screen_timeout_ms * 1000;
 }
 
 void roundie_power_screen_off(roundie_power_t *power)

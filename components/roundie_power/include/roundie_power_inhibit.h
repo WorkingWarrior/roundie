@@ -79,6 +79,9 @@ uint32_t roundie_power_inhibit_release_owner(roundie_power_inhibitors_t *table, 
     int64_t now_us);
 /* Releases every inhibitor past its deadline; returns how many. */
 uint32_t roundie_power_inhibit_expire(roundie_power_inhibitors_t *table, int64_t now_us);
+/* E5b.1: the earliest deadline of a held inhibitor (INT64_MAX: none), when
+ * roundie_power_inhibit_expire() next has work. */
+int64_t roundie_power_inhibit_next_expiry(const roundie_power_inhibitors_t *table);
 /* Union of the held kinds. */
 uint32_t roundie_power_inhibit_active(const roundie_power_inhibitors_t *table);
 /* Number of held inhibitors, and a bit per owner holding any. */

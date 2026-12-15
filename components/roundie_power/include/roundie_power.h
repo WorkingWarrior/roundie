@@ -65,6 +65,9 @@ typedef struct {
     /* A press counts only after a release; a press that woke the device
      * must not also open the menu. */
     bool button_armed;
+    /* keep_display held at the last tick: the timeout restarts when it ends
+     * (the first tick without it), however long the GUI slept meanwhile. */
+    bool display_kept;
 } roundie_power_t;
 
 /* screen_timeout_ms 0 disables automatic screen off. */
@@ -75,6 +78,11 @@ bool roundie_power_touch(roundie_power_t *power, int64_t now_us, bool pressed);
  * Returns at most one action; the caller applies it to the panel or menu. */
 roundie_power_action_t roundie_power_tick(roundie_power_t *power, int64_t now_us,
     bool button_low, bool keep_display);
+/* E5b.1: the latest time roundie_power_tick() must run again without new
+ * input or a change of keep_display (INT64_MAX: none), so the GUI can sleep
+ * until then: a pending action (now), the BOOT debounce, the screen timeout.
+ * A BOOT edge, a touch or a keep_display change must wake the GUI earlier. */
+int64_t roundie_power_next_deadline(const roundie_power_t *power, int64_t now_us, bool keep_display);
 /* Explicit screen-off request (menu or diagnostics), not subject to keep_display. */
 void roundie_power_screen_off(roundie_power_t *power);
 void roundie_power_screen_on(roundie_power_t *power, int64_t now_us);
