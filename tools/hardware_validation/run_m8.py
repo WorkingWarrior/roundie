@@ -566,16 +566,28 @@ class Runner:
     def s_launcher(self):
         details = {"initial": self.call("launcher", "NAV")}
         details["list"] = self.leave_home()
+        face_home = details["list"]["state"] == "HOME"
+        if face_home:
+            # The face Home refuses REFRESH; open the list as the swipe up does (M10).
+            self.call("launcher", "OPEN")
+            details["list"] = self.wait_for("list from Home", lambda: self.call("launcher", "NAV"),
+                                            lambda n: n["state"] == "LIST", 8)
         refreshed = self.call("launcher", "REFRESH")
         details["refresh"] = self.wait_for("list after refresh", lambda: self.call("launcher", "NAV"),
                                            lambda n: n["state"] == "LIST" and n["revision"] >= refreshed["revision"], 8)
-        details["home"] = self.return_home()
+        if face_home:
+            self.call("launcher", "HOME")
+            details["home"] = self.wait_for("face Home", lambda: self.call("launcher", "NAV"),
+                                            lambda n: n["state"] == "HOME", 8)
+        else:
+            details["home"] = self.return_home()
         problems = []
         if details["refresh"]["count"] == 0:
             problems.append("no packages enumerated")
-        if details["home"]["generation"] <= details["initial"]["generation"]:
+        if not face_home and details["home"]["generation"] <= details["initial"]["generation"]:
             problems.append("home generation did not advance on relaunch")
-        details["origin"] = "INJECTED (RP1 EXIT/SELECT), not touch"
+        details["origin"] = ("INJECTED (RP1 OPEN/REFRESH/HOME), not touch" if face_home else
+                             "INJECTED (RP1 EXIT/SELECT), not touch")
         details["problems"] = problems
         return (FAIL if problems else PASS), details
 
@@ -854,7 +866,8 @@ class Runner:
                                    lambda t: t["code"] == "OK" and t["wall"] != -1, 20, 0.5)
         elapsed = self.now() - started
         home = self.wait_for("home autostart", lambda: self.call("launcher", "NAV"),
-                             lambda n: n["state"] == "ACTIVE" and n["selected"] == HOME, 40, 1.0)
+                             lambda n: n["state"] == "HOME" or (n["state"] == "ACTIVE" and n["selected"] == HOME),
+                             40, 1.0)
         problems = []
         if after["running"] != before["running"] or after["elf"] != before["elf"]:
             problems.append("a different image runs after restart")
