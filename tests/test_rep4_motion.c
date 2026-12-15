@@ -245,6 +245,20 @@ static void test_settle_and_timestamp(void)
     assert(qmi8658_timestamp(raw) == 0x123456U);
 }
 
+static void test_hold_for_gyro(void)
+{
+    /* E5b.2 gyro-valid: outputs without gDA after a 6DOF start are held
+     * until the first gDA, at most the limit after settling. */
+    assert(qmi8658_hold_for_gyro(false, false, 0));
+    assert(qmi8658_hold_for_gyro(false, false, 45018));
+    assert(qmi8658_hold_for_gyro(false, false, QMI8658_GYRO_START_LIMIT_US - 1));
+    /* A gyroscope that never starts is reported, not hidden. */
+    assert(!qmi8658_hold_for_gyro(false, false, QMI8658_GYRO_START_LIMIT_US));
+    /* The first gDA ends the hold; later outputs without gDA are reported. */
+    assert(!qmi8658_hold_for_gyro(false, true, 0));
+    assert(!qmi8658_hold_for_gyro(true, false, 0));
+}
+
 static void test_rate_code(void)
 {
     /* At least two output samples per read. */
@@ -453,6 +467,7 @@ int main(void)
     test_convert();
     test_rate_code();
     test_settle_and_timestamp();
+    test_hold_for_gyro();
     printf("test_rep4_motion: PASS\n");
     return 0;
 }

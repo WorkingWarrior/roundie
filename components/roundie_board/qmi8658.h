@@ -30,6 +30,15 @@ uint8_t qmi8658_rate_code(uint32_t period_us);
  * tables 7-8: accelerometer 3 ms + 3/ODR, gyroscope 150 ms + 3/ODR; with
  * the gyroscope on, the gyroscope's output rate applies to both). */
 uint32_t qmi8658_settle_us(bool gyro, uint8_t rate_code);
+
+/* E5b.2: after a start with the gyroscope, the first outputs past the
+ * settling time can carry aDA without gDA (1.85B: STATUS0 0x01 at the first
+ * read, 45 ms after settling, then the output counter restarts). They are
+ * held back until the first output with gDA, for at most
+ * QMI8658_GYRO_START_LIMIT_US after settling, so a gyroscope that never
+ * starts is still reported as samples without REP_MOTION_GYRO_VALID. */
+#define QMI8658_GYRO_START_LIMIT_US 500000
+bool qmi8658_hold_for_gyro(bool gyro_started, bool gyro_valid, int64_t since_settled_us);
 /* One read: STATUSINT (0x2D) to the last gyroscope byte (20 bytes); the
  * axes start at QMI8658_BLOCK_DATA (AX_L, 0x35). */
 #define QMI8658_BLOCK_BYTES 20U
@@ -74,6 +83,8 @@ typedef struct {
     /* E5b.2 diagnosis of gyro-valid: fresh 6DOF outputs with aDA but no
      * gDA, and the first one: read index, time after settling, STATUSINT
      * (high byte) and STATUS0 (low byte). */
+    bool gyro_started;      /* an output with gDA since the start */
+    uint32_t gyro_held;     /* outputs held back for the gyroscope start */
     uint32_t without_gyro;
     uint32_t first_without_gyro_read;
     int64_t first_without_gyro_us;

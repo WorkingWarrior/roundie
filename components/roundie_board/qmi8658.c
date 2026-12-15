@@ -63,6 +63,14 @@ uint32_t qmi8658_settle_us(bool gyro, uint8_t rate_code)
     return (gyro ? 150000U : 3000U) + three_outputs_us;
 }
 
+bool qmi8658_hold_for_gyro(bool gyro_started, bool gyro_valid, int64_t since_settled_us)
+{
+    if (gyro_started || gyro_valid) {
+        return false;
+    }
+    return since_settled_us < QMI8658_GYRO_START_LIMIT_US;
+}
+
 uint32_t qmi8658_timestamp(const uint8_t block[QMI8658_BLOCK_BYTES])
 {
     return (uint32_t)block[3] | ((uint32_t)block[4] << 8) | ((uint32_t)block[5] << 16);
@@ -227,6 +235,9 @@ static void log_run(const qmi8658_t *imu, const char *why)
                       " stamp back",
                  why, imu->reads, imu->fresh, imu->without_flag, imu->same_stamp, imu->outputs, imu->recoveries,
                  imu->stamp_back);
+        if (imu->gyro_held > 0) {
+            ESP_LOGI(TAG, "QMI8658 run (%s): %" PRIu32 " outputs held for the gyroscope start", why, imu->gyro_held);
+        }
         if (imu->without_gyro > 0) {
             ESP_LOGW(TAG, "QMI8658 run (%s): %" PRIu32 " fresh without gDA, first at read %" PRIu32 ", %" PRId64
                           " us after settling, STATUSINT 0x%02x STATUS0 0x%02x",
@@ -374,6 +385,8 @@ esp_err_t qmi8658_start(qmi8658_t *imu, bool gyro, uint32_t period_us)
     imu->recoveries = 0;
     imu->stamp_back = 0;
     imu->outputs = 0;
+    imu->gyro_started = !gyro;
+    imu->gyro_held = 0;
     imu->without_gyro = 0;
     return error;
 }
@@ -402,6 +415,14 @@ esp_err_t qmi8658_read(qmi8658_t *imu, roundie_motion_reading_t *out)
     if (!out->accel_valid) {
         imu->without_flag++;
         return ESP_OK;
+    }
+    if (!imu->gyro_started) {
+        if (qmi8658_hold_for_gyro(false, out->gyro_valid, esp_timer_get_time() - imu->settled_us)) {
+            imu->gyro_held++;
+            memset(out, 0, sizeof(*out));
+            return ESP_OK;
+        }
+        imu->gyro_started = true;
     }
     uint32_t stamp = qmi8658_timestamp(block);
     if (imu->have_timestamp && stamp == imu->timestamp) {
