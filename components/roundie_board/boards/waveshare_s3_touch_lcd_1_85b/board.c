@@ -65,7 +65,10 @@ struct roundie_board {
     bool spi_started;
     bool backlight_started;
     bool boot_button_ready;
+    bool boot_interrupt_ready; /* BOOT edges reach boot_interrupt() (E5b.1) */
     bool wake_armed;
+    /* Runs in interrupt context on touch and BOOT input (E5b.1). */
+    void (*volatile input_wake)(void);
     roundie_board_draw_done_t draw_done;
     void *draw_done_context;
     const audio_codec_ctrl_if_t *codec_control;
@@ -139,6 +142,45 @@ static void touch_interrupt(esp_lcd_touch_handle_t touch)
 {
     roundie_board_t *board = touch->config.user_data;
     board->touch_irq_pending = true;
+    void (*wake)(void) = board->input_wake;
+    if (wake != NULL) {
+        wake();
+    }
+}
+
+/* Each BOOT edge; the power policy debounces the level the GUI then reads. */
+static void boot_interrupt(void *context)
+{
+    roundie_board_t *board = context;
+    void (*wake)(void) = board->input_wake;
+    if (wake != NULL) {
+        wake();
+    }
+}
+
+static void start_boot_interrupt(roundie_board_t *board)
+{
+    /* The touch driver may have installed the service already. */
+    esp_err_t error = gpio_install_isr_service(0);
+    if (error == ESP_ERR_INVALID_STATE) {
+        error = ESP_OK;
+    }
+    if (error == ESP_OK) {
+        error = gpio_isr_handler_add(BOARD_BOOT_BUTTON, boot_interrupt, board);
+    }
+    if (error == ESP_OK) {
+        error = gpio_set_intr_type(BOARD_BOOT_BUTTON, GPIO_INTR_ANYEDGE);
+        if (error == ESP_OK) {
+            error = gpio_intr_enable(BOARD_BOOT_BUTTON);
+        }
+        if (error != ESP_OK) {
+            log_cleanup_error("BOOT interrupt handler", gpio_isr_handler_remove(BOARD_BOOT_BUTTON));
+        }
+    }
+    board->boot_interrupt_ready = error == ESP_OK;
+    if (error != ESP_OK) {
+        ESP_LOGE(TAG, "BOOT interrupt: %s (BOOT is polled)", esp_err_to_name(error));
+    }
 }
 
 static esp_err_t start_touch(roundie_board_t *board)
@@ -405,6 +447,8 @@ static esp_err_t start_board(roundie_board_t **out_board,
         board->boot_button_ready = button_error == ESP_OK;
         if (button_error != ESP_OK) {
             ESP_LOGE(TAG, "BOOT button input: %s", esp_err_to_name(button_error));
+        } else {
+            start_boot_interrupt(board);
         }
     }
 
@@ -434,6 +478,10 @@ void roundie_board_stop(roundie_board_t *board)
 {
     if (board == NULL) {
         return;
+    }
+    if (board->boot_interrupt_ready) {
+        log_cleanup_error("BOOT interrupt", gpio_intr_disable(BOARD_BOOT_BUTTON));
+        log_cleanup_error("BOOT interrupt handler", gpio_isr_handler_remove(BOARD_BOOT_BUTTON));
     }
     if (board->backlight_started) {
         log_cleanup_error("backlight PWM",
@@ -600,6 +648,25 @@ bool roundie_board_boot_pressed(roundie_board_t *board)
     return gpio_get_level(BOARD_BOOT_BUTTON) == 0;
 }
 
+bool roundie_board_set_input_wake(roundie_board_t *board, void (*wake)(void))
+{
+    if (board == NULL) {
+        return false;
+    }
+    board->input_wake = wake;
+    bool touch_ok = board->touch != NULL;
+    bool boot_ok = !board->boot_button_ready || board->boot_interrupt_ready;
+    return touch_ok && boot_ok;
+}
+
+bool roundie_board_touch_active(roundie_board_t *board)
+{
+    if (board == NULL || board->touch == NULL) {
+        return false;
+    }
+    return board->touch_irq_pending || board->touch_polling;
+}
+
 bool roundie_board_wake_source_active(roundie_board_t *board)
 {
     if (board == NULL) {
@@ -628,7 +695,11 @@ esp_err_t roundie_board_wake_arm(roundie_board_t *board)
         }
     }
     if (error == ESP_OK && board->boot_button_ready) {
-        error = gpio_wakeup_enable(BOARD_BOOT_BUTTON, GPIO_INTR_LOW_LEVEL);
+        /* As for touch: a held BOOT must not retrigger a level interrupt. */
+        error = gpio_intr_disable(BOARD_BOOT_BUTTON);
+        if (error == ESP_OK) {
+            error = gpio_wakeup_enable(BOARD_BOOT_BUTTON, GPIO_INTR_LOW_LEVEL);
+        }
     }
     if (error == ESP_OK) {
         error = esp_sleep_enable_gpio_wakeup();
@@ -855,7 +926,11 @@ void roundie_board_wake_disarm(roundie_board_t *board)
     if (board->boot_button_ready) {
         log_cleanup_error("BOOT wake", gpio_wakeup_disable(BOARD_BOOT_BUTTON));
         log_cleanup_error("BOOT interrupt type",
-                          gpio_set_intr_type(BOARD_BOOT_BUTTON, GPIO_INTR_DISABLE));
+                          gpio_set_intr_type(BOARD_BOOT_BUTTON,
+                                             board->boot_interrupt_ready ? GPIO_INTR_ANYEDGE : GPIO_INTR_DISABLE));
+        if (board->boot_interrupt_ready) {
+            log_cleanup_error("BOOT interrupt", gpio_intr_enable(BOARD_BOOT_BUTTON));
+        }
     }
     if (board->touch != NULL) {
         /* Sample before restoring: low means CST816S is reporting a touch

@@ -193,6 +193,15 @@ esp_err_t roundie_board_display_restore(roundie_board_t *board, bool *repaint);
 /* Normal start only. The 1.85B BOOT button is GPIO0, the ROM Download strap:
  * an input, never driven. False on boards without a button. */
 bool roundie_board_boot_pressed(roundie_board_t *board);
+/* E5b.1: `wake` runs in interrupt context (it must be ISR-safe) on each touch
+ * interrupt and each BOOT edge, so the GUI can wait for input instead of
+ * polling it. NULL disables it. Returns whether every input of the board
+ * interrupts: false (no working touch, or no BOOT interrupt) means the caller
+ * must keep polling touch and BOOT. GUI task only. */
+bool roundie_board_set_input_wake(roundie_board_t *board, void (*wake)(void));
+/* GUI task only: a touch interrupt awaits a read, or a press is being tracked
+ * (the controller is read until its release). */
+bool roundie_board_touch_active(roundie_board_t *board);
 
 /* Light-sleep wake on the board's user inputs (1.85B: touch INT and BOOT, both
  * low level). Only while the GUI task is parked and does not read touch.
