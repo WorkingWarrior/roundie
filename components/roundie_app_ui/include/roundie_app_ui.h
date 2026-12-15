@@ -89,6 +89,11 @@ void roundie_ui_set_error_wake(void (*wake)(void));
  * command, a transition or an injected value is queued for the GUI, so the
  * GUI task need not poll the queue (E5b). NULL disables it. */
 void roundie_ui_set_gui_wake(void (*wake)(void));
+/* Called once, at start, before any transition (E5b.1): roundie_ui_transition()
+ * waits for the GUI in `block` (at most timeout_ms; it may return early), and
+ * the GUI task calls `done` (no lock held) after completing a transition. One
+ * waiter at a time (the executor). NULL keeps a 10 ms poll. */
+void roundie_ui_set_transition_wait(void (*block)(uint32_t timeout_ms), void (*done)(void));
 /* Executor methods; pointers are validated/copied by ABI before entry. */
 bool roundie_ui_open(uint32_t generation, roundie_ui_event_sink_t sink);
 /* Version-1 requests arrive widened, with zero round fields. The caller gates

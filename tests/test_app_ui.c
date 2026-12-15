@@ -60,6 +60,32 @@ void vTaskDelay(TickType_t ticks)
     }
 }
 
+/* E5b.1: roundie_ui_set_transition_wait(). The waiting task blocks here; a
+ * running GUI completes the transition meanwhile, a stalled one lets the
+ * timeout pass. */
+static unsigned transition_blocks;
+static unsigned transition_dones;
+
+static void transition_block(uint32_t timeout_ms)
+{
+    assert(timeout_ms >= 1 && timeout_ms <= 1000);
+    transition_blocks++;
+    if (stall_gui) {
+        mock_clock += (int64_t)timeout_ms * 1000;
+        return;
+    }
+    TaskHandle_t saved = current_task;
+    current_task = (void *)2;
+    roundie_ui_gui_pump();
+    current_task = saved;
+}
+
+static void transition_done(void)
+{
+    assert(current_task == (void *)2); /* the GUI task signals */
+    transition_dones++;
+}
+
 static int32_t test_init(const rep_context_v3_t *context)
 {
     if (fault == 1) {
@@ -253,7 +279,10 @@ static void bridge_tests(void)
     pump();
     assert(strcmp(lv_label_get_text(lv_obj_get_child(object, 0)), "D") == 0); /* FIFO, batch=4 */
     assert(ui_status().pending == 8);
+    /* From here on the waiter blocks on the GUI's signal, without polling. */
+    roundie_ui_set_transition_wait(transition_block, transition_done);
     assert(roundie_ui_transition(generation, ROUNDIE_UI_HIDE)); /* full queue cannot block control */
+    assert(transition_blocks == 1 && transition_dones == 1); /* one signal, no poll loop */
     assert(!roundie_ui_input(generation, button, REP3_ORIGIN_TOUCH));
     assert(lv_screen_active() == home);
     current_task = (void *)2;
@@ -341,7 +370,9 @@ int main(int argc, char **argv)
                 control_step(ROUNDIE_ELF_RESUME);
                 if (fault == 5) {
                     stall_gui = true;
+                    unsigned blocks_before = transition_blocks;
                     control_step(ROUNDIE_ELF_UNLOAD);
+                    assert(transition_blocks > blocks_before); /* timed out in the block */
                     assert(status.state == ROUNDIE_ELF_STOPPING && loader_initialized && ui_owned);
                     assert(roundie_elf_busy() && ui_status().widgets == 6);
                     stall_gui = false;

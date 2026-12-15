@@ -9,6 +9,10 @@ static roundie_ui_status_t status;
 static roundie_ui_event_sink_t event_sink;
 static void (*error_wake)(void); /* roundie_ui_set_error_wake() */
 static void (*_Atomic gui_wake)(void); /* roundie_ui_set_gui_wake() */
+/* roundie_ui_set_transition_wait(): the transition caller blocks in
+ * transition_block until the GUI calls transition_done (E5b.1). */
+static void (*_Atomic transition_block)(uint32_t timeout_ms);
+static void (*_Atomic transition_done)(void);
 static uint32_t handle_serial;
 /* Shadow state (REP section 12.6) lives here, in GUI order: committed changes
  * when the GUI applies a request or reports input; requested at acceptance. */
@@ -288,6 +292,12 @@ static void wake_gui(void)
     }
 }
 
+void roundie_ui_set_transition_wait(void (*block)(uint32_t timeout_ms), void (*done)(void))
+{
+    atomic_store(&transition_done, done);
+    atomic_store(&transition_block, block);
+}
+
 void roundie_ui_set_error_wake(void (*wake)(void))
 {
     roundie_lock(&lock);
@@ -527,7 +537,8 @@ bool roundie_ui_transition(uint32_t generation, roundie_ui_transition_t operatio
     roundie_unlock(&lock);
     wake_gui(); /* the GUI picks the work up now (E5b) */
     int64_t deadline = roundie_time_us() + 1000000;
-    do {
+    void (*block)(uint32_t timeout_ms) = atomic_load(&transition_block);
+    while (true) {
         roundie_lock(&lock);
         bool done = completed == serial;
         bool result = transition_result;
@@ -535,9 +546,18 @@ bool roundie_ui_transition(uint32_t generation, roundie_ui_transition_t operatio
         if (done) {
             return result;
         }
-        roundie_sleep_ms(10);
-    } while (roundie_time_us() < deadline);
-    return false;
+        int64_t remaining_us = deadline - roundie_time_us();
+        if (remaining_us <= 0) {
+            return false;
+        }
+        if (block != NULL) {
+            /* Ends on the GUI's completion signal or the deadline. A signal
+             * left from an earlier transition only repeats the check. */
+            block((uint32_t)((remaining_us + 999) / 1000));
+        } else {
+            roundie_sleep_ms(10); /* no signal registered: poll */
+        }
+    }
 }
 
 bool roundie_ui_retire(uint32_t generation)
@@ -833,6 +853,10 @@ void roundie_ui_gui_pump(void)
             transition_result = success;
             completed = serial;
             roundie_unlock(&lock);
+            void (*done)(void) = atomic_load(&transition_done);
+            if (done != NULL) {
+                done();
+            }
             break;
         }
         if (count == 0) {
