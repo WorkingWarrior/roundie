@@ -749,6 +749,15 @@ int main(int argc, char **argv)
     roundie_launcher_gui_pump(true);
     roundie_launcher_status(&nav);
     assert(!nav.foreground && lv_obj_has_flag(chrome, LV_OBJ_FLAG_HIDDEN));
+    /* E5b.2 (main.c GUI deadline): a change made after lv_timer_handler()
+     * resumes the refresh timer and lv_timer_get_time_until_next() reports
+     * it as due, while the handler's own return value is already stale. */
+    lv_obj_t *late = lv_label_create(lv_screen_active());
+    uint32_t idle_ms = lv_timer_handler();
+    idle_ms = lv_timer_handler();
+    assert(idle_ms > 0 && lv_timer_get_time_until_next() == idle_ms);
+    lv_label_set_text(late, "late");
+    assert(lv_timer_get_time_until_next() == 0);
     lv_deinit();
     puts("launcher: production state, real LVGL, ABI presentation, ownership, cleanup and home navigation gates passed");
     return 0;

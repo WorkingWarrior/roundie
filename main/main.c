@@ -2037,6 +2037,14 @@ void app_main(void)
             update_sensor_labels(&state);
             next_ui_update_us = esp_timer_get_time() + 1000000;
         }
+        /* E5b.2: LVGL changes made after lv_timer_handler() (the labels
+         * above) resume the refresh timer, which sets the time until the
+         * next timer to 0; reading it again renders them in the next pass
+         * instead of at the next unrelated wake. */
+        uint32_t resumed_ms = lv_timer_get_time_until_next();
+        if (resumed_ms < next_timer_ms) {
+            next_timer_ms = resumed_ms;
+        }
         atomic_store(&gui_lcd_errors, state.transfer_errors);
         error = esp_task_wdt_reset();
         if (error != ESP_OK) {
