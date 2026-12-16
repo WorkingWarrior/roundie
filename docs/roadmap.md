@@ -12,6 +12,31 @@ Plan rozwoju platformy po audycie Phosphora. Stan odniesienia dla faktów z kodu
 - Limity widgetów, alokacji, danych, kodu i kolejek wynikają z pomiarów i są niezależne od wersji kontenera. Zmiana ABI nie podnosi ich automatycznie.
 - Jeden AppExecutor, bez prywatnych tasków i kodu ELF działającego w tle. I/O wykonują systemowi workerzy, a LVGL należy do GUI. Uchwyt ma typ, właściciela i generację. Współdzielenie kodu z desktopem zachowuje te same granice.
 
+### Strategia walidacji (decyzja użytkownika, 2026-12-16)
+
+Do zamrożenia ABI 4 zmienia się harmonogram egzekwowania kryteriów, nie same kryteria ani progi bramek. Niewykonana bramka jest **odroczona** i pozostaje jawnym zobowiązaniem; nigdy nie jest raportowana jako zaliczona.
+
+| Poziom | Kiedy | Zawartość |
+|---|---|---|
+| Smoke | po każdej istotnej zmianie | testy hosta dotkniętych modułów, build zmienionego wariantu; na płytce start, HEALTH i jeden cykl zmienionej usługi, jeśli zmiana dotyczy firmware |
+| Regresja funkcjonalna | po spójnym podetapie | pełne testy hosta, sześć wariantów firmware i desktop bez nowych ostrzeżeń, pełny runner REP4, zestawy usług, benchmarki dispatch i GUI |
+| Soak 8–12 h | po istotnej zmianie runtime'u, najlepiej w nocy | `soak_e5b2.py` z telemetrią; wynik to walidacja częściowa |
+| Soak 72 h | na stabilnym checkpoincie architektury i przed zamknięciem etapu, który go wymaga | jak wyżej, 72 h bez przerwy; obowiązkowy m.in. ze względu na niewyjaśnioną panikę LVGL po ~66 h (0.3.174) |
+| Pełna kwalifikacja | przed zamrożeniem ABI 4 i wydaniem stabilnym | wszystkie odroczone bramki wszystkich etapów, na jednym obrazie |
+
+**Unieważnienie wyników.** Wynik dotyczy obrazu, na którym go uzyskano. Zmiana unieważnia wcześniejsze wyniki tych prób, które obejmuje:
+
+- runtime ELF, executor, ścieżki wybudzeń, kolejki, priorytety lub afiniczność tasków, watchdog, alokatory, `sdkconfig`, układ pamięci, sterowniki wspólnej magistrali I²C lub wersje IDF/komponentów: soaki, benchmarki dispatch i GUI oraz testy usług, których dotyczy;
+- publiczne nagłówki ABI lub loader: testy layoutu ABI i wszystkie próby ELF na płytce;
+- sama usługa lub jej sterownik: zestaw tej usługi i soak;
+- narzędzia hosta, runnery i dokumentacja: żadnych wyników z płytki, o ile narzędzie nie zmieniło tego, co mierzy (wtedy tylko wyniki tego pomiaru).
+
+Długie próby planujemy tak, by nie blokowały implementacji: soak działa na płytce, a w tym czasie trwają prace hostowe i buildy; pomiary wymagające płytki kolejkujemy po soaku.
+
+**Odroczone bramki (stan 2026-12-16):** E5b.2: soak 72 h (12 h z 2026-12-16 to walidacja częściowa), bramka dispatch `callback_max_us` (otwarta), test recovery QMI8658 na płytce, rozliczenie aktywności CPU, fizyczne próby dotyku i BOOT.
+
+**Co może iść dalej mimo odroczonej bramki 72 h.** EABI-F (przegląd kontraktu, testy hosta i buildy) nie zależy od długiej próby. E6 może ruszyć po EABI-F; jego bramka sprzętowa jest osobna. Rzeczywiste zależności zostają: pełne GO E5b.2 wymaga soaku 72 h, a zamrożenie ABI 4 wymaga pełnej kwalifikacji wraz z walidacją współbieżności usług.
+
 ## E0 — baza obu płytek i runner
 
 **Fakt.** Istnieją `RS1 HEALTH`, `RP1 PERF/BENCH` i skrypty prób sprzętowych. `BENCH` mierzy pracę GUI, z pomiarami DMA w diagnostyce, lecz sam nie mierzy scanoutu. Manager ma już korelację żądań po Web Serial. [Diagnostyka GUI](../main/gui_diagnostics.c) · [Runner sprzętowy](../tools/hardware_validation/README.md)
@@ -245,7 +270,7 @@ Użytkownik przyjął wnioski [przeglądu zgodności architektury](architecture-
 
 **Bramka.** Każda poprawka z testem regresyjnym (mutacje, gdzie praktyczne). Co najmniej 100 cykli motion z raportem częstości błędów; wszystkie testy hosta, sześć wariantów firmware i desktop bez nowych ostrzeżeń; pełny runner REP4 i wszystkie zestawy usług; dispatch benchmark (`latency_max_us` 122, `callback_max_us` 311, 0 przekroczeń, 0 zgubionych) i benchmark GUI (25 fps) przy równoważnych warunkach; test recovery QMI8658; testy cyklu życia; niezmienność publicznych nagłówków ABI. Soak 72 h PENDING do faktycznego zakończenia.
 
-**Stan (2026-12-15): w toku, NO-GO.** Szczegóły i dowody: [progress.md, „Stage E5b.2”](progress.md). P0 rozwiązany: TWDT w `qmi8658_stop` był zakleszczeniem monitora stosu M9.1 w wyjątku alloca (c01b8d0, decyzja z 2026-12-15, opcja 1), potwierdzonym reproduktorem bez I²C i walidacją na płytce. Na 0.3.200: REP4 64 PASS, usługi 105 PASS, motion 201 PASS (100 cykli), `run_m8` PASS (light sleep BLOCKED), GUI 25,0 fps, nagłówki ABI bez zmian; dispatch 0 przekroczeń i 0 zgubionych, ale `callback_max_us` 312–331 wobec bazowego 311: bramka otwarta, przyczyna nieustalona (takie samo maksimum bez monitora; porównanie rozkładów z baseline d251cb2 zaplanowane po soaku). Otwarte: test recovery QMI8658, pozostałe punkty audytu, soak 72 h (w toku od 2026-12-15 23:42 UTC).
+**Stan (2026-12-15): w toku, NO-GO.** Szczegóły i dowody: [progress.md, „Stage E5b.2”](progress.md). P0 rozwiązany: TWDT w `qmi8658_stop` był zakleszczeniem monitora stosu M9.1 w wyjątku alloca (c01b8d0, decyzja z 2026-12-15, opcja 1), potwierdzonym reproduktorem bez I²C i walidacją na płytce. Na 0.3.200: REP4 64 PASS, usługi 105 PASS, motion 201 PASS (100 cykli), `run_m8` PASS (light sleep BLOCKED), GUI 25,0 fps, nagłówki ABI bez zmian; dispatch 0 przekroczeń i 0 zgubionych, ale `callback_max_us` 312–331 wobec bazowego 311: bramka otwarta, przyczyna nieustalona (takie samo maksimum bez monitora; porównanie rozkładów z baseline d251cb2 zaplanowane po soaku). Otwarte: test recovery QMI8658 na płytce (krok `motion_recovery`, ca888b4, zakolejkowany), pozostałe punkty audytu (docs/performance-tracing.md §11). Soak: decyzja z 2026-12-16 skraca bieżący przebieg do 12 h (walidacja częściowa); soak 72 h pozostaje odroczoną, obowiązkową bramką E5b.2 (zob. „Strategia walidacji”).
 
 ## EABI-F — uporządkowanie kontraktu przed zamrożeniem
 

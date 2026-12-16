@@ -479,3 +479,136 @@ build with 0 warnings.
   unknown (undervoltage or a heap fault). The spinner no longer animates in
   the background, which removes this path while idle but does not explain
   it. Pending: a soak on USB power.
+
+## 11. E5b.2: audit of the event-driven architecture
+
+Status: IN PROGRESS, gate NO-GO (docs/roadmap.md "E5b.2", docs/progress.md
+"Stage E5b.2"). Sources are at 0.3.200-e5b2 unless stated.
+
+### 11.1 Fixes and their tests (fact: source, host tests)
+
+| Commit | Defect | Regression test |
+|---|---|---|
+| 1d5b914 | a failed stop, or a driver-side stop after the QMI8658 restart failed, left the motion sampler believing the sensor ran | `test_rep4_motion` sampler model (`READ_NOT_RUNNING`, failed stop) |
+| be5394c | a lease granted to an application did not wake the GUI | runner `display` lease wake check (60fbaa7) |
+| 5b50a58 | the launcher spinner was reached after `lv_obj_clean` freed it (11.3) | `launcher_tests spinner-clean` (aborts without the fix) |
+| 8fbbbfa | label changes made after `lv_timer_handler()` waited for the next deadline | host GUI test of the deadline re-read |
+| 2bc7b53 | 6DOF outputs before the gyroscope started gave `gyro-valid` failures | `test_rep4_motion` `qmi8658_hold_for_gyro`; motion100 201 PASS, 0 `gyro-valid` (0.3.200) |
+| c01b8d0 | P0: stack-monitor livelock in the alloca exception | docs/elf-runtime-hardening-m9-1.md P0 section; 8 of 8 mutations killed |
+| ca888b4 | no repeatable QMI8658 recovery test | `run_rep4_diag --only motion_recovery`; `test_run_rep4_diag` |
+
+### 11.2 Event inventory and wake paths (from source; inferences labelled)
+
+| Producer | Primitive | Consumer | Expected behaviour | Timeout / deadline |
+|---|---|---|---|---|
+| Touch IRQ (CST816S), BOOT GPIO ISR | `xSemaphoreGiveFromISR(gui_wake_semaphore)` | GUI loop | next pass reads input; a give before the take is kept (binary semaphore) | LVGL next-timer deadline; at most `GUI_WATCHDOG_WAIT_MS` (2 s) while subscribed to the TWDT |
+| UI bridge, launcher, power policy, watch face, lease grant | `gui_wake()` → `xSemaphoreGive` | GUI loop | command drained in the next pass | as above |
+| LVGL changes after `lv_timer_handler()` in the same pass | `lv_timer_get_time_until_next()` re-read | GUI loop | deadline 0, rendered in the next pass | — |
+| LCD DMA done ISR | task notification | GUI flush wait | frame completes | 2 s → transfer error |
+| UI transition request | `transition_semaphore` | requester (executor) | waits for the GUI to apply a screen change | bounded ticks |
+| Motion demand | `xTaskNotifyGive(motion_task)` | motion sampler (core 1) | restart or stop with the new demand; a notification during handling is kept | sampling period (`xTaskDelayUntil`); backoff 100 ms → 1 s after a failure |
+| Application events, executor requests | `requests` queue + binary `signal` | AppExecutor | event dispatched; a give before the take is kept | application deadline (one-shot `esp_timer`), else tick wait |
+| IO requests (USB protocol) | `xQueueSend` + `xTaskNotifyGive` | io_worker | request handled | heartbeat 1 s with a pending deadline, 5 s idle |
+| io_worker park and resume (Flash writes) | `resume_signal` | io_worker | resumes after the writer | 1 s per take, repeated |
+| Power policy deadline | `roundie_elf_power4_next_poll` → GUI deadline | GUI loop | screen timeout and lease expiry evaluated at the deadline | none when idle without a lease |
+| system_worker | `vTaskDelay` / heartbeat | system_worker | battery and storage housekeeping | 1 s until BootGuard STABLE, then 5 s |
+
+- **Lost wakeups (inference from source).** Every consumer that sleeps on a
+  binary semaphore or a task notification computes its deadline first and
+  then takes; producers give unconditionally. A give between the deadline
+  computation and the take ends the take at once; a give during handling is
+  kept for the next take. Coalesced gives are harmless because consumers
+  drain all queued work per pass (queues) or re-read state (GUI, motion).
+- **Touch flag (fact: source, `roundie_board_touch_read`, both boards).** The
+  GUI clears `touch_irq_pending` before it reads the controller, so an
+  interrupt that arrives between the test and the read is not lost: the read
+  that follows sees the newer state, and an interrupt after the clear sets
+  the flag again for the next pass.
+- **ISR context (fact: source).** The touch and BOOT callbacks only set a
+  flag, stamp `esp_timer_get_time()` under a spinlock
+  (`roundie_input_latency_isr`) and give the semaphore with
+  `portYIELD_FROM_ISR`. The GPIO ISR service is installed without
+  `ESP_INTR_FLAG_IRAM`, so these handlers run from Flash and are masked while
+  the cache is off during Flash writes; an edge during a write is serviced
+  afterwards (inference: the GPIO interrupt status stays latched; not
+  measured).
+- **Tick and time overflow (fact: source).** Deadlines are `int64_t`
+  microseconds from `esp_timer_get_time()`; `xTaskDelayUntil` is
+  wrap-safe. Simultaneous deadlines resolve in one pass.
+- **Screen off and on.** Covered functionally by the runner's `display`
+  suite (screen off/on must end the keep-on lease) and the soak's idle step;
+  0.3.200: services 105 PASS, soak PENDING.
+
+### 11.3 Spinner `LoadProhibited` (0.3.174, about 66 h)
+
+- **Fact (E5b.1 record, 10.7):** after about 66 h on battery, SOC 0 %,
+  2855 mV, a LoadProhibited in the `lv_spinner` animation →
+  `lv_arc_set_start_angle` → `get_selector_style_prop`. Only the serial
+  panic lines exist; core dump capture was not enabled.
+- **Fact (source at cd50958^):** both spinners were created once and
+  animated for ever, also behind the watch face and launcher. Every LVGL
+  call comes from the GUI task; application callbacks reach LVGL only
+  through the UI-command queue. LVGL 9.5 deletes an object's animations with
+  the object, so an animation that outlives its spinner is ruled out.
+- **Fact (E5b.2, 5b50a58):** E5b.1 added screen handlers that used the
+  launcher's static spinner after the Safe Mode switch had cleaned the
+  screen (use after free). Fixed and host-tested. This code did not exist
+  on 0.3.174, so it does not explain that panic.
+- **Hypotheses (unconfirmed):** H1 heap corruption elsewhere, surfacing in
+  the object touched 30 times a second; H2 undervoltage (2855 mV) causing
+  bad PSRAM or Flash reads; H3 GUI stack overflow (no canary report; GUI
+  high-water mark ample in every HEALTH sample since).
+- **Mitigation, not a cause:** since E5b.1 the spinners animate only while
+  their screen is shown. The USB-powered 72 h soak with heap, largest-block
+  and stack telemetry is PENDING. Enabling a core dump to Flash for the next
+  occurrence is a separate decision (it writes the coredump partition on a
+  panic).
+
+### 11.4 Watchdog and heartbeat margins
+
+- TWDT 10 s with panic (fact: sdkconfig). Feed periods (fact: source):
+  GUI at most every 2 s while subscribed; io_worker and system_worker 1 s
+  while a deadline is pending (system_worker until BootGuard STABLE), 5 s
+  idle (E5b.1, `IO_IDLE_HEARTBEAT_MS`, `SYSTEM_IDLE_HEARTBEAT_MS`).
+- Measured longest feed gaps (RS1 IOSTAT, 1.85B): 0.3.185 io_worker 1.95 s,
+  system 2.08 s, GUI 0.06 s; 0.3.200 after the REP4 runner io_worker 4.41 s,
+  system 5.01 s, GUI 0.99 s. The 0.3.200 values match the 5 s idle heartbeat
+  plus one 10 ms tick (inference from source; the earlier 0.3.185 window
+  was short and busy). Minimum measured margin to the TWDT: about 5 s.
+- The soak fails on a gap above 6 s (5585fb8: the TWDT minus a 4 s margin).
+  72 h maxima: PENDING (soak).
+
+### 11.5 Touch and BOOT latency
+
+- Instrumentation (c2e820c, `RS1 INLAT`): interrupt to GUI pass, to the
+  LVGL read and to the flush, with count, mean, P50, P95, P99 and maximum.
+- 0.3.185 and 0.3.200: 0 interrupts, 0 samples, because nobody touched the
+  board. PENDING: a session with physical touches and BOOT presses
+  (needs a person; not blocking unattended work).
+
+### 11.6 Remaining CPU activity
+
+- E5b.1 accounted the idle wakes with a trace build (10.2). The E5b.2 changes
+  add no periodic wake in the idle state (fact: source of 11.1; the lease
+  wake and the sampler restart are event-driven).
+- PENDING experiment: a SystemView capture of the idle face and of the
+  screen-off state on a trace build of the current tree, compared with
+  10.2 (wakes per second per source); acceptance: every periodic wake is
+  attributed to a named source. Runs after the soak; the board is in use.
+
+### 11.7 QMI8658 recovery model
+
+- Driver (fact: source, `qmi8658_read`): two reads in a row with the same
+  sample stamp mean the outputs stopped; the driver stops and starts the
+  sensor and counts it in `recoveries`. A failed internal restart returns
+  `NOT_RUNNING` to the sampler, which starts the sensor again with the
+  backoff (1d5b914).
+- Sampler (fact: host test): failed starts and stops are retried with a
+  100 ms → 1 s backoff; a failed start is never recorded as served.
+- Device test (ca888b4): `run_rep4_diag --only motion_recovery --cycles 3
+  --nack-ms 30000`: a 30 s address NACK during a motion cycle (checks INFO,
+  reclaim must pass), then a clean cycle must pass, and no reset. PENDING:
+  queued after the soak. The soak itself injects a 2 s NACK every fourth
+  round.
+- Not covered on the device: the frozen-stamp restart (no injection hook);
+  a bus held busy (SDA low), see 10.4.
