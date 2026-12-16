@@ -33,7 +33,7 @@ Do zamrożenia ABI 4 zmienia się harmonogram egzekwowania kryteriów, nie same 
 
 Długie próby planujemy tak, by nie blokowały implementacji: soak działa na płytce, a w tym czasie trwają prace hostowe i buildy; pomiary wymagające płytki kolejkujemy po soaku.
 
-**Odroczone bramki (stan 2026-12-16):** E5b.2: soak 72 h (12 h z 2026-12-16 to walidacja częściowa), bramka dispatch `callback_max_us` (otwarta), test recovery QMI8658 na płytce, rozliczenie aktywności CPU, fizyczne próby dotyku i BOOT.
+**Odroczone bramki (stan 2026-12-16):** E5b.2: soak 72 h (przebieg 20,6 h z 2026-12-16 to walidacja częściowa: 0 resetów, ale FAIL kroków audio i stosu `ipc0`), bramka dispatch `callback_max_us` (otwarta; obraz bazowy E5b.1 też przekracza 311 µs w 15 z 18 przebiegów), rozliczenie aktywności CPU, fizyczne próby dotyku i BOOT. Recovery QMI8658 na płytce: 16 PASS (2026-12-16).
 
 **Co może iść dalej mimo odroczonej bramki 72 h.** EABI-F (przegląd kontraktu, testy hosta i buildy) nie zależy od długiej próby. E6 może ruszyć po EABI-F; jego bramka sprzętowa jest osobna. Rzeczywiste zależności zostają: pełne GO E5b.2 wymaga soaku 72 h, a zamrożenie ABI 4 wymaga pełnej kwalifikacji wraz z walidacją współbieżności usług.
 
