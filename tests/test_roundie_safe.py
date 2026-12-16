@@ -52,6 +52,28 @@ class SafeToolTests(unittest.TestCase):
             self.assertEqual(tool.request(port, "STATUS"), status())
         self.assertEqual(port.writes, 1)
 
+    def test_a_reply_up_to_the_firmware_buffer_is_read(self):
+        class Port:
+            def __init__(self, incoming):
+                self.incoming = bytearray(incoming)
+            def write(self, data):
+                return len(data)
+            def read(self, size):
+                data = bytes(self.incoming[:size])
+                del self.incoming[:size]
+                return data
+        # A HEALTH reply longer than 1024 bytes (seen on 0.3.200: 1096).
+        wide = {**status(), "padding": "p" * 1100}
+        line = reply(wide)
+        self.assertGreater(len(line), 1024)
+        self.assertLessEqual(len(line), tool.MAX_REPLY)
+        with patch.object(tool.secrets, "token_hex", return_value="1234abcd"):
+            self.assertEqual(tool.request(Port(line), "HEALTH")["padding"], "p" * 1100)
+        too_wide = reply({**status(), "padding": "p" * tool.MAX_REPLY})
+        with patch.object(tool.secrets, "token_hex", return_value="1234abcd"), \
+                self.assertRaises(tool.TransportError):
+            tool.request(Port(too_wide), "HEALTH", timeout=0.5)
+
     def test_timeout_never_retries_mutation(self):
         class Port:
             writes = 0

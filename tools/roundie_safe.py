@@ -13,13 +13,17 @@ from roundie_time import DeviceError, TransportError, open_serial, read_serial_r
 # Read-only diagnostic frames (HISTORY, CRASH, CRASH STORED, CAUSE): no STATUS fields.
 DIAGNOSTIC_FRAMES = ("history", "crash", "cause")
 
+# The firmware's RS1 response buffer (main/recovery_diagnostics.c, 1536
+# bytes); a full-width HEALTH reply is longer than 1024 bytes.
+MAX_REPLY = 1536
+
 
 def parse_reply(line, request_id):
     prefix = f"!RS1 {request_id} ".encode()
     if not line.startswith(prefix):
         return None
     try:
-        if not line.endswith(b"\n") or len(line) > 1024:
+        if not line.endswith(b"\n") or len(line) > MAX_REPLY:
             raise ValueError("length/framing")
         code_text, payload = line[len(prefix):].split(b" ", 1)
         code = int(code_text)
@@ -54,7 +58,7 @@ def request(port, operation, timeout=8.0):
     request_id = secrets.token_hex(4)
     deadline = time.monotonic() + timeout
     write_command(port, f"!RS1 {request_id} {operation}")
-    line = read_serial_reply(port, f"!RS1 {request_id} ".encode(), deadline, 1024)
+    line = read_serial_reply(port, f"!RS1 {request_id} ".encode(), deadline, MAX_REPLY)
     return parse_reply(line, request_id)
 
 
