@@ -1,5 +1,17 @@
 # REP application ABI 1 — Milestone 3A
 
+**ABI 4 (EXPERIMENTAL, not frozen):** the service-based ABI is specified in
+[device-services.md](device-services.md); this file does not repeat it. In
+short: the ELF exports only `rep_app_entry_v4` and imports nothing (§3.2);
+the system passes the `core` v1 table, and every other service table comes
+from `core->service_get()` for a service declared in the `.rep.abi` manifest
+(`REP4_MANIFEST`, one major range per declaration, §3.5). Callbacks `start`
+and `on_event` are required, the other five may be NULL (§8.3); every handle
+ends with one `COMPLETED` event (§9.1). Headers: `include/rep/rep4.h` and
+`rep4_<service>.h`; SDK build: `sdk/cmake/Rep4App.cmake`. Freeze conditions:
+device-services §17 and architecture-conformance §16. ABI 1–3 below remain
+unchanged.
+
 **Milestone 3D:** [RPK1 packages](package-format.md) declare ABI 1/2/3 and must
 match the embedded `.rep.abi` before install and launch. No application ABI or
 allowlist was widened. Package metadata/selection remain private system formats;
