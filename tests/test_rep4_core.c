@@ -211,6 +211,11 @@ static void test_service_info_and_limits(void)
     assert(info.major_min == 2 && info.major_max == 2 && info.permission == REP_PERM_NOT_DECLARED);
     rep4_core_service_info(&core, REP_SVC_DRAW, &info);
     assert(info.state == REP_SVC_ABSENT && info.major_min == 0 && info.major_max == 0);
+    /* Service IDs are 16-bit (D8): a wider value never aliases a service. */
+    rep4_core_service_info(&core, 0x10000U | REP_SVC_TIME, &info);
+    assert(info.state == REP_SVC_ABSENT && info.major_max == 0);
+    const void *aliased = &core;
+    assert(get(0x10000U | REP_SVC_TIME, 1, 0, &aliased) == REP_ERR_UNSUPPORTED && aliased == NULL);
     rep_limits_t limits;
     rep4_core_limits(&core, &limits);
     assert(limits.struct_size == sizeof(limits) && limits.timer_quota == TEST_TIMER_QUOTA);

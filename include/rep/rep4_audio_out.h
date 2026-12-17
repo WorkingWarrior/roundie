@@ -33,7 +33,9 @@
 extern "C" {
 #endif
 
-/* Frames played at a time: a smaller remainder waits (see above). */
+/* Informative (D9): this firmware's chunk. Applications read
+ * describe().chunk_frames: frames played at a time, a smaller remainder waits
+ * (see above). */
 #define REP_AUDIO_OUT_CHUNK_FRAMES UINT32_C(256)
 
 /* Feature word 0. */
@@ -45,7 +47,7 @@ typedef struct {
     uint16_t channels_max; /* 1 or 2 */
     uint16_t prebuffer_ms; /* buffered before playback starts or resumes */
     uint32_t buffer_bytes; /* the ring: the most write() accepts at once */
-    uint32_t reserved;
+    uint32_t chunk_frames; /* frames played at a time; a smaller remainder waits */
 } rep_audio_out_info_t;
 
 /* Playback phase (rep_audio_out_state_t.phase, the state event). */

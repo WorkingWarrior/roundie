@@ -470,6 +470,7 @@ static void describe_checks(void)
     check("describe-rates", (info->rates & REP_AUDIO_RATE_16000) != 0 && (info->rates & ~0x1FU) == 0);
     check("describe-channels", info->channels_max == 1U || info->channels_max == 2U);
     check("describe-buffer", info->buffer_bytes >= 4096U && info->prebuffer_ms > 0);
+    check("describe-chunk", info->chunk_frames > 0 && info->chunk_frames <= info->buffer_bytes / 2U);
     check("describe-features", (diag.features & REP_AUDIO_OUT_F_PCM16) != 0);
     rep_audio_out_info_t small;
     small.struct_size = 8;

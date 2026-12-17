@@ -1303,7 +1303,7 @@ static int32_t audio_start(uint32_t id)
     memset(info, 0xA5, sizeof(*info));
     info->struct_size = sizeof(*info);
     assert(a->describe(id, info) == REP_OK);
-    assert(info->rates == 0x1F && info->channels_max == 2 && info->reserved == 0);
+    assert(info->rates == 0x1F && info->channels_max == 2 && info->chunk_frames == REP_AUDIO_OUT_CHUNK_FRAMES);
     assert(info->prebuffer_ms == ROUNDIE_AUDIO_PREBUFFER_MS && info->buffer_bytes == ROUNDIE_AUDIO_RING_BYTES);
     assert(a->describe(id + 1, info) == REP_ERR_INVALID);
 
@@ -1447,7 +1447,8 @@ static int32_t input_start(uint32_t id)
     assert(a->describe(id, info) == REP_OK);
     assert(info->rates == 0x1F && info->channels_max == 2 && info->microphones == 2);
     assert(info->buffer_bytes == ROUNDIE_AUDIO_CAPTURE_RING_BYTES);
-    assert(info->warmup_ms == ROUNDIE_AUDIO_CAPTURE_WARMUP_MS && info->reserved0 == 0 && info->reserved == 0);
+    assert(info->warmup_ms == ROUNDIE_AUDIO_CAPTURE_WARMUP_MS && info->reserved0 == 0);
+    assert(info->chunk_frames == REP_AUDIO_IN_CHUNK_FRAMES);
     assert(a->describe(id + 1, info) == REP_ERR_INVALID);
 
     /* Arguments. */

@@ -73,6 +73,10 @@ extern "C" {
 #define REP_POWER_TEMPERATURE_VALID UINT32_C(0x0200)
 #define REP_POWER_ESTIMATED UINT32_C(0x0400)      /* percent not from a calibrated gauge */
 
+/* Informative (D9): the current policy (device-services §11, thresholds
+ * PENDING). A later firmware may change any of these values without a new
+ * minor; applications act on REP_POWER_LOW/_CRITICAL and on the lease's
+ * events, never on these numbers. */
 #define REP_POWER_LOW_PERCENT 15U
 #define REP_POWER_CRITICAL_PERCENT 5U
 #define REP_POWER_HYSTERESIS_PERCENT 3U
@@ -82,6 +86,8 @@ extern "C" {
 
 #define REP_POWER_LEASE_KEEP_SCREEN_ON UINT32_C(1)
 #define REP_POWER_LEASE_BRIGHTNESS UINT32_C(2)
+/* Informative (D9): current policy, as above; renew() before the grant
+ * ends, and expect the terminal COMPLETED (reason EXPIRED) at any time. */
 #define REP_POWER_LEASE_GRANT_US UINT64_C(120000000) /* 2 min */
 #define REP_POWER_LEASE_CAP_US UINT64_C(600000000)   /* 10 min without user input */
 

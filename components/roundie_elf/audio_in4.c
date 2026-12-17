@@ -65,6 +65,7 @@ void roundie_elf_audio_in4_configure(void)
     configured.microphones = status.microphones;
     configured.buffer_bytes = ROUNDIE_AUDIO_CAPTURE_RING_BYTES;
     configured.warmup_ms = ROUNDIE_AUDIO_CAPTURE_WARMUP_MS;
+    configured.chunk_frames = REP_AUDIO_IN_CHUNK_FRAMES;
     if (roundie_elf_service_add_permitted(REP_SVC_AUDIO_IN, 0, REP_AUDIO_IN_F_PCM16 | REP_AUDIO_IN_F_DUPLEX,
                                           REP_PERMISSION_MIC, &roundie_elf_audio_in4_table)) {
         info = configured;

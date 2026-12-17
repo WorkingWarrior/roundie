@@ -35,7 +35,8 @@
 extern "C" {
 #endif
 
-/* Frames recorded at a time. */
+/* Informative (D9): this firmware's chunk. Applications read
+ * describe().chunk_frames. */
 #define REP_AUDIO_IN_CHUNK_FRAMES UINT32_C(256)
 
 /* Feature word 0. */
@@ -50,7 +51,7 @@ typedef struct {
     uint32_t buffer_bytes;  /* the ring */
     uint16_t warmup_ms;     /* dropped after open() at 16 kHz; longer below it */
     uint16_t reserved0;
-    uint32_t reserved;
+    uint32_t chunk_frames;  /* frames recorded at a time */
 } rep_audio_in_info_t;
 
 /* Recording phase (rep_audio_in_state_t.phase). */

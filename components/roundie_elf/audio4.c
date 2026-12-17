@@ -60,6 +60,7 @@ void roundie_elf_audio4_configure(void)
     configured.channels_max = 2;
     configured.prebuffer_ms = ROUNDIE_AUDIO_PREBUFFER_MS;
     configured.buffer_bytes = ROUNDIE_AUDIO_RING_BYTES;
+    configured.chunk_frames = REP_AUDIO_OUT_CHUNK_FRAMES;
     if (roundie_elf_service_add(REP_SVC_AUDIO_OUT, 0, REP_AUDIO_OUT_F_PCM16, &roundie_elf_audio4_table)) {
         info = configured;
     }

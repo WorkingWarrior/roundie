@@ -589,7 +589,8 @@ static void describe_checks(void)
     check("describe-channels", info->channels_max == 1U || info->channels_max == 2U);
     check("describe-microphones", info->microphones >= 1U);
     check("describe-buffer", info->buffer_bytes >= 4096U && info->warmup_ms > 0);
-    check("describe-reserved", info->reserved0 == 0 && info->reserved == 0);
+    check("describe-reserved", info->reserved0 == 0);
+    check("describe-chunk", info->chunk_frames > 0 && info->chunk_frames <= info->buffer_bytes / 2U);
     check("describe-features", (diag.features & REP_AUDIO_IN_F_PCM16) != 0);
     rep_audio_in_info_t small;
     small.struct_size = 8;

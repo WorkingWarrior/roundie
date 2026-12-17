@@ -150,7 +150,7 @@ install, launch and call keep the same strength (none of them is isolation, §7)
 | `REP_OK`, table with `minor >= min_minor` | contract supported, service present, permission granted |
 | `REP_ERR_UNSUPPORTED` | firmware does not implement this major, or implements only a lower minor, or the device lacks the service |
 | `REP_ERR_DENIED` | not declared in the manifest, `major` outside the declared range, refused by the user, or disabled globally |
-| `REP_ERR_UNAVAILABLE` | present and permitted, but held by the system or faulted; retry after `SERVICE_STATE` |
+| `REP_ERR_UNAVAILABLE` | present and permitted, but held by the system or faulted; check `service_info` again later |
 
 `service_info()` distinguishes the cases precisely (major range, minor, state,
 permission, features) without obtaining a table. Precedence when several
@@ -342,7 +342,17 @@ until then one package targets one binary target.
 7. Byte order: native. All current and candidate targets are little-endian;
    a big-endian target would be a new binary target with its own SDK build.
    Persistent and transmitted formats (RPK2, storage blobs, protocols) define
-   little-endian explicitly. PCM is little-endian on the wire to the system.
+   little-endian explicitly. PCM passed through the ABI (`audio_out` writes,
+   `audio_in` reads) is native-endian `int16_t` like every other ABI value,
+   which is little-endian on every supported target; the service headers say
+   "native byte order" in the same sense (D12, 2026-12-17).
+8. **Service IDs are 16-bit (D8, 2026-12-17).** A service ID is a `uint16_t`
+   value, as in `rep_event_v4_t.service` and `rep4_service_decl_t.service`.
+   The wider `uint32_t` fields and arguments that carry one
+   (`rep_service_info_t.service`, `rep_table_header_t.service`, the `service`
+   argument of `service_info` and `service_get`) hold values 1..0xFFFF only;
+   a value above 0xFFFF names no service (`REP_SVC_ABSENT`,
+   `REP_ERR_UNSUPPORTED`). The `REP_SVC_*` constants are all below 0x8000.
 
 ### 4.4 Calls (SPECIFIED)
 
@@ -366,7 +376,8 @@ until then one package targets one binary target.
   refused the executor stack; ABI 1–3 keep the old rule.)
 - The only application function pointers are the descriptor callbacks. No
   service registers a callback; everything is delivered as an event. Firmware
-  checks that every descriptor callback lies in the loaded executable range.
+  checks that every non-NULL descriptor callback lies in the loaded executable
+  range (`start` and `on_event` must be non-NULL, §8.3).
 - Text is UTF-8 with an explicit length; output text is NUL-terminated within
   its capacity.
 
@@ -379,6 +390,20 @@ ILP32 and LP64. The v1–v3 headers get the same guards in a separate, layout-
 neutral change (V14); `rwf_face_v1.h`'s `requires` member is a C++20 problem to
 be fixed in RWF's own versioning.
 
+**Policy values in headers (D9, 2026-12-17).** A header constant is either a
+contract, which §3.4 then fixes for the major, or marked *Informative* in its
+comment: the current firmware's value, which may change without a new minor.
+- Informative: the power thresholds, hysteresis and deadbands
+  (`REP_POWER_LOW_PERCENT` … `REP_POWER_DEADBAND_DECI_C`; §11 keeps them
+  PENDING), the lease durations `REP_POWER_LEASE_GRANT_US`/`_CAP_US`, and the
+  audio chunk sizes `REP_AUDIO_OUT_CHUNK_FRAMES`/`REP_AUDIO_IN_CHUNK_FRAMES`.
+  The chunk an application must act on is reported by `describe()`
+  (`chunk_frames`, in the former `reserved` member of
+  `rep_audio_out_info_t` and `rep_audio_in_info_t`; same layout).
+- Contract: `REP_STORAGE_NAME_MAX` and `REP_STORAGE_IO_MAX`, the latter as the
+  size every major-1 firmware accepts at least (a later minor may accept
+  more).
+
 ## 5. Discovery, availability, permission, arbitration
 
 Five independent questions, each with one answer channel (SPECIFIED):
@@ -387,9 +412,9 @@ Five independent questions, each with one answer channel (SPECIFIED):
 |---|---|---|
 | Does firmware implement the contract? | `service_info.major_min..major_max`, `minor_of_max` | range |
 | Is the function physically present? | `service_info.state`, `features` | `ABSENT`, `PRESENT`, `UNAVAILABLE` (+`reason`) |
-| Is it usable right now? | `state == PRESENT` and `SERVICE_STATE` events | — |
+| Is it usable right now? | `state == PRESENT` (read again with `service_info`; `SERVICE_STATE` is reserved, §9.1) | — |
 | May this application use it? | `service_info.permission` | `NOT_REQUIRED`, `GRANTED`, `NOT_DECLARED`, `DENIED_BY_USER`, `DISABLED_GLOBALLY` |
-| Who holds it? | result of `open`/`lease` | `REP_OK` or `REP_ERR_BUSY` (+ `AVAILABLE` event on request) |
+| Who holds it? | result of `open`/`lease` | `REP_OK` or `REP_ERR_BUSY` |
 
 No `READY` or `BUSY` service state exists: "ready" is `PRESENT` with permission,
 and "busy" is an answer to one request, not a property of the service.
@@ -461,8 +486,9 @@ permission; they are declared in `uses`/`requires` only.
   and every `open` (permission state).
 - Revocation while running (switch off, per-app toggle off): the system
   invalidates the affected handles first, stops the hardware path, then posts
-  `REVOKED(reason = PERMISSION)`. Later calls return `REP_ERR_DENIED`. The
-  application keeps running.
+  the handle's terminal notice (§9.1): `COMPLETED` with the service's
+  permission reason. Later calls return `REP_ERR_DENIED`. The application
+  keeps running.
 
 ### 7.4 Keeping a sandbox possible (SPECIFIED)
 
@@ -537,17 +563,17 @@ touches a bus on the executor. Allowed in every state, including `on_stop`.
 | ACTIVE | suspend | PAUSED | no delivery; does not count toward device demand |
 | PAUSED | resume | ACTIVE | one event with `F_GAP` |
 | ACTIVE, PAUSED | `close` / STOPPING | CLOSED | generation advanced |
-| ACTIVE | service becomes unavailable | ACTIVE | `SERVICE_STATE` event; samples stop until available |
+| ACTIVE | service becomes unavailable | ACTIVE | samples stop until available; `service_info` reports it (no event in major 1, §9.1) |
 
 **Session** (exclusive or limited count)
 
 | From | Trigger | To | LP / notes |
 |---|---|---|---|
 | — | `open` | ACTIVE | device ownership granted under the arbiter lock |
-| — | `open` while held by equal/higher priority | — | `REP_ERR_BUSY`; with `REP_OPEN_F_NOTIFY` one `AVAILABLE` later |
+| — | `open` while held by equal/higher priority | — | `REP_ERR_BUSY`; no availability notice in major 1 (§9.1) |
 | ACTIVE | `close(drain)` | DRAINING → CLOSED | `COMPLETED` event when drained |
 | ACTIVE | `close(now)` | CLOSED | — |
-| ACTIVE, DRAINING | higher-priority claim, permission loss | REVOKED | under the service lock, before the hardware is handed over; later calls return `REP_ERR_UNAVAILABLE`; then `REVOKED(reason)`. A call racing the revoke either completes before the LP or sees REVOKED. Revocation never waits for an application callback |
+| ACTIVE, DRAINING | higher-priority claim, permission loss | REVOKED | under the service lock, before the hardware is handed over; later calls return `REP_ERR_UNAVAILABLE`; then the terminal `COMPLETED` with the reason (§9.1). A call racing the revoke either completes before the LP or sees REVOKED. Revocation never waits for an application callback |
 | REVOKED | `close` / STOPPING | CLOSED | `REP_OK` |
 | ACTIVE | suspend | REVOKED(`SUSPENDED`) if the service's table in §12 says so | — |
 | any | STOPPING | CLOSED | §8.4 |
@@ -574,8 +600,8 @@ while SUSPENDED it waits in the operation table.
 |---|---|---|---|
 | — | `lease(kind, args)` | ACTIVE | capped by policy; absolute deadline set |
 | ACTIVE | `renew` | ACTIVE | deadline moved, within the cap |
-| ACTIVE | deadline passed | EXPIRED | `EXPIRED` event |
-| ACTIVE | user action, battery or system policy | REVOKED | `REVOKED(reason)` |
+| ACTIVE | deadline passed | EXPIRED | terminal `COMPLETED`, reason `EXPIRED` (§9.1) |
+| ACTIVE | user action, battery or system policy | REVOKED | terminal `COMPLETED` with the reason (§9.1) |
 | ACTIVE | suspend | REVOKED(`SUSPENDED`) | not restored; the app requests again after resume |
 | ACTIVE | `close` / STOPPING | CLOSED | — |
 
@@ -749,6 +775,10 @@ kept because it is small, host-tested and measured on the 1.85B through
 exists. Before the freeze: if no service of the first hardware stage needs a
 hold, remove it, or record why it stays.
 
+**Decision (user, 2026-12-10, X2).** The hold and `T_ack` stay until `draw`
+and `input` are designed and tested (E6), whose lent buffers are the expected
+first holders. If E6 needs no hold, it is removed before the ABI 4 freeze.
+
 ### 8.5 Faults (SPECIFIED, from V8)
 
 - An exception or stack-guard fault in application code restarts the device; a
@@ -804,18 +834,39 @@ typedef struct {
 } rep_event_v4_t;            /* 64 B */
 ```
 
-Common kinds: `SERVICE_STATE`, `AVAILABLE`, `REVOKED`, `COMPLETED`, `EXPIRED`.
-The event pointer is valid only during `on_event`.
+Common kinds: `COMPLETED`; `SERVICE_STATE`, `AVAILABLE`, `REVOKED` and
+`EXPIRED` are reserved. The event pointer is valid only during `on_event`.
+
+**One terminal-event rule (user decision 2026-12-10, D3; recorded
+2026-12-17).** Every handle that ends (an operation, a session, a lease)
+ends with exactly one `COMPLETED` event carrying `F_GUARANTEED` and
+`F_TERMINAL`; `status` holds the final status (`REP_OK` for a normal end, a
+negative `REP_ERR_*` otherwise) and, for sessions and leases, the payload
+defined by the service carries a `uint16_t reason` (`rep_power_lease_end_t`,
+`rep_audio_out_end_t`, `rep_audio_in_end_t`); an operation's payload is its
+result. Expiry, revocation, preemption,
+permission loss and draining are reasons, not kinds. The kinds
+`SERVICE_STATE` (1), `AVAILABLE` (2), `REVOKED` (3) and `EXPIRED` (5) are
+reserved: no major-1 service produces them, and a later minor may define
+them only as new, additional notices (§3.4), never in place of `COMPLETED`.
+Applications ignore unknown kinds as before. State changes of a service are
+read with `service_info`.
 
 ### 9.2 Delivery classes (SPECIFIED)
 
 | Class | Storage | Guarantee while RUNNING | Overflow |
 |---|---|---|---|
 | **Lifecycle** | runtime control path | always delivered as callbacks | cannot overflow |
-| **Terminal notices** (`REVOKED`, `EXPIRED`, session `COMPLETED`) | terminal record reserved at admission | exactly once | cannot overflow: one record per handle |
+| **Terminal notices** (session and lease `COMPLETED`, §9.1) | terminal record reserved at admission | exactly once | cannot overflow: one record per handle |
 | **Completions** | terminal record reserved at admission | exactly once | cannot overflow: bounded by `max_operations` |
 | **State** (battery, display state, time change, service state, timer ticks) | state record per source | latest value, `F_COALESCED` | cannot overflow: one per source |
 | **Stream** (input moves, audio levels; motion batches when `read_batch` exists) | per-instance FIFO | best effort | drop oldest; `F_DROPPED` and `dropped` on the next stream event delivered |
+
+**Stream FIFO status (X1; user decision 2026-12-10).** No production service
+posts to the stream FIFO yet: motion and audio levels use state records
+(loss shown by `sequence` and gaps). The FIFO stays until `draw` and `input`
+are designed and tested (E6); its first expected user is `input` MOVE. If E6
+does not use it, it is removed before the ABI 4 freeze.
 
 Input `DOWN`/`UP`/`CANCEL` are terminal-or-state records of a gesture table, so
 a gesture always ends with `UP` or `CANCEL` (roadmap E2).
@@ -838,7 +889,7 @@ coalescing. At resume, every record still pending and the next stream event
 carry `F_GAP`. At stop the dispatcher forgets every record and stream event.
 
 Implementation: `components/roundie_elf/rep4_events.c` (pure, under the
-runtime lock), verified by T8 on host (§16); not yet wired into the runtime.
+runtime lock), verified by T8 on host (§16) and wired into the runtime (F5).
 
 ### 9.3 Order (SPECIFIED)
 
@@ -849,8 +900,9 @@ of its newest update. Consequences:
 - for one handle, events arrive in production order, and the terminal notice is
   the last event for that handle (pending stream events of a handle are purged
   when it becomes terminal);
-- `REVOKED` is produced after the revocation's LP, so a call made while
-  processing any earlier event already gets `REP_ERR_UNAVAILABLE`;
+- a revocation's terminal `COMPLETED` is produced after the revocation's LP,
+  so a call made while processing any earlier event already gets
+  `REP_ERR_UNAVAILABLE`;
 - a coalesced state event is delivered at the position of its newest update
   and reflects the state then; to keep a source that updates faster than the
   executor delivers from starving (every update would move it behind the

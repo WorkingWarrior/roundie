@@ -123,7 +123,7 @@ __attribute__((used, section(".rep_layout"))) const uint32_t rep4_layout[] = {
     FIELD(rep_audio_in_info_t, microphones),
     FIELD(rep_audio_in_info_t, buffer_bytes),
     FIELD(rep_audio_in_info_t, warmup_ms),
-    FIELD(rep_audio_in_info_t, reserved),
+    FIELD(rep_audio_in_info_t, chunk_frames),
     (uint32_t)sizeof(rep_audio_in_state_t),
     FIELD(rep_audio_in_state_t, phase),
     FIELD(rep_audio_in_state_t, buffered_bytes),

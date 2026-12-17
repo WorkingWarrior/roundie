@@ -36,6 +36,9 @@ extern "C" {
 #endif
 
 #define REP_STORAGE_NAME_MAX 32U /* bytes including the terminating NUL */
+/* Contract (D9): every major-1 firmware accepts reads and writes of up to
+ * this many bytes. A later minor may accept more (a compatible widening,
+ * §3.4); it never accepts less. */
 #define REP_STORAGE_IO_MAX 4096U
 
 /* Event data of the completion (payload_length 8). */

@@ -119,12 +119,16 @@ typedef struct {
 #define REP_EVENT_F_GAP UINT32_C(0x08)        /* delivery was paused (suspend) */
 #define REP_EVENT_F_TERMINAL UINT32_C(0x10)   /* last event for this handle */
 
-/* Kinds 0x0001..0x00FF mean the same in every service; 0x0100.. per service. */
-#define REP_EVENT_SERVICE_STATE UINT16_C(0x0001)
-#define REP_EVENT_AVAILABLE UINT16_C(0x0002)
-#define REP_EVENT_REVOKED UINT16_C(0x0003)
+/* Kinds 0x0001..0x00FF mean the same in every service; 0x0100.. per service.
+ * A handle ends with exactly one COMPLETED (F_GUARANTEED | F_TERMINAL):
+ * status is the final status; a session's or lease's payload carries a
+ * uint16_t reason (expiry, revocation, ... are reasons, not kinds). Kinds 1,
+ * 2, 3 and 5 are reserved and not produced (device-services §9.1). */
+#define REP_EVENT_SERVICE_STATE UINT16_C(0x0001) /* reserved */
+#define REP_EVENT_AVAILABLE UINT16_C(0x0002)     /* reserved */
+#define REP_EVENT_REVOKED UINT16_C(0x0003)       /* reserved */
 #define REP_EVENT_COMPLETED UINT16_C(0x0004)
-#define REP_EVENT_EXPIRED UINT16_C(0x0005)
+#define REP_EVENT_EXPIRED UINT16_C(0x0005)       /* reserved */
 
 /* Fixed at 64 bytes for the whole ABI 4 generation (§4.3 rule 6, §9.1). */
 typedef struct {
