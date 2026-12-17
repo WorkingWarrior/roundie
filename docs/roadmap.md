@@ -35,6 +35,8 @@ Długie próby planujemy tak, by nie blokowały implementacji: soak działa na p
 
 **Odroczone bramki (stan 2026-12-16):** E5b.2: soak 72 h (przebieg 20,6 h z 2026-12-16 to walidacja częściowa: 0 resetów, ale FAIL kroków audio i stosu `ipc0`), bramka dispatch `callback_max_us` (otwarta; obraz bazowy E5b.1 też przekracza 311 µs w 15 z 18 przebiegów), rozliczenie aktywności CPU, fizyczne próby dotyku i BOOT. Recovery QMI8658 na płytce: 16 PASS (2026-12-16).
 
+**Otwarte zobowiązania walidacyjne (decyzja użytkownika 2026-12-17).** Błędy z soaku 20,6 h pozostają otwarte, bez kolejnego wielodniowego testu na obecnym etapie: audio_in `tone-heard` (4 z 193 rund; hipoteza: hałas otoczenia, niezweryfikowana) i audio_out `end-unexpected` (1 z 193; nieprzeanalizowany). Każdy wymaga przyczyny albo powtarzalnego testu wykluczającego regresję przed GO E5b.2; nie są liczone jako PASS. Stos IPC: `CONFIG_ESP_IPC_TASK_STACK_SIZE` +256 B (1536) zatwierdzone pod warunkiem zachowania budżetów pamięci wewnętrznej, kryterium 512 B bez wyjątków. Bramka dispatch: propozycja metodologii statystycznej w [performance-tracing.md §10.8](performance-tracing.md) czeka na akceptację; do tego czasu obowiązuje bramka jak wyżej.
+
 **Co może iść dalej mimo odroczonej bramki 72 h.** EABI-F (przegląd kontraktu, testy hosta i buildy) nie zależy od długiej próby. E6 może ruszyć po EABI-F; jego bramka sprzętowa jest osobna. Rzeczywiste zależności zostają: pełne GO E5b.2 wymaga soaku 72 h, a zamrożenie ABI 4 wymaga pełnej kwalifikacji wraz z walidacją współbieżności usług.
 
 ## E0 — baza obu płytek i runner

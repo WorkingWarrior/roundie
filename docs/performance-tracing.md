@@ -480,6 +480,65 @@ build with 0 warnings.
   the background, which removes this path while idle but does not explain
   it. Pending: a soak on USB power.
 
+### 10.8 Dispatch regression gate (PROPOSAL, pending user acceptance)
+
+Status: proposal of 2026-12-17, written on the user's instruction of the same
+day. It replaces nothing until the user accepts it; until then the E5b.2 gate
+in roadmap.md stays as written and OPEN.
+
+Why: the current relative criterion compares the maximum of one 20 s
+`rep4_bench` run against one baseline run (311 µs). That figure is not
+reproducible: the E5b.1 baseline image itself exceeds 311 µs in 15 of 18
+runs, and the first run after a boot is higher than the later ones
+(progress.md, dispatch A/B of 2026-12-16).
+
+**Absolute requirements (unchanged, every run, both phases).** 0 callbacks
+over the callback budget (`CONFIG_ROUNDIE_REP4_CALLBACK_BUDGET_US`) and 0
+dropped events (the E5b.2 gate's "0 przekroczeń, 0 zgubionych"), and the
+runner's existing `bench run` check (UNLOADED, no error, no allocation or
+operation left). Coalesced events are reported. One violation in any run fails the
+gate, whatever the statistics say.
+
+**Conditions.** Baseline: the last accepted image, rebuilt from its commit
+with the candidate's toolchain and production configuration. Candidate: the
+image under test. Both on the same board, without a debugger, the same
+`rep4_bench` ELF, the board otherwise idle (no soak, no other HIL client),
+the same power source; battery level, USB state and board temperature (if
+available) are recorded per boot. Both images sit in the two OTA slots and
+boots alternate between them (B, C, B, C, ...), so drift affects both alike.
+
+**Protocol (fixed before any candidate data).** 10 boots per image. After each
+boot: wait for the registry (`allowed` 1), then 30 s, then 4 runs of 20 s.
+Run 1 is the **cold start** sample; runs 2–4 are **steady state**, reduced to
+one value per boot (their median) because runs of one boot are not
+independent. Metrics: `callback_max_us`, `latency_max_us`,
+`latency_mean_us`. Units of analysis per image and phase: 10 values.
+
+**Decision per metric and phase.** Shift = Hodges–Lehmann estimate of
+candidate minus baseline, with its exact one-sided 95 % confidence bound
+(Mann–Whitney). Margin δ = 10 % of the baseline median of the same metric and
+phase.
+- PASS: the upper bound ≤ δ (no regression larger than δ, demonstrated).
+- FAIL: the lower bound > 0 and the estimate > δ (regression demonstrated).
+- otherwise INCONCLUSIVE: the gate is not met; one repeat of the whole
+  protocol is allowed, after which the result stands.
+
+The gate passes only if every metric passes in both phases and every
+absolute requirement holds. The single-run maxima and the full per-run table
+are reported, never used as the criterion.
+
+**How δ and n were fixed.** δ = 10 % is set a priori as the smallest dispatch
+cost change treated as practically relevant; it is not derived from the
+candidate results. The 2026-12-16 A/B (SD about 22–27 µs per run) was used
+only to check that 10 boots give the confidence bound enough resolution: for
+steady state the expected half-width is about 12 µs, for cold start about
+23 µs, both below δ (about 31 µs at 311). If a later baseline shows a larger
+spread, n grows; δ does not change without a user decision.
+
+**Not covered.** Per-callback distributions (P95–P99.9) need SystemView
+captures; this gate uses the runtime's counters only. The GUI benchmark keeps
+its own criterion.
+
 ## 11. E5b.2: audit of the event-driven architecture
 
 Status: IN PROGRESS, gate NO-GO (docs/roadmap.md "E5b.2", docs/progress.md
