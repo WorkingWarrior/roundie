@@ -17,6 +17,21 @@ static roundie_lock_t motion_lock = ROUNDIE_LOCK_INITIALIZER;
 static rep4_motion_t motion;
 static void (*demand_changed)(void);
 
+static void motion4_pause(bool paused);
+static void motion4_stopped(void);
+
+static void motion4_suspended(void)
+{
+    motion4_pause(true);
+}
+
+static void motion4_resumed(void)
+{
+    motion4_pause(false);
+}
+
+static const roundie_elf_service_ops_t motion4_ops = {motion4_stopped, motion4_suspended, motion4_resumed, NULL};
+
 void roundie_elf_motion4_configure(const roundie_elf_motion_config_t *config)
 {
     rep4_motion_t configured;
@@ -31,7 +46,7 @@ void roundie_elf_motion4_configure(const roundie_elf_motion_config_t *config)
     if ((configured.info.sensors & REP_MOTION_SENSOR_GYRO) != 0) {
         features |= REP_MOTION_F_GYRO;
     }
-    if (roundie_elf_service_add(REP_SVC_MOTION, 0, features, &roundie_elf_motion4_table)) {
+    if (roundie_elf_service_add(REP_SVC_MOTION, 0, features, &roundie_elf_motion4_table, &motion4_ops)) {
         motion = configured;
         demand_changed = config->demand_changed;
     }
@@ -70,13 +85,29 @@ void roundie_elf_motion4_update(const roundie_elf_motion_sample_t *sample)
     }
 }
 
-void roundie_elf_motion4_pause(bool paused)
+/* Executor: true after on_suspend, false before on_resume; the sensor stops
+ * while paused. The sampler is told either way, so it stops the sensor now
+ * rather than at the end of its current period (EABI-F D1). */
+static void motion4_pause(bool paused)
 {
     /* demand_changed notifies the sampler task: after the unlock, like every
      * FreeRTOS call. The sampler rereads the demand under motion_lock. */
     roundie_lock(&motion_lock);
     rep4_motion_pause(&motion, paused);
-    bool notify = !paused && motion.held && demand_changed != NULL;
+    bool notify = motion.held && demand_changed != NULL;
+    roundie_unlock(&motion_lock);
+    if (notify) {
+        demand_changed();
+    }
+}
+
+/* Executor, after the core closed the instance's handles: a held
+ * subscription is closed now, so the sampler rereads the demand (and
+ * releases it) at once instead of at its next period. */
+static void motion4_stopped(void)
+{
+    roundie_lock(&motion_lock);
+    bool notify = motion.held && demand_changed != NULL;
     roundie_unlock(&motion_lock);
     if (notify) {
         demand_changed();

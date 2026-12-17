@@ -299,7 +299,7 @@ Ideas **not to adopt**:
 | storage and DETACHED | Detached writes on system buffers | Quota scan per write, 9.3 ms per file (F8) | `io_worker` not woken by submit (P3); names without length (D6) | CONFORMANT / CORRECT |
 | power | Leases | GUI and worker poll the mailbox (P1, P2) | — | CONFORMANT / CORRECT (energy) |
 | display | describe/state/subscribe | — | — | CONFORMANT |
-| motion | Sampler blocks when unused | I²C polling at the period (INT unverified) | Lazy release after stop (D1) | COMPROMISE |
+| motion | Sampler blocks when unused | I²C polling at the period (INT unverified) | Lazy release after stop (D1; fixed for stop and suspend 2026-12-17, board validation pending) | COMPROMISE |
 | audio_out / audio_in | Sessions, arbiter, duplex | Measured write 42 µs, read 34 µs | Session code duplicated (T2); `audio_out.open` has no `flags` (D10) | CONFORMANT / debt |
 | GUI and LVGL | GUI task owns LVGL; no app callbacks from LVGL (`render.c`) | 100 Hz loop, also with the screen on and idle (P1) | — | CONFORMANT / CORRECT |
 | Desktop (`platform/linux`) | Runs the real runtime | — | Composition root duplicated (T4); spinlock vs. mutex hides long sections | CONFORMANT / COMPROMISE |
@@ -355,6 +355,18 @@ Every new service edits `manager.c` in two or three places, and the
 per-service order is implicit. **Fix:** a per-service ops struct passed to
 `roundie_elf_service_add` (`on_stop`, `on_suspend`, `on_resume`, `released`),
 iterated in one documented order.
+
+**Status (2026-12-17): IMPLEMENTED, host-tested; board validation PENDING.**
+`roundie_elf_service_ops_t` (`manager_private.h`) is passed to
+`roundie_elf_service_add`; the manager calls `on_stop`, `on_suspend` and
+`on_resume` of every service in the order the services were added, and
+`released` by service. The hard-coded calls, the static release table and
+`roundie_elf_op_register` (X4) are gone. Motion tells its sampler on stop and
+suspend, and the sampler's wait ends on that notification
+(`main/main.c`), so the sensor stops without waiting out its period. A
+subscription the application closes itself is still dropped at the next
+period (no close hook; unchanged). Tests: `test_elf` hook order and counts,
+motion notifications; mutations: 6/6 killed.
 
 **D2. One major per manifest declaration.** `service_get` refuses any major
 other than the declared one (`rep4_core.c:253`). An application therefore
@@ -466,7 +478,7 @@ All of these are small; none is a framework.
   bits (`REP_MOTION_F_ACCEL` vs `REP_MOTION_SENSOR_ACCEL`).
   `REP_SVC_F_DEPRECATED` has no use. This is mild; trim the duplicates.
 - **X4. Public test surface:** `roundie_elf_op_register` has no production
-  caller (`roundie_elf.h:129`).
+  caller (`roundie_elf.h:129`). **Removed** with D1 (2026-12-17).
 
 Considered and **not** complex: the `*4_state.c` files. They are pure,
 testable policy, not parallel state machines.
@@ -755,18 +767,29 @@ details are unassigned (§4.1) and **UNVERIFIABLE**.
 
 These come in addition to the open §17 F4–F8 items:
 
+Status of items 1–8 (EABI-F, 2026-12-17; host tests and mutation checks,
+board validation of the firmware changes PENDING):
+
 1. **D3:** one terminal-event rule written into §7.3/§8.2; unused kinds
-   reserved or produced.
+   reserved or produced. **DONE** (`f538a12`): COMPLETED + status + reason;
+   SERVICE_STATE, AVAILABLE, REVOKED, EXPIRED reserved.
 2. **D2:** a major range per manifest declaration, matched in `service_get`.
+   **DONE** (`5d7678a`).
 3. **D7:** decide optional descriptor callbacks; test NULL handling in
-   `descriptor4_valid`.
+   `descriptor4_valid`. **DONE** (`ec350fa`): start and on_event required.
 4. **D4:** decide suspend (trigger or "may stop instead"), recorded.
-5. **D8:** one service-ID width (16-bit) in §4.
+   **DECIDED** (user, 2026-12-10): suspend stays; its first real trigger is
+   still to be found (device-services §8.3).
+5. **D8:** one service-ID width (16-bit) in §4. **DONE** (`f538a12`).
 6. **D9:** pending policy values out of the headers (into
-   `describe()`/`limits`) or labelled informative.
+   `describe()`/`limits`) or labelled informative. **DONE** (`f538a12`):
+   chunk sizes in `describe()`, the rest labelled informative.
 7. **X1, X2:** stream FIFO and holds: remove, or record their first user.
+   **DECIDED** (user, 2026-12-10): kept until draw and input (E6) are
+   evaluated; removed before the freeze if still unused.
 8. **D1:** per-service ops at registration. This is not ABI, but it fixes the
    teardown and suspend order the freeze certifies, and motion's lazy release.
+   **IMPLEMENTED** (§8 D1 status).
 9. **D5 / §14.4:** at least one UI-path service (`draw` + `input`, or `ui`)
    running on the board before the freeze, so lent buffers, gesture records
    and the payload size are tested.

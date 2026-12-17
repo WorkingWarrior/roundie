@@ -589,6 +589,57 @@ static void abi4_release_hook(uint32_t token)
     abi4_released[token]++;
 }
 
+/* Lifecycle hooks of two test services (EABI-F D1): each call appends
+ * service << 8 | hook, hook 1 stop, 2 suspend, 3 resume. */
+#define ABI4_HOOK_SERVICE REP_SVC_NETWORK /* added after ABI4_TEST_SERVICE */
+static uint32_t abi4_hooks[16];
+static uint32_t abi4_hook_count;
+
+static void abi4_hook(uint32_t entry)
+{
+    if (abi4_hook_count < 16) { /* other tests only count */
+        abi4_hooks[abi4_hook_count] = entry;
+    }
+    abi4_hook_count++;
+}
+
+static void abi4_test_stop(void)
+{
+    abi4_hook(ABI4_TEST_SERVICE << 8 | 1U);
+}
+
+static void abi4_test_suspend(void)
+{
+    abi4_hook(ABI4_TEST_SERVICE << 8 | 2U);
+}
+
+static void abi4_test_resume(void)
+{
+    abi4_hook(ABI4_TEST_SERVICE << 8 | 3U);
+}
+
+static void abi4_second_stop(void)
+{
+    abi4_hook(ABI4_HOOK_SERVICE << 8 | 1U);
+}
+
+static void abi4_second_suspend(void)
+{
+    abi4_hook(ABI4_HOOK_SERVICE << 8 | 2U);
+}
+
+static void abi4_second_resume(void)
+{
+    abi4_hook(ABI4_HOOK_SERVICE << 8 | 3U);
+}
+
+static const roundie_elf_service_ops_t abi4_test_ops = {abi4_test_stop, abi4_test_suspend, abi4_test_resume,
+                                                        abi4_release_hook};
+static const roundie_elf_service_ops_t abi4_second_ops = {abi4_second_stop, abi4_second_suspend,
+                                                          abi4_second_resume, NULL};
+static const rep_table_header_t abi4_test_table = {ABI4_TEST_SERVICE, 1, 0, sizeof(rep_table_header_t), 0};
+static const rep_table_header_t abi4_second_table = {ABI4_HOOK_SERVICE, 1, 0, sizeof(rep_table_header_t), 0};
+
 
 /* Mode 6: an application of the storage service (section 12.12) that uses
  * only its table. storage_plan picks what on_start submits; completions are
@@ -3111,9 +3162,9 @@ static void *abi4_race_worker(void *argument)
 
 static void abi4_operation_tests(void)
 {
-    assert(roundie_elf_op_register(ABI4_TEST_SERVICE, abi4_release_hook));
-    assert(!roundie_elf_op_register(ABI4_TEST_SERVICE, abi4_release_hook));
-    assert(!roundie_elf_op_register(REP_SVC_HTTP, NULL));
+    /* ABI4_TEST_SERVICE's released hook came with roundie_elf_service_add
+     * (main); a second add of the service is refused. */
+    assert(!roundie_elf_service_add(ABI4_TEST_SERVICE, 0, 0, &abi4_test_table, &abi4_test_ops));
     /* Outside a callback of the instance, nothing is admitted. */
     rep_handle_t handle = 1;
     uint32_t token = 1;
@@ -3960,13 +4011,15 @@ static void abi4_motion_tests(void)
     /* Suspended: no demand, readings dropped; resume tells the sampler, and
      * the first new sample carries F_GAP. */
     uint32_t period = 0;
+    uint32_t calls = motion_demand_calls;
     control_step(ROUNDIE_ELF_SUSPEND);
+    assert(motion_demand_calls == calls + 1); /* the sensor stops now (D1) */
     assert(roundie_elf_motion4_demand(&period) == 0 && period == 0);
     sample = motion_sample(970, 4000);
     roundie_elf_motion4_update(&sample);
     power_drive();
     assert(motion_event_count == 2);
-    uint32_t calls = motion_demand_calls;
+    calls = motion_demand_calls;
     control_step(ROUNDIE_ELF_RESUME);
     assert(motion_demand_calls == calls + 1);
     assert(roundie_elf_motion4_demand(&period) == REP_MOTION_SENSOR_ACCEL && period == 20000);
@@ -3998,9 +4051,12 @@ static void abi4_motion_tests(void)
     assert(payload.flags == (REP_MOTION_ACCEL_VALID | REP_MOTION_GYRO_VALID) && payload.period_us == 50000);
     assert(payload.gyro_ddps[0] == 11 && payload.gyro_ddps[1] == -12 && payload.gyro_ddps[2] == 13);
 
-    /* Stop: on_stop sees it closed; the sensor is no longer wanted. */
+    /* Stop: on_stop sees it closed; the sensor is no longer wanted, and the
+     * sampler is told at once (D1). */
+    calls = motion_demand_calls;
     control_step(ROUNDIE_ELF_UNLOAD);
     assert(motion_latest_status == REP_ERR_UNAVAILABLE);
+    assert(motion_demand_calls == calls + 1);
     abi4_unloaded(generation);
     assert(roundie_elf_motion4_demand(&period) == 0 && period == 0);
     sample = motion_sample(920, 9000);
@@ -4282,7 +4338,7 @@ static void abi4_storage_tests(void)
     char directory[128];
     snprintf(directory, sizeof(directory), "%s/app-data/basic", root);
     char contents[REP_STORAGE_IO_MAX];
-    assert(!roundie_elf_op_register(REP_SVC_STORAGE, abi4_release_hook)); /* built in */
+    assert(!roundie_elf_service_add(REP_SVC_STORAGE, 0, 0, &abi4_test_table, &abi4_test_ops)); /* built in */
     /* The fixture declares USE(TIME 1.0); this copy declares USE(STORAGE 1.0). */
     unsigned char *declared = malloc(fixture_size);
     assert(declared != NULL);
@@ -4650,9 +4706,11 @@ static void abi4_runtime_tests(const char *path)
     abi4_image.descriptor.resume = NULL;
     abi4_image.descriptor.stop = NULL;
     abi4_image.descriptor.destroy = NULL;
+    abi4_hook_count = 0;
     abi4_load(12, fixture, fixture_size);
     generation = status.instance;
     assert(status.state == ROUNDIE_ELF_RUNNING && abi4_calls[0] == 0 && abi4_calls[1] == 1);
+    assert(abi4_hook_count == 0);
     control_step(ROUNDIE_ELF_SUSPEND);
     assert(status.state == ROUNDIE_ELF_SUSPENDED && abi4_calls[3] == 0);
     control_step(ROUNDIE_ELF_RESUME);
@@ -4660,6 +4718,13 @@ static void abi4_runtime_tests(const char *path)
     control_step(ROUNDIE_ELF_UNLOAD);
     assert(abi4_calls[5] == 0 && abi4_calls[6] == 0 && status.app_result == 0);
     abi4_unloaded(generation);
+    /* Service hooks (D1): every hook once per transition, in the order the
+     * services were added, also when the application has no callback. */
+    static const uint32_t hook_order[] = {
+        ABI4_TEST_SERVICE << 8 | 2U, ABI4_HOOK_SERVICE << 8 | 2U, ABI4_TEST_SERVICE << 8 | 3U,
+        ABI4_HOOK_SERVICE << 8 | 3U, ABI4_TEST_SERVICE << 8 | 1U, ABI4_HOOK_SERVICE << 8 | 1U,
+    };
+    assert(abi4_hook_count == 6 && memcmp(abi4_hooks, hook_order, sizeof(hook_order)) == 0);
     abi4_image.descriptor = full;
     static const unsigned char outside[4] = {0};
     for (unsigned i = 0; i < 4; i++) {
@@ -4729,6 +4794,8 @@ int main(int argc, char **argv)
     roundie_elf_motion4_configure(&motion); /* once only */
     roundie_elf_audio4_configure();
     roundie_elf_audio_in4_configure();
+    assert(roundie_elf_service_add(ABI4_TEST_SERVICE, 0, 0, &abi4_test_table, &abi4_test_ops));
+    assert(roundie_elf_service_add(ABI4_HOOK_SERVICE, 0, 0, &abi4_second_table, &abi4_second_ops));
     roundie_elf_set_worker_wake(count_worker_wake);
     assert(!roundie_elf_prepare()); /* Default denied: Safe Mode/pending boot. */
     roundie_elf_set_allowed(true);

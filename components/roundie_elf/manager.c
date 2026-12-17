@@ -797,29 +797,7 @@ static void core4_event_counters_rebase(void)
     core4_coalesced_base = core4.events.total_coalesced;
 }
 
-#define CORE4_OP_SERVICES 4U
-static struct {
-    uint16_t service;
-    void (*released)(uint32_t token);
-} op_services[CORE4_OP_SERVICES] = {
-    {REP_SVC_STORAGE, roundie_elf_storage4_released}, /* built in: before any executor runs */
-};
-
-/* Executor only, outside the lock: lets services free retired results. */
-static void core4_released(void)
-{
-    rep4_released_t released[REP4_OP_SLOTS];
-    roundie_lock(&lock);
-    uint32_t count = rep4_core_take_released(&core4, released, REP4_OP_SLOTS);
-    roundie_unlock(&lock);
-    for (uint32_t i = 0; i < count; i++) {
-        for (uint32_t j = 0; j < CORE4_OP_SERVICES; j++) {
-            if (op_services[j].released != NULL && op_services[j].service == released[i].service) {
-                op_services[j].released(released[i].token);
-            }
-        }
-    }
-}
+static void core4_released(void);
 static roundie_elf_manifest_t manifest4;
 static rep_descriptor_v4_t lifecycle4;
 static char firmware_version[32];
@@ -1299,24 +1277,6 @@ bool roundie_elf_op_running(uint32_t token)
     return running;
 }
 
-bool roundie_elf_op_register(uint16_t service, void (*released)(uint32_t token))
-{
-    if (released == NULL) {
-        return false;
-    }
-    for (uint32_t i = 0; i < CORE4_OP_SERVICES; i++) {
-        if (op_services[i].released == NULL) {
-            op_services[i].service = service;
-            op_services[i].released = released;
-            return true;
-        }
-        if (op_services[i].service == service) {
-            return false;
-        }
-    }
-    return false;
-}
-
 bool roundie_elf_hold_acquire(uint32_t instance)
 {
     roundie_lock(&lock);
@@ -1363,9 +1323,59 @@ static rep4_service_t services4[SERVICES4_MAX] = {
     {REP_SVC_CORE, 1, 0, REP_SVC_PRESENT, 0, 0, 0, {0, 0}, &core_v1},
     {REP_SVC_STORAGE, 1, 0, REP_SVC_PRESENT, 0, 0, 0, {0, 0}, &roundie_elf_storage4_table},
 };
+static const roundie_elf_service_ops_t storage4_ops = {NULL, NULL, NULL, roundie_elf_storage4_released};
+/* services4_ops[i] belongs to services4[i]; written only before core4_ready. */
+static const roundie_elf_service_ops_t *services4_ops[SERVICES4_MAX] = {NULL, &storage4_ops};
 static uint32_t services4_count = SERVICES4_FIXED;
 
-bool roundie_elf_service_add(uint16_t service, uint16_t minor, uint32_t features, const void *table)
+typedef enum {
+    SERVICE_HOOK_STOP,
+    SERVICE_HOOK_SUSPEND,
+    SERVICE_HOOK_RESUME,
+} service_hook_t;
+
+/* Executor only, outside the lock: one lifecycle hook of every service, in
+ * the order the services were added (manager_private.h). */
+static void services4_hook(service_hook_t hook)
+{
+    for (uint32_t i = 0; i < services4_count; i++) {
+        const roundie_elf_service_ops_t *ops = services4_ops[i];
+        if (ops == NULL) {
+            continue;
+        }
+        void (*call)(void) = NULL;
+        if (hook == SERVICE_HOOK_STOP) {
+            call = ops->on_stop;
+        } else if (hook == SERVICE_HOOK_SUSPEND) {
+            call = ops->on_suspend;
+        } else {
+            call = ops->on_resume;
+        }
+        if (call != NULL) {
+            call();
+        }
+    }
+}
+
+/* Executor only, outside the lock: lets services free retired results. */
+static void core4_released(void)
+{
+    rep4_released_t released[REP4_OP_SLOTS];
+    roundie_lock(&lock);
+    uint32_t count = rep4_core_take_released(&core4, released, REP4_OP_SLOTS);
+    roundie_unlock(&lock);
+    for (uint32_t i = 0; i < count; i++) {
+        for (uint32_t j = 0; j < services4_count; j++) {
+            const roundie_elf_service_ops_t *ops = services4_ops[j];
+            if (services4[j].service == released[i].service && ops != NULL && ops->released != NULL) {
+                ops->released(released[i].token);
+            }
+        }
+    }
+}
+
+bool roundie_elf_service_add(uint16_t service, uint16_t minor, uint32_t features, const void *table,
+                             const roundie_elf_service_ops_t *ops)
 {
     if (table == NULL || core4_ready || services4_count >= SERVICES4_MAX) {
         return false;
@@ -1377,14 +1387,15 @@ bool roundie_elf_service_add(uint16_t service, uint16_t minor, uint32_t features
     }
     services4[services4_count] = (rep4_service_t){service, 1, minor, REP_SVC_PRESENT, 0, 0, 0,
                                                   {features, 0}, table};
+    services4_ops[services4_count] = ops;
     services4_count++;
     return true;
 }
 
 bool roundie_elf_service_add_permitted(uint16_t service, uint16_t minor, uint32_t features, uint32_t permission,
-                                       const void *table)
+                                       const void *table, const roundie_elf_service_ops_t *ops)
 {
-    if (!roundie_elf_service_add(service, minor, features, table)) {
+    if (!roundie_elf_service_add(service, minor, features, table, ops)) {
         return false;
     }
     services4[services4_count - 1U].permission = permission;
@@ -1638,9 +1649,7 @@ static bool stop_lifecycle(void)
             uint32_t closed = rep4_core_stop(&core4);
             roundie_unlock(&lock);
             status.resources_reclaimed += closed;
-            roundie_elf_power4_end(REP_POWER_LEASE_STOPPED);
-            roundie_elf_audio4_end(REP_AUDIO_OUT_END_STOPPED);
-            roundie_elf_audio_in4_end(REP_AUDIO_IN_END_STOPPED);
+            services4_hook(SERVICE_HOOK_STOP);
             core4_released();
         }
         if (ui_owned) {
@@ -2089,11 +2098,9 @@ uint32_t roundie_elf_step(int64_t now_us)
         /* Already queued ordinary work is canceled, never replayed on resume. */
         clear_events();
         if (status.abi_version == REP4_ABI) {
-            /* Leases end (section 11.2): their completions wait like any. */
-            roundie_elf_power4_end(REP_POWER_LEASE_SUSPENDED);
-            roundie_elf_audio4_end(REP_AUDIO_OUT_END_SUSPENDED);
-            roundie_elf_audio_in4_end(REP_AUDIO_IN_END_SUSPENDED);
-            roundie_elf_motion4_pause(true);
+            /* Leases and sessions end, sensors pause (section 11.2): their
+             * completions wait like any. */
+            services4_hook(SERVICE_HOOK_SUSPEND);
             /* Stream events are dropped; completions and state are held. */
             roundie_lock(&lock);
             rep4_core_suspend(&core4);
@@ -2110,7 +2117,7 @@ uint32_t roundie_elf_step(int64_t now_us)
             roundie_lock(&lock);
             rep4_core_resume(&core4, now_us);
             roundie_unlock(&lock);
-            roundie_elf_motion4_pause(false);
+            services4_hook(SERVICE_HOOK_RESUME);
             result = invoke4(lifecycle4.resume);
         } else {
             result = invoke(lifecycle.resume);

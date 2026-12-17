@@ -20,7 +20,7 @@ void roundie_elf_display4_configure(const roundie_elf_display_config_t *config)
     if (config->brightness) {
         features |= REP_DISPLAY_F_BRIGHTNESS;
     }
-    if (roundie_elf_service_add(REP_SVC_DISPLAY, 0, features, &roundie_elf_display4_table)) {
+    if (roundie_elf_service_add(REP_SVC_DISPLAY, 0, features, &roundie_elf_display4_table, NULL)) {
         display_info = info;
     }
 }

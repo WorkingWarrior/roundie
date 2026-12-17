@@ -51,6 +51,20 @@ static void client_ended(uint32_t context, uint32_t reason, uint32_t underruns);
 
 static const roundie_audio_client_t client = {client_phase, client_alive, client_ended};
 
+static void audio4_end(uint16_t reason);
+
+static void audio4_stopped(void)
+{
+    audio4_end(REP_AUDIO_OUT_END_STOPPED);
+}
+
+static void audio4_suspended(void)
+{
+    audio4_end(REP_AUDIO_OUT_END_SUSPENDED);
+}
+
+static const roundie_elf_service_ops_t audio4_ops = {audio4_stopped, audio4_suspended, NULL, NULL};
+
 void roundie_elf_audio4_configure(void)
 {
     rep_audio_out_info_t configured;
@@ -61,7 +75,7 @@ void roundie_elf_audio4_configure(void)
     configured.prebuffer_ms = ROUNDIE_AUDIO_PREBUFFER_MS;
     configured.buffer_bytes = ROUNDIE_AUDIO_RING_BYTES;
     configured.chunk_frames = REP_AUDIO_OUT_CHUNK_FRAMES;
-    if (roundie_elf_service_add(REP_SVC_AUDIO_OUT, 0, REP_AUDIO_OUT_F_PCM16, &roundie_elf_audio4_table)) {
+    if (roundie_elf_service_add(REP_SVC_AUDIO_OUT, 0, REP_AUDIO_OUT_F_PCM16, &roundie_elf_audio4_table, &audio4_ops)) {
         info = configured;
     }
 }
@@ -121,7 +135,9 @@ static void client_ended(uint32_t context, uint32_t reason, uint32_t underruns)
     }
 }
 
-void roundie_elf_audio4_end(uint16_t reason)
+/* Executor, outside the runtime lock: the instance's session ends; does not
+ * wait. */
+static void audio4_end(uint16_t reason)
 {
     roundie_lock(&audio_lock);
     roundie_audio_stream_t stream = session.stream;
@@ -334,10 +350,5 @@ const rep_audio_out_service_v1_t roundie_elf_audio4_table = {
 #else
 void roundie_elf_audio4_configure(void)
 {
-}
-
-void roundie_elf_audio4_end(uint16_t reason)
-{
-    (void)reason;
 }
 #endif

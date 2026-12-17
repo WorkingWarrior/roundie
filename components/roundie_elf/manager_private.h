@@ -40,7 +40,7 @@ void roundie_elf_worker_wake(void);
 #define CONFIG_ROUNDIE_REP4_STORAGE_FILES 16
 #endif
 extern const rep_storage_service_v1_t roundie_elf_storage4_table;
-void roundie_elf_storage4_released(uint32_t token); /* the release hook */
+void roundie_elf_storage4_released(uint32_t token); /* its released hook */
 /* Timing of the slowest storage job (submission to completion) since the
  * last call, which resets it. Measurement only; read after the session's
  * jobs have finished (the worker writes it without a lock). */
@@ -57,38 +57,55 @@ void roundie_elf_storage4_slowest(roundie_elf_storage4_timing_t *out);
 #include "roundie_elf_power.h"
 #include "rep/rep4_power.h"
 extern const rep_power_service_v1_t roundie_elf_power4_table;
-/* Manager to power4: an ABI 4 instance begins; its leases end (suspend:
- * REP_POWER_LEASE_SUSPENDED, after on_suspend; stop: _STOPPED, after the
- * core closed its handles). Called outside the runtime lock. */
+/* Manager to power4: an ABI 4 instance begins. Called outside the runtime
+ * lock. Its leases end in the service's on_stop and on_suspend hooks. */
 void roundie_elf_power4_begin(uint32_t instance);
-void roundie_elf_power4_end(uint16_t reason);
 /* ABI 4 display service v1 (display4.c). */
 #include "rep/rep4_display.h"
 extern const rep_display_service_v1_t roundie_elf_display4_table;
-/* ABI 4 motion service v1 (motion4.c). pause: true after on_suspend,
- * false before on_resume; the sensor stops while paused. */
+/* ABI 4 motion service v1 (motion4.c). The sensor stops while the instance
+ * is suspended (its on_suspend and on_resume hooks). */
 #include "rep/rep4_motion.h"
 extern const rep_motion_service_v1_t roundie_elf_motion4_table;
-void roundie_elf_motion4_pause(bool paused);
-/* ABI 4 audio_out service v1 (audio4.c). end: the session of the instance
- * ends with REP_AUDIO_OUT_END_SUSPENDED (after on_suspend) or _STOPPED (after
- * the core closed its handles). Outside the runtime lock; does not wait. */
+/* ABI 4 audio_out service v1 (audio4.c). Its hooks end the instance's
+ * session (REP_AUDIO_OUT_END_STOPPED, _SUSPENDED) without waiting. */
 #include "rep/rep4_audio_out.h"
 extern const rep_audio_out_service_v1_t roundie_elf_audio4_table;
-void roundie_elf_audio4_end(uint16_t reason);
-/* ABI 4 audio_in service v1 (audio_in4.c). end: as roundie_elf_audio4_end,
- * with REP_AUDIO_IN_END_*. */
+/* ABI 4 audio_in service v1 (audio_in4.c). As audio_out, with
+ * REP_AUDIO_IN_END_*. */
 #include "rep/rep4_audio_in.h"
 extern const rep_audio_in_service_v1_t roundie_elf_audio_in4_table;
-void roundie_elf_audio_in4_end(uint16_t reason);
+/* Lifecycle hooks of an ABI 4 service (EABI-F D1). Any may be NULL. The
+ * manager calls them on the executor, outside the runtime lock, service by
+ * service in the order the services were added (storage first, then the
+ * order of the boot configuration), the same order for every hook:
+ *   on_stop     the instance stops: after the core closed its handles, before
+ *               the application's stop callback; sessions and leases end
+ *               with the service's STOPPED reason;
+ *   on_suspend  after the application's suspend callback and the cleared
+ *               queue, before the core holds completions; sessions and
+ *               leases end with the service's SUSPENDED reason;
+ *   on_resume   after the core resumed, before the application's resume
+ *               callback;
+ *   released    a finished operation of this service is freed (its result
+ *               may be dropped); the token is the operation's.
+ * None may wait for the application or call back into it. */
+typedef struct {
+    void (*on_stop)(void);
+    void (*on_suspend)(void);
+    void (*on_resume)(void);
+    void (*released)(uint32_t token);
+} roundie_elf_service_ops_t;
 /* Once at boot, before any application: a configured service (power,
- * display) joins the contracts this firmware offers. False when the table is
- * full, the service is already there, or an application has run. */
-bool roundie_elf_service_add(uint16_t service, uint16_t minor, uint32_t features, const void *table);
+ * display) joins the contracts this firmware offers, with its hooks (ops
+ * may be NULL; it must outlive the firmware). False when the table is full,
+ * the service is already there, or an application has run. */
+bool roundie_elf_service_add(uint16_t service, uint16_t minor, uint32_t features, const void *table,
+                             const roundie_elf_service_ops_t *ops);
 /* The same for a service the application may use only with `permission`
  * (REP_PERMISSION_*, section 7.2): service_get returns REP_ERR_DENIED without it. */
 bool roundie_elf_service_add_permitted(uint16_t service, uint16_t minor, uint32_t features, uint32_t permission,
-                                       const void *table);
+                                       const void *table, const roundie_elf_service_ops_t *ops);
 /* An operation still RUNNING: begun and neither finished, cancelled nor
  * detached (its handle closed or the instance stopped). Any task. */
 bool roundie_elf_op_running(uint32_t token);

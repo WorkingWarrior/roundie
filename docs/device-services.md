@@ -733,7 +733,11 @@ without effect.
    written); detach subscriptions; end leases; clear the event FIFO; retire
    READY completions.
 4. Request cancellation of sessions and operations; hardware paths stop feeding
-   application-visible buffers.
+   application-visible buffers. Steps 3–4 for each service run in its
+   `on_stop` hook, service by service in the order the services were added
+   at boot; `on_suspend` and `on_resume` follow the same order (EABI-F D1,
+   `roundie_elf_service_ops_t` in `manager_private.h`; IMPLEMENTED
+   2026-12-17).
 5. Call `on_stop` (bounded by the callback budget). Releases return `REP_OK`;
    storage writes may be submitted (§8.3).
 6. Wait up to `T_ack` for session and GUI acknowledgements. Operations do not

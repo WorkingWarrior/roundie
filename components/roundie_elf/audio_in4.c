@@ -49,6 +49,20 @@ static void client_ended(uint32_t context, uint32_t reason, uint32_t overruns, u
 
 static const roundie_audio_capture_client_t client = {client_alive, client_chunk, client_ended};
 
+static void audio_in4_end(uint16_t reason);
+
+static void audio_in4_stopped(void)
+{
+    audio_in4_end(REP_AUDIO_IN_END_STOPPED);
+}
+
+static void audio_in4_suspended(void)
+{
+    audio_in4_end(REP_AUDIO_IN_END_SUSPENDED);
+}
+
+static const roundie_elf_service_ops_t audio_in4_ops = {audio_in4_stopped, audio_in4_suspended, NULL, NULL};
+
 void roundie_elf_audio_in4_configure(void)
 {
     roundie_audio_status_t status;
@@ -67,7 +81,7 @@ void roundie_elf_audio_in4_configure(void)
     configured.warmup_ms = ROUNDIE_AUDIO_CAPTURE_WARMUP_MS;
     configured.chunk_frames = REP_AUDIO_IN_CHUNK_FRAMES;
     if (roundie_elf_service_add_permitted(REP_SVC_AUDIO_IN, 0, REP_AUDIO_IN_F_PCM16 | REP_AUDIO_IN_F_DUPLEX,
-                                          REP_PERMISSION_MIC, &roundie_elf_audio_in4_table)) {
+                                          REP_PERMISSION_MIC, &roundie_elf_audio_in4_table, &audio_in4_ops)) {
         info = configured;
     }
 }
@@ -141,7 +155,8 @@ static void client_ended(uint32_t context, uint32_t reason, uint32_t overruns, u
     }
 }
 
-void roundie_elf_audio_in4_end(uint16_t reason)
+/* Executor, outside the runtime lock: as audio4_end. */
+static void audio_in4_end(uint16_t reason)
 {
     roundie_lock(&input_lock);
     roundie_audio_capture_t capture = session.capture;
@@ -327,10 +342,5 @@ const rep_audio_in_service_v1_t roundie_elf_audio_in4_table = {
 #else
 void roundie_elf_audio_in4_configure(void)
 {
-}
-
-void roundie_elf_audio_in4_end(uint16_t reason)
-{
-    (void)reason;
 }
 #endif

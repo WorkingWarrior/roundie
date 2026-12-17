@@ -347,9 +347,22 @@ static void motion_sampler(void *argument)
             continue;
         }
         TickType_t ticks = pdMS_TO_TICKS(sampler.run_period_us / 1000U);
-        if (xTaskDelayUntil(&wake, ticks > 0 ? ticks : 1) == pdFALSE) {
+        if (ticks == 0) {
+            ticks = 1;
+        }
+        TickType_t elapsed = xTaskGetTickCount() - wake;
+        if (elapsed >= ticks) {
             /* Behind schedule (a slow read): restart the period instead of
              * reading back to back to catch up. */
+            wake = xTaskGetTickCount();
+            continue;
+        }
+        wake += ticks;
+        /* A demand change (its notification: the instance stopped or was
+         * suspended, EABI-F D1) ends the wait early, so the sensor stops now
+         * rather than after the period. The period restarts from the
+         * notification. */
+        if (ulTaskNotifyTake(pdTRUE, ticks - elapsed) > 0) {
             wake = xTaskGetTickCount();
         }
     }

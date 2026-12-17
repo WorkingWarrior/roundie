@@ -25,9 +25,23 @@ void roundie_elf_power4_set_gui_wake(void (*wake)(void))
     atomic_store(&gui_wake, wake);
 }
 
+static void power4_end(uint16_t reason);
+
+static void power4_stopped(void)
+{
+    power4_end(REP_POWER_LEASE_STOPPED);
+}
+
+static void power4_suspended(void)
+{
+    power4_end(REP_POWER_LEASE_SUSPENDED);
+}
+
+static const roundie_elf_service_ops_t power4_ops = {power4_stopped, power4_suspended, NULL, NULL};
+
 void roundie_elf_power4_configure(uint32_t features)
 {
-    if (features != 0 && roundie_elf_service_add(REP_SVC_POWER, 1, features, &roundie_elf_power4_table)) {
+    if (features != 0 && roundie_elf_service_add(REP_SVC_POWER, 1, features, &roundie_elf_power4_table, &power4_ops)) {
         power_features = features;
     }
 }
@@ -82,7 +96,8 @@ void roundie_elf_power4_begin(uint32_t instance)
     roundie_unlock(&power_lock);
 }
 
-void roundie_elf_power4_end(uint16_t reason)
+/* Executor, outside the runtime lock: the instance's leases end. */
+static void power4_end(uint16_t reason)
 {
     rep4_lease_end_t ends[REP4_LEASE_KINDS];
     int32_t status = reason == REP_POWER_LEASE_STOPPED ? REP_ERR_STOPPING : REP_ERR_UNAVAILABLE;

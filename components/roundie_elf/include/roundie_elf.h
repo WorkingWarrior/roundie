@@ -124,9 +124,6 @@ int32_t roundie_elf_op_begin(uint32_t token, bool *detached);
 bool roundie_elf_op_should_stop(uint32_t token);
 int32_t roundie_elf_op_finish(uint32_t token, int32_t result, uint32_t revision, const void *payload,
                               uint32_t length);
-/* At most one per service, before the first submit; called on the executor,
- * outside the runtime lock, when a finished operation is freed. */
-bool roundie_elf_op_register(uint16_t service, void (*released)(uint32_t token));
 
 /* Section 10.1 for a service function: true when instance is the ABI 4
  * instance in its callback and [pointer, pointer + bytes) is memory it lent
