@@ -47,7 +47,7 @@ FIELDS = [
     "core.size", "core.service_info", "core.handle_status",
     "descriptor.size", "descriptor.on_event", "descriptor.destroy",
     "handle_status.size", "handle_status.final_status",
-    "service_decl.size", "service_decl.features",
+    "service_decl.size", "service_decl.features", "service_decl.major_max",
     "manifest_header.size", "manifest_header.count",
     "manifest.size", "manifest.services", "timer_event.size",
     "storage_completion.size", "storage_completion.file_size",
@@ -91,7 +91,7 @@ EXPECTED_DATA = {
     "system_info.size": 64, "system_info.firmware_version": 16, "system_info.locale": 48,
     "context.size": 16, "table_header.size": 16,
     "handle_status.size": 16, "handle_status.final_status": 8,
-    "service_decl.size": 16, "service_decl.features": 8,
+    "service_decl.size": 16, "service_decl.features": 8, "service_decl.major_max": 3,
     "manifest_header.size": 32, "manifest_header.count": 16,
     "manifest.size": 64, "manifest.services": 32, "timer_event.size": 8,
     "storage_completion.size": 8, "storage_completion.file_size": 4,
@@ -315,8 +315,8 @@ def manifest_matrix(workdir):
         problems = []
         if len(data) != 64 or words[1] != 4 or words[2] != 64 or words[4] != 2:
             problems.append("header %r, %d bytes" % (words, len(data)))
-        elif struct.unpack("<4H2I", data[32:48]) != (0x0001, 1, 2, 1, 0x11, 0x22):
-            problems.append("first declaration %r" % (struct.unpack("<4H2I", data[32:48]),))
+        elif struct.unpack("<HBBHH2I", data[32:48]) != (0x0001, 1, 1, 2, 1, 0x11, 0x22):
+            problems.append("first declaration %r" % (struct.unpack("<HBBHH2I", data[32:48]),))
         if reference is None:
             reference = data
         elif data != reference:

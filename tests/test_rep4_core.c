@@ -48,11 +48,17 @@ static void boot(void)
     rep4_core_init(&core, services, sizeof(services) / sizeof(services[0]), seeds, &limits);
 }
 
-static rep4_service_decl_t declaration(uint16_t service, uint16_t major, uint16_t min_minor, uint16_t flags,
+static rep4_service_decl_t range(uint16_t service, uint8_t major_min, uint8_t major_max, uint16_t min_minor,
+                                 uint16_t flags, uint32_t features)
+{
+    rep4_service_decl_t result = {service, major_min, major_max, min_minor, flags, {features, 0}};
+    return result;
+}
+
+static rep4_service_decl_t declaration(uint16_t service, uint8_t major, uint16_t min_minor, uint16_t flags,
                                        uint32_t features)
 {
-    rep4_service_decl_t result = {service, major, min_minor, flags, {features, 0}};
-    return result;
+    return range(service, major, major, min_minor, flags, features);
 }
 
 static roundie_elf_manifest_t manifest_with(uint32_t permissions, uint32_t count, const rep4_service_decl_t *decls)
@@ -110,6 +116,27 @@ static void test_manifest_check(void)
         declaration(REP_SVC_DRAW, 1, 0, 0, 0), declaration(REP_SVC_MOTION, 1, 0, REP4_DECL_REQUIRED, 0)};
     manifest = manifest_with(0, 3, tolerated);
     assert(rep4_core_check_manifest(&core, &manifest, &failed) == REP_OK);
+
+    /* Major ranges (D2): any offered major of the range launches. min_minor
+     * and features bind major_min only; a newer major is taken at minor 0. */
+    const rep4_service_decl_t newer_major[] = {declaration(REP_SVC_CORE, 1, 0, REP4_DECL_REQUIRED, 0),
+        range(REP_SVC_DISPLAY, 1, 2, 5, REP4_DECL_REQUIRED, 0x1),
+        range(REP_SVC_STORAGE, 1, 2, 9, REP4_DECL_REQUIRED, 0x1)};
+    manifest = manifest_with(0, 3, newer_major);
+    assert(rep4_core_check_manifest(&core, &manifest, &failed) == REP_OK);
+    /* Offered majors only outside the range (below, above): refused. */
+    const rep4_service_decl_t above[] = {declaration(REP_SVC_CORE, 1, 0, REP4_DECL_REQUIRED, 0),
+        range(REP_SVC_DISPLAY, 3, 4, 0, REP4_DECL_REQUIRED, 0)};
+    manifest = manifest_with(0, 2, above);
+    assert(rep4_core_check_manifest(&core, &manifest, &failed) == REP_ERR_UNSUPPORTED && failed == REP_SVC_DISPLAY);
+    const rep4_service_decl_t below[] = {declaration(REP_SVC_CORE, 1, 0, REP4_DECL_REQUIRED, 0),
+        range(REP_SVC_STORAGE, 1, 1, 9, REP4_DECL_REQUIRED, 0)};
+    manifest = manifest_with(0, 2, below);
+    assert(rep4_core_check_manifest(&core, &manifest, &failed) == REP_ERR_UNSUPPORTED && failed == REP_SVC_STORAGE);
+    const rep4_service_decl_t mic_range[] = {declaration(REP_SVC_CORE, 1, 0, REP4_DECL_REQUIRED, 0),
+        range(REP_SVC_AUDIO_IN, 1, 3, 0, REP4_DECL_REQUIRED, 0)};
+    manifest = manifest_with(0, 2, mic_range);
+    assert(rep4_core_check_manifest(&core, &manifest, &failed) == REP_ERR_DENIED && failed == REP_SVC_AUDIO_IN);
 }
 
 static void test_service_get(void)
@@ -151,6 +178,19 @@ static void test_service_get(void)
     rep_service_info_t info;
     rep4_core_service_info(&core, REP_SVC_STORAGE, &info);
     assert(info.major_min == 1 && info.major_max == 2 && info.minor_of_max == 0);
+    /* A range grants each of its majors and nothing outside it. */
+    const rep4_service_decl_t storage_both[] = {declaration(REP_SVC_CORE, 1, 0, REP4_DECL_REQUIRED, 0),
+        range(REP_SVC_STORAGE, 1, 2, 0, 0, 0)};
+    manifest = manifest_with(0, 2, storage_both);
+    rep4_core_begin(&core, 5, &manifest);
+    assert(get(REP_SVC_STORAGE, 1, 4, &table) == REP_OK && table == &storage_v1_table);
+    assert(get(REP_SVC_STORAGE, 2, 0, &table) == REP_OK && table == &storage_v2_table);
+    const rep4_service_decl_t storage_v2[] = {declaration(REP_SVC_CORE, 1, 0, REP4_DECL_REQUIRED, 0),
+        range(REP_SVC_STORAGE, 2, 2, 0, 0, 0)};
+    manifest = manifest_with(0, 2, storage_v2);
+    rep4_core_begin(&core, 6, &manifest);
+    assert(get(REP_SVC_STORAGE, 1, 0, &table) == REP_ERR_DENIED && table == NULL);
+    assert(get(REP_SVC_STORAGE, 2, 0, &table) == REP_OK && table == &storage_v2_table);
 }
 
 static void test_service_info_and_limits(void)

@@ -22,9 +22,9 @@ static manifest_buffer_t valid(void)
     manifest.header.permissions = REP_PERMISSION_MIC;
     manifest.header.count = 3;
     manifest.header.struct_size = sizeof(rep4_manifest_header_t) + 3 * sizeof(rep4_service_decl_t);
-    manifest.services[0] = (rep4_service_decl_t){REP_SVC_CORE, 1, 0, REP4_DECL_REQUIRED, {0, 0}};
-    manifest.services[1] = (rep4_service_decl_t){REP_SVC_AUDIO_OUT, 1, 2, REP4_DECL_REQUIRED, {0x5, 0}};
-    manifest.services[2] = (rep4_service_decl_t){REP_SVC_AUDIO_IN, 1, 0, 0, {0, 0}};
+    manifest.services[0] = (rep4_service_decl_t){REP_SVC_CORE, 1, 1, 0, REP4_DECL_REQUIRED, {0, 0}};
+    manifest.services[1] = (rep4_service_decl_t){REP_SVC_AUDIO_OUT, 1, 3, 2, REP4_DECL_REQUIRED, {0x5, 0}};
+    manifest.services[2] = (rep4_service_decl_t){REP_SVC_AUDIO_IN, 1, 1, 0, 0, {0, 0}};
     return manifest;
 }
 
@@ -74,6 +74,7 @@ static void test_manifest(void)
     assert(roundie_elf_manifest_parse(&manifest, size_of(&manifest), &parsed, error));
     assert(parsed.count == 3 && parsed.permissions == REP_PERMISSION_MIC);
     assert(parsed.services[1].service == REP_SVC_AUDIO_OUT && parsed.services[1].min_minor == 2 &&
+           parsed.services[1].major_min == 1 && parsed.services[1].major_max == 3 &&
            parsed.services[1].features[0] == 0x5);
     assert(parsed.services[2].flags == 0);
 
@@ -121,8 +122,18 @@ static void test_manifest(void)
     manifest.services[2].service = 0;
     expect("service-0", &manifest, size_of(&manifest), "manifest-declaration");
     manifest = valid();
-    manifest.services[1].major = 0;
+    manifest.services[1].major_min = 0;
     expect("major-0", &manifest, size_of(&manifest), "manifest-declaration");
+    manifest = valid();
+    manifest.services[1].major_max = 0;
+    expect("major-max-0", &manifest, size_of(&manifest), "manifest-declaration");
+    /* An empty range (max below min) is refused; a one-major range is fine. */
+    manifest = valid();
+    manifest.services[1].major_min = 4;
+    expect("range-empty", &manifest, size_of(&manifest), "manifest-declaration");
+    manifest = valid();
+    manifest.services[1].major_min = 3;
+    expect("range-one", &manifest, size_of(&manifest), "OK");
     manifest = valid();
     manifest.services[1].flags = 0x2;
     expect("unknown-flag", &manifest, size_of(&manifest), "manifest-declaration-flags");
@@ -157,7 +168,7 @@ static void test_manifest(void)
     manifest.header.struct_size = (uint32_t)(sizeof(rep4_manifest_header_t) +
                                              REP4_MANIFEST_MAX_SERVICES * sizeof(rep4_service_decl_t));
     for (uint16_t i = 0; i < REP4_MANIFEST_MAX_SERVICES; i++) {
-        manifest.services[i] = (rep4_service_decl_t){(uint16_t)(i + 1), 1, 0, 0, {0, 0}};
+        manifest.services[i] = (rep4_service_decl_t){(uint16_t)(i + 1), 1, 1, 0, 0, {0, 0}};
     }
     manifest.services[0].flags = REP4_DECL_REQUIRED;
     expect("count-32", &manifest, size_of(&manifest), "OK");

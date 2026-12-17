@@ -126,7 +126,8 @@ bool roundie_elf_manifest_parse(const void *input, size_t size, roundie_elf_mani
     for (uint32_t i = 0; i < header.count; i++) {
         rep4_service_decl_t declaration;
         memcpy(&declaration, bytes + sizeof(header) + i * sizeof(declaration), sizeof(declaration));
-        CHECK(declaration.service != 0 && declaration.major != 0, "manifest-declaration");
+        CHECK(declaration.service != 0 && declaration.major_min != 0 &&
+              declaration.major_max >= declaration.major_min, "manifest-declaration");
         CHECK((declaration.flags & ~REP4_DECL_REQUIRED) == 0, "manifest-declaration-flags");
         /* Feature bits are a requirement; optional use declares none. */
         if ((declaration.flags & REP4_DECL_REQUIRED) == 0) {

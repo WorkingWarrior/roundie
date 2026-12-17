@@ -54,6 +54,7 @@ __attribute__((used, section(".rep_layout"))) const uint32_t rep4_layout[] = {
     FIELD(rep_handle_status_t, final_status),
     (uint32_t)sizeof(rep4_service_decl_t),
     FIELD(rep4_service_decl_t, features),
+    FIELD(rep4_service_decl_t, major_max),
     (uint32_t)sizeof(rep4_manifest_header_t),
     FIELD(rep4_manifest_header_t, count),
     (uint32_t)sizeof(rep4_probe_manifest),

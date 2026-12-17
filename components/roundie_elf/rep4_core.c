@@ -29,6 +29,21 @@ static const rep4_service_decl_t *find_declaration(const roundie_elf_manifest_t 
     return NULL;
 }
 
+/* True when the firmware's `entry` meets the declaration (rep4.h): major_min
+ * at min_minor with the required features, or any newer major of the range. */
+static bool meets(const rep4_service_t *entry, const rep4_service_decl_t *declaration)
+{
+    if (entry->major < declaration->major_min || entry->major > declaration->major_max) {
+        return false;
+    }
+    if (entry->major > declaration->major_min) {
+        return true;
+    }
+    return entry->minor >= declaration->min_minor &&
+        (declaration->features[0] & ~entry->features[0]) == 0 &&
+        (declaration->features[1] & ~entry->features[1]) == 0;
+}
+
 static bool permitted(const rep4_service_t *entry, const roundie_elf_manifest_t *manifest)
 {
     return (entry->permission & ~manifest->permissions) == 0;
@@ -172,13 +187,24 @@ int32_t rep4_check_services(const rep4_service_t *services, uint32_t service_cou
             continue;
         }
         *service = declaration->service;
-        const rep4_service_t *entry = find_in(services, service_count, declaration->service, declaration->major);
-        if (entry == NULL || entry->minor < declaration->min_minor ||
-            (declaration->features[0] & ~entry->features[0]) != 0 ||
-            (declaration->features[1] & ~entry->features[1]) != 0) {
+        /* Any offered major of the range will do; permission is checked on
+         * the ones that meet the declaration. */
+        bool supported = false;
+        bool allowed = false;
+        for (uint32_t j = 0; j < service_count; j++) {
+            const rep4_service_t *entry = &services[j];
+            if (entry->service != declaration->service || !meets(entry, declaration)) {
+                continue;
+            }
+            supported = true;
+            if (permitted(entry, manifest)) {
+                allowed = true;
+            }
+        }
+        if (!supported) {
             return REP_ERR_UNSUPPORTED;
         }
-        if (!permitted(entry, manifest)) {
+        if (!allowed) {
             return REP_ERR_DENIED;
         }
     }
@@ -250,7 +276,8 @@ int32_t rep4_core_service_get(const rep4_core_t *core, uint32_t service, uint32_
         return REP_ERR_UNSUPPORTED;
     }
     const rep4_service_decl_t *declaration = find_declaration(&core->manifest, service);
-    if (declaration == NULL || declaration->major != major || !permitted(entry, &core->manifest)) {
+    if (declaration == NULL || major < declaration->major_min || major > declaration->major_max ||
+        !permitted(entry, &core->manifest)) {
         return REP_ERR_DENIED;
     }
     if (entry->state != REP_SVC_PRESENT) {

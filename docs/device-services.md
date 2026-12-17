@@ -149,7 +149,7 @@ install, launch and call keep the same strength (none of them is isolation, §7)
 |---|---|
 | `REP_OK`, table with `minor >= min_minor` | contract supported, service present, permission granted |
 | `REP_ERR_UNSUPPORTED` | firmware does not implement this major, or implements only a lower minor, or the device lacks the service |
-| `REP_ERR_DENIED` | not declared in the manifest, refused by the user, or disabled globally |
+| `REP_ERR_DENIED` | not declared in the manifest, `major` outside the declared range, refused by the user, or disabled globally |
 | `REP_ERR_UNAVAILABLE` | present and permitted, but held by the system or faulted; retry after `SERVICE_STATE` |
 
 `service_info()` distinguishes the cases precisely (major range, minor, state,
@@ -189,8 +189,8 @@ unit or meaning, narrowing a range, making an optional behaviour mandatory.
 ### 3.5 Manifest declarations (SPECIFIED; part of RPK2)
 
 ```text
-requires: list of (service, major, min_minor, feature_mask)   hard requirements
-uses:     list of (service, major, min_minor)                optional use
+requires: list of (service, major_min..major_max, min_minor, feature_mask)   hard requirements
+uses:     list of (service, major_min..major_max, min_minor)                optional use
 permissions: bitmask (MIC, NETWORK, REMOVABLE_STORAGE)       consent, §7.3
 ```
 
@@ -204,6 +204,19 @@ permissions: bitmask (MIC, NETWORK, REMOVABLE_STORAGE)       consent, §7.3
   `core` declaration first) wherever an ELF is validated, and RPK2 copies the
   same record instead of defining a second format. Whether the device meets
   each requirement is a launch check, not a structural one.
+- **Major ranges (user decision 2026-12-10, D2; IMPLEMENTED 2026-12-17).**
+  Each declaration names the range of majors the application actually
+  supports, `major_min..major_max` (two `uint8_t`, 1 ≤ min ≤ max; a single
+  major is min = max, which `REP4_REQUIRE`/`REP4_USE` produce;
+  `REP4_REQUIRE_RANGE`/`REP4_USE_RANGE` give a range). Minor semantics:
+  `min_minor` and the feature mask state what the application needs from
+  `major_min`; every newer major in the range is supported from its minor 0
+  with no required feature bit, because a new major restates the whole
+  contract (§3.4, §3.6). A REQUIRED declaration launches when the firmware
+  offers at least one major of the range on those terms and holds its
+  permission. `service_get` accepts any major in the range and refuses one
+  outside it with `REP_ERR_DENIED`; the application asks for the majors it
+  supports, newest first, and uses the table it receives.
 - Manager refuses transfer when a `requires` entry cannot be met on the
   device; firmware checks again at install and at launch.
 - **RPK2 (IMPLEMENTED, EXPERIMENTAL; host only).** ABI 4 packages carry a

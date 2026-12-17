@@ -194,12 +194,20 @@ typedef struct {
 #define REP4_MANIFEST_MAX_SERVICES 32U
 #define REP4_DECL_REQUIRED UINT16_C(0x1) /* launch fails without it; else optional use */
 
+/* One service the application uses, for every major from major_min to
+ * major_max that it supports (1 <= major_min <= major_max). min_minor and
+ * features state what it needs from major_min; each newer major in the range
+ * is supported from its minor 0 and with no required feature bit, since a new
+ * major restates the whole contract (device-services §3.6). service_get
+ * accepts any major in the range; a REQUIRED declaration launches when the
+ * firmware offers at least one major of the range on those terms. */
 typedef struct {
     uint16_t service;
-    uint16_t major;
-    uint16_t min_minor;
+    uint8_t major_min;
+    uint8_t major_max;
+    uint16_t min_minor;   /* of major_min */
     uint16_t flags;       /* REP4_DECL_* */
-    uint32_t features[2]; /* required feature bits (REQUIRED only) */
+    uint32_t features[2]; /* required feature bits of major_min (REQUIRED only) */
 } rep4_service_decl_t;
 
 typedef struct {
@@ -308,11 +316,14 @@ const rep_descriptor_v4_t *rep_app_entry_v4(const rep_core_v1_t *core);
 #else
 #define REP4_MANIFEST_LINKAGE
 #endif
+#define REP4_REQUIRE_RANGE(service, major_min, major_max, min_minor, features0, features1) \
+    {(uint16_t)(service), (uint8_t)(major_min), (uint8_t)(major_max), (uint16_t)(min_minor), \
+     REP4_DECL_REQUIRED, {(uint32_t)(features0), (uint32_t)(features1)}}
+#define REP4_USE_RANGE(service, major_min, major_max, min_minor) \
+    {(uint16_t)(service), (uint8_t)(major_min), (uint8_t)(major_max), (uint16_t)(min_minor), 0, {0, 0}}
 #define REP4_REQUIRE(service, major, min_minor, features0, features1) \
-    {(uint16_t)(service), (uint16_t)(major), (uint16_t)(min_minor), REP4_DECL_REQUIRED, \
-     {(uint32_t)(features0), (uint32_t)(features1)}}
-#define REP4_USE(service, major, min_minor) \
-    {(uint16_t)(service), (uint16_t)(major), (uint16_t)(min_minor), 0, {0, 0}}
+    REP4_REQUIRE_RANGE(service, major, major, min_minor, features0, features1)
+#define REP4_USE(service, major, min_minor) REP4_USE_RANGE(service, major, major, min_minor)
 #define REP4_MANIFEST(name, permission_bits, ...) \
     static const rep4_service_decl_t name##_rep4_decls[] __attribute__((unused)) = {__VA_ARGS__}; \
     typedef struct { \
@@ -336,6 +347,7 @@ REP_STATIC_ASSERT(sizeof(rep_system_info_t) == 64, "system info");
 REP_STATIC_ASSERT(sizeof(rep_handle_status_t) == 16, "handle status");
 REP_STATIC_ASSERT(sizeof(rep_context_v4_t) == 16, "context");
 REP_STATIC_ASSERT(sizeof(rep4_service_decl_t) == 16, "service declaration");
+REP_STATIC_ASSERT(offsetof(rep4_service_decl_t, major_max) == 3, "service declaration majors");
 REP_STATIC_ASSERT(sizeof(rep4_manifest_header_t) == 32, "manifest header");
 REP_STATIC_ASSERT(sizeof(rep_core_timer_event_t) == 8, "timer payload");
 REP_STATIC_ASSERT(sizeof(rep_table_header_t) == 16, "table header");
