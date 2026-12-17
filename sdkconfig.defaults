@@ -5,6 +5,10 @@ CONFIG_PARTITION_TABLE_SINGLE_APP=y
 CONFIG_PARTITION_TABLE_OFFSET=0x8000
 # app_main owns the small LVGL loop and its rendering call stack.
 CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
+# Both IPC tasks (ipc0, ipc1): default 1280 left 428 B free in the 20.6 h
+# soak of 2026-12-16, below the 512 B stack criterion; +256 B per the user's
+# decision of 2026-12-17 (docs/progress.md).
+CONFIG_ESP_IPC_TASK_STACK_SIZE=1536
 # Subscribe the GUI/main task in code. Panic/reboot if it cannot progress
 # through a blocking panel-I/O call or the LVGL loop for 10 seconds.
 CONFIG_ESP_TASK_WDT_EN=y
