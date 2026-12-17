@@ -1634,6 +1634,9 @@ static int32_t abi4_start(const rep_context_v4_t *context)
     uint32_t id = context->instance;
     rep_handle_t *timers = abi4_data.timers;
     abi4_calls[1]++;
+    if (abi4_mode == 12) {
+        return REP_OK; /* optional callbacks absent: nothing to start */
+    }
     const uint32_t min_period = abi4_data.limits.timer_min_period_us;
     if (abi4_mode == 6) {
         return storage_start(id);
@@ -4635,6 +4638,48 @@ static void abi4_runtime_tests(const char *path)
     }
     abi4_image.tail[1] = 0;
     abi4_descriptor_tail = 0;
+
+    /* Optional callbacks (device-services 8.3, D7): init, suspend, resume,
+     * stop and destroy may be NULL; the instance still runs, suspends,
+     * resumes and unloads with nothing left. A NULL start or on_event, or an
+     * optional callback outside the image, is refused before any call. */
+    rep_descriptor_v4_t full = abi4_image.descriptor;
+    abi4_image.descriptor.init = NULL;
+    abi4_image.descriptor.suspend = NULL;
+    abi4_image.descriptor.resume = NULL;
+    abi4_image.descriptor.stop = NULL;
+    abi4_image.descriptor.destroy = NULL;
+    abi4_load(12, fixture, fixture_size);
+    generation = status.instance;
+    assert(status.state == ROUNDIE_ELF_RUNNING && abi4_calls[0] == 0 && abi4_calls[1] == 1);
+    control_step(ROUNDIE_ELF_SUSPEND);
+    assert(status.state == ROUNDIE_ELF_SUSPENDED && abi4_calls[3] == 0);
+    control_step(ROUNDIE_ELF_RESUME);
+    assert(status.state == ROUNDIE_ELF_RUNNING && abi4_calls[4] == 0);
+    control_step(ROUNDIE_ELF_UNLOAD);
+    assert(abi4_calls[5] == 0 && abi4_calls[6] == 0 && status.app_result == 0);
+    abi4_unloaded(generation);
+    abi4_image.descriptor = full;
+    static const unsigned char outside[4] = {0};
+    for (unsigned i = 0; i < 4; i++) {
+        if (i == 0) {
+            abi4_image.descriptor.start = NULL;
+        } else if (i == 1) {
+            abi4_image.descriptor.on_event = NULL;
+        } else if (i == 2) {
+            memcpy(&abi4_image.descriptor.destroy, &(const void *){outside}, sizeof(void *));
+        } else {
+            memcpy(&abi4_image.descriptor.suspend, &(const void *){outside}, sizeof(void *));
+        }
+        abi4_load(12, fixture, fixture_size);
+        generation = status.instance;
+        assert(strncmp(status.error, "application-", 12) == 0);
+        for (unsigned call = 0; call < 7; call++) {
+            assert(abi4_calls[call] == 0);
+        }
+        abi4_unloaded(generation);
+        abi4_image.descriptor = full;
+    }
 
     /* Launch check: the optional TIME declaration made REQUIRED fails before
      * relocation, since the firmware implements no time service yet. */

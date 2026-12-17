@@ -1585,6 +1585,11 @@ static int32_t invoke(rep_callback_v2_t callback)
 
 static int32_t invoke4(rep_callback_v4_t callback)
 {
+    /* init, suspend, resume, stop and destroy are optional (NULL): an absent
+     * callback is not called and counts as success (device-services §8.3). */
+    if (callback == NULL) {
+        return 0;
+    }
     rep_context_v4_t context = {REP4_ABI, sizeof(context), status.instance, 0};
     int64_t started = roundie_time_us();
     callback_stack_top = (uintptr_t)__builtin_frame_address(0);
@@ -2312,10 +2317,15 @@ bool roundie_elf_execute(const uint8_t *bytes, size_t size)
             goto cleanup;
         }
         lifecycle4 = *descriptor4;
-        const rep_callback_v4_t callbacks4[] = {lifecycle4.init, lifecycle4.start, lifecycle4.suspend,
-            lifecycle4.resume, lifecycle4.stop, lifecycle4.destroy};
-        for (unsigned i = 0; i < sizeof(callbacks4) / sizeof(callbacks4[0]); i++) {
-            if (!loaded_range((const void *)callbacks4[i], 3, true)) {
+        /* start and on_event are required; the other callbacks may be NULL. */
+        const rep_callback_v4_t optional4[] = {lifecycle4.init, lifecycle4.suspend, lifecycle4.resume,
+            lifecycle4.stop, lifecycle4.destroy};
+        if (!loaded_range((const void *)lifecycle4.start, 3, true)) {
+            snprintf(status.error, sizeof(status.error), "application-callback");
+            goto cleanup;
+        }
+        for (unsigned i = 0; i < sizeof(optional4) / sizeof(optional4[0]); i++) {
+            if (optional4[i] != NULL && !loaded_range((const void *)optional4[i], 3, true)) {
                 snprintf(status.error, sizeof(status.error), "application-callback");
                 goto cleanup;
             }

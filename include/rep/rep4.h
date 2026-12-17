@@ -271,6 +271,9 @@ typedef struct rep_core_v1 {
 } rep_core_v1_t;
 
 typedef int32_t (*rep_callback_v4_t)(const rep_context_v4_t *context);
+/* start and on_event are required. init, suspend, resume, stop and destroy
+ * may be NULL: the system then skips that step as if it returned 0
+ * (device-services §8.3). */
 typedef struct {
     uint32_t abi;         /* REP4_ABI */
     uint32_t struct_size; /* sizeof(rep_descriptor_v4_t) */

@@ -630,6 +630,21 @@ future trigger (for example a system overlay) must provide; until one exists,
 the launcher unloads applications and PENDING device tests for suspend are not
 required for the freeze.
 
+**Suspend stays (user decision, 2026-12-10, D4).** SUSPEND and RESUME remain
+in the contract. Their first production trigger is still to be found
+(candidates: a system overlay, an alarm, an incoming notification); until it
+exists the system may stop an application instead of suspending it, and an
+application must not depend on being suspended rather than stopped.
+
+**Descriptor callbacks (user decision, 2026-12-10, D7; IMPLEMENTED
+2026-12-17).** `start` and `on_event` are required. `init`, `suspend`,
+`resume`, `stop` and `destroy` are optional: NULL means the application has
+nothing to do at that step; the system skips the call and continues as if it
+returned 0. A non-NULL callback must lie in the loaded image, as before; the
+loader refuses the ELF otherwise (`application-callback`). The teardown
+order of §8.4 is unchanged: the system still closes the instance's handles
+and resources when `stop` or `destroy` is NULL.
+
 **Calls in `on_stop` and `on_destroy`.** Allowed: state reads, blob read and
 write (as today, `manager.c:486, 849`), closing or releasing the instance's
 own handles, leases and memory, `log`, and private-file write and remove
