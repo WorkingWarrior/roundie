@@ -278,6 +278,8 @@ Użytkownik przyjął wnioski [przeglądu zgodności architektury](architecture-
 
 **Zakres.** Przegląd §16, pozycje 1–8, oraz poprawki dokumentacji D12, zgodnie z decyzjami powyżej. Bramka: testy hosta, mutacje zmienionych sprawdzeń, sześć wariantów firmware i desktop, 1.85B. **M.**
 
+**Stan (2026-12-17): zaimplementowane, bramka niepełna przez jeden otwarty błąd.** Pozycje 1–8 i D12: `ec350fa` (D7), `5d7678a` (D2), `f538a12` (D3, D8, D9, X1, X2), `e32abf4` (D12), `5727105` (D1, X4); D4 i X1/X2 rozstrzygnięte decyzją z 2026-12-10 ([przegląd §16](architecture-conformance.md)). Testy hosta 335 PASS, 1 skip; mutacje zmienionych sprawdzeń zabite; sześć wariantów firmware i desktop bez ostrzeżeń. 1.85B, 0.3.206-eabif (`f8f6bc6`): pełny runner REP4 64 PASS / 0 FAIL, usługi ×10 104 PASS / 1 FAIL, bench 2 PASS. Błąd to `motion[0]` `gyro-rest`: wszystkie trzy osie żyroskopu −5120 ddps (pełna skala) w pierwszym cyklu motion przebiegu. Ta sama sygnatura wystąpiła na obrazie sprzed D1 (kontrola A/B 0.3.204), więc nie jest skutkiem EABI-F, ale przyczyna nie jest ustalona i bramki nie uznaję za zaliczoną. Dowody: `trace-archive/eabif/hw206/` (lokalne), [postęp](progress.md).
+
 ## Walidacja wydajności i współbieżności usług
 
 Po E6 i ABI 4 `ui`: wszystkie usługi naraz (GUI, `draw`, `input`, audio out/in, IMU, storage) na 1.85B — latencje, przerwy GUI, underruny i overruny, utrata próbek, pamięć, oczekiwanie bezczynne. Warunek zamrożenia ABI 4.
