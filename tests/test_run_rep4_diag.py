@@ -99,7 +99,7 @@ class MotionCycleLabelTests(unittest.TestCase):
     """The real motion_cycle with a board that gives no samples (as under an
     injected NACK): the checks fail, informative only when asked."""
 
-    def run_cycle(self, **options):
+    def run_cycle(self, driver_log="", **options):
         with tempfile.TemporaryDirectory() as directory:
             runner = run_rep4_diag.Runner(argparse.Namespace(port="link", log="hub.log", elf_dir="elf",
                                                              report=str(Path(directory) / "r.json")))
@@ -114,17 +114,32 @@ class MotionCycleLabelTests(unittest.TestCase):
                                      wait_state=lambda *arguments: next(states),
                                      report_file=lambda *arguments: {"instance": "7", "done": "1", "fail": "3",
                                                                      "pass": "0", "phase": "2"},
-                                     stop_unload=lambda instance: ({"state": 11}, unloaded, 0.1)), \
+                                     stop_unload=lambda instance: ({"state": 11}, unloaded, 0.1),
+                                     log_since=lambda offset: driver_log), \
                     mock.patch("builtins.print"), mock.patch.object(run_rep4_diag.time, "sleep", lambda seconds: None):
                 runner.motion_cycle(0, **options)
+            self.steps = runner.report["steps"]
             return results(runner)
 
     def test_checks_fail_by_default(self):
-        self.assertEqual(self.run_cycle(), {"motion[0] checks": "FAIL", "motion[0] reclaim": "PASS"})
+        self.assertEqual(self.run_cycle(), {"motion[0] checks": "FAIL", "motion[0] reclaim": "PASS",
+                                            "motion[0] gyro start": "INFO"})
 
     def test_checks_are_informative_when_asked(self):
         self.assertEqual(self.run_cycle(label="motion_nack", informative=True),
-                         {"motion_nack[0] checks": "INFO", "motion_nack[0] reclaim": "PASS"})
+                         {"motion_nack[0] checks": "INFO", "motion_nack[0] reclaim": "PASS",
+                          "motion_nack[0] gyro start": "INFO"})
+
+    def test_gyro_start_counts_held_outputs_and_released_locks(self):
+        driver_log = ("I (1) qmi8658: QMI8658 start: released a stale lock, STATUSINT 0x03 STATUS0 0x01 stamp 250\n"
+                      "I (2) qmi8658: QMI8658 run (stop): 1 outputs held for the gyroscope start\n"
+                      "I (3) qmi8658: QMI8658 run (restart): 2 outputs held for the gyroscope start\n")
+        self.run_cycle(driver_log=driver_log)
+        step = [step for step in self.steps if step["step"] == "motion[0] gyro start"][0]
+        self.assertEqual((step["held_outputs"], step["stale_locks_released"], step["passed"]), (3, 1, False))
+        self.run_cycle()
+        step = [step for step in self.steps if step["step"] == "motion[0] gyro start"][0]
+        self.assertEqual((step["held_outputs"], step["stale_locks_released"], step["passed"]), (0, 0, True))
 
 
 if __name__ == "__main__":

@@ -598,6 +598,15 @@ class Runner:
                     account["outstanding"] == 0 and account["error"] == "" and
                     account["acquired"] == account["released"] + account["reclaimed"],
                     stop_unload_s=round(took, 3), stopped=STATES[stopped["state"]], **account)
+        # QMI8658 start (docs/progress.md, stale syncSmpl lock): a start that
+        # still held an output for the gyroscope start, and starts that found
+        # and released a lock left by the previous run. Recorded, not gated.
+        driver_log = self.log_since(offset)
+        held = sum(int(count) for count in re.findall(r"QMI8658 run \(\w+\): (\d+) outputs held for the gyroscope start",
+                                                      driver_log))
+        released = len(re.findall(r"QMI8658 start: released a stale lock", driver_log))
+        self.record(f"{label}[{index}] gyro start", held == 0, informative=True, held_outputs=held,
+                    stale_locks_released=released)
 
     def bench(self, seconds):
         """Dispatch benchmark (docs/performance-tracing.md): rep4_bench's
