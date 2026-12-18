@@ -70,6 +70,17 @@ config ROUNDIE_I2C_TWDT_DUMP
         revision. The watchdog timeout and panic behavior are unchanged.
         Never in production or CI firmware.
 
+config ROUNDIE_QMI8658_RAW_TRACE
+    bool "Log the raw QMI8658 registers of the first reads after each 6DOF start"
+    default n
+    help
+        Diagnostic build only (E5b.2/EABI-F gyro-rest, docs/progress.md).
+        After each start with the gyroscope, records the CTRL registers read
+        back after the start and, for the first reads, the time since the
+        start, the I2C result and all 20 bytes from STATUSINT to GZ_H; logs
+        them at the next start or stop. The driver's decisions are
+        unchanged. Never in production or CI firmware.
+
 config ROUNDIE_P0_ALLOCA_STRESS
     bool "P0 experiment: spill windows and allocate a VLA on CPU1 in a loop"
     default n

@@ -227,8 +227,92 @@ static esp_err_t release_lock(qmi8658_t *imu)
     return read_registers(imu, REG_GZ_H, &ignored, 1);
 }
 
+#if CONFIG_ROUNDIE_QMI8658_RAW_TRACE
+/* Diagnostic raw trace (Kconfig ROUNDIE_QMI8658_RAW_TRACE): one 6DOF start
+ * at a time, used only from the task that uses the sensor. */
+#define RAW_TRACE_READS 28U
+typedef struct {
+    int32_t since_start_us;
+    int16_t error;
+    uint8_t valid; /* bit 0 accel_valid, bit 1 gyro_valid after conversion */
+    uint8_t block[QMI8658_BLOCK_BYTES];
+} raw_trace_read_t;
+static struct {
+    bool active;
+    uint32_t start;
+    int64_t started_us;
+    int64_t settled_us;
+    int16_t ctrl_error;
+    uint8_t ctrl[5]; /* CTRL1, CTRL2, CTRL3, CTRL7, CTRL8 read back */
+    uint32_t count;
+    raw_trace_read_t reads[RAW_TRACE_READS];
+} raw_trace;
+static uint32_t raw_trace_starts;
+
+static void raw_trace_log(void)
+{
+    if (!raw_trace.active) {
+        return;
+    }
+    raw_trace.active = false;
+    ESP_LOGI(TAG, "QMI8658 raw start %" PRIu32 ": settle %" PRId64 " us, CTRL1-3,7,8 %02x %02x %02x %02x %02x (%d)",
+             raw_trace.start, raw_trace.settled_us - raw_trace.started_us, raw_trace.ctrl[0], raw_trace.ctrl[1],
+             raw_trace.ctrl[2], raw_trace.ctrl[3], raw_trace.ctrl[4], raw_trace.ctrl_error);
+    for (uint32_t i = 0; i < raw_trace.count; i++) {
+        const raw_trace_read_t *read = &raw_trace.reads[i];
+        char hex[2U * QMI8658_BLOCK_BYTES + 1U];
+        for (uint32_t j = 0; j < QMI8658_BLOCK_BYTES; j++) {
+            static const char digits[] = "0123456789abcdef";
+            hex[2U * j] = digits[read->block[j] >> 4];
+            hex[2U * j + 1U] = digits[read->block[j] & 0x0FU];
+        }
+        hex[2U * QMI8658_BLOCK_BYTES] = '\0';
+        ESP_LOGI(TAG, "QMI8658 raw %" PRIu32 ".%02" PRIu32 " t=%" PRId32 " e=%d v=%u %s", raw_trace.start, i,
+                 read->since_start_us, read->error, (unsigned)read->valid, hex);
+    }
+}
+
+static void raw_trace_begin(qmi8658_t *imu, int64_t started_us)
+{
+    raw_trace.active = true;
+    raw_trace.start = ++raw_trace_starts;
+    raw_trace.started_us = started_us;
+    raw_trace.settled_us = imu->settled_us;
+    raw_trace.count = 0;
+    memset(raw_trace.ctrl, 0, sizeof(raw_trace.ctrl));
+    static const uint8_t registers[5] = {REG_CTRL1, REG_CTRL2, REG_CTRL3, REG_CTRL7, REG_CTRL8};
+    esp_err_t error = ESP_OK;
+    for (uint32_t i = 0; i < 5U && error == ESP_OK; i++) {
+        error = read_registers(imu, registers[i], &raw_trace.ctrl[i], 1);
+    }
+    raw_trace.ctrl_error = (int16_t)error;
+}
+
+static void raw_trace_read(esp_err_t error, const uint8_t block[QMI8658_BLOCK_BYTES],
+                           const roundie_motion_reading_t *out)
+{
+    if (!raw_trace.active || raw_trace.count >= RAW_TRACE_READS) {
+        return;
+    }
+    raw_trace_read_t *read = &raw_trace.reads[raw_trace.count++];
+    read->since_start_us = (int32_t)(esp_timer_get_time() - raw_trace.started_us);
+    read->error = (int16_t)error;
+    read->valid = (uint8_t)((out->accel_valid ? 1U : 0U) | (out->gyro_valid ? 2U : 0U));
+    if (block != NULL) {
+        memcpy(read->block, block, QMI8658_BLOCK_BYTES);
+    } else {
+        memset(read->block, 0, QMI8658_BLOCK_BYTES);
+    }
+}
+#else
+static void raw_trace_log(void)
+{
+}
+#endif
+
 static void log_run(const qmi8658_t *imu, const char *why)
 {
+    raw_trace_log();
     if (imu->running) {
         ESP_LOGI(TAG, "QMI8658 run (%s): %" PRIu32 " reads, %" PRIu32 " fresh, %" PRIu32 " without aDA, %" PRIu32
                       " same stamp, %" PRIu32 " outputs over fresh reads, %" PRIu32 " recoveries, %" PRIu32
@@ -375,7 +459,14 @@ esp_err_t qmi8658_start(qmi8658_t *imu, bool gyro, uint32_t period_us)
     imu->running = error == ESP_OK;
     imu->gyro = gyro;
     imu->period_us = period_us;
-    imu->settled_us = esp_timer_get_time() + qmi8658_settle_us(gyro, code);
+    int64_t started_us = esp_timer_get_time();
+    imu->settled_us = started_us + qmi8658_settle_us(gyro, code);
+#if CONFIG_ROUNDIE_QMI8658_RAW_TRACE
+    if (imu->running && gyro) {
+        /* The readback (5 short transfers) ends well before settled_us. */
+        raw_trace_begin(imu, started_us);
+    }
+#endif
     imu->have_timestamp = false;
     imu->reads = 0;
     imu->fresh = 0;
@@ -408,10 +499,16 @@ esp_err_t qmi8658_read(qmi8658_t *imu, roundie_motion_reading_t *out)
     uint8_t block[QMI8658_BLOCK_BYTES];
     esp_err_t error = read_registers(imu, REG_STATUSINT, block, sizeof(block));
     if (error != ESP_OK) {
+#if CONFIG_ROUNDIE_QMI8658_RAW_TRACE
+        raw_trace_read(error, NULL, out);
+#endif
         return error;
     }
     imu->reads++;
     qmi8658_convert(block, imu->gyro, &imu->axes, out);
+#if CONFIG_ROUNDIE_QMI8658_RAW_TRACE
+    raw_trace_read(ESP_OK, block, out);
+#endif
     if (!out->accel_valid) {
         imu->without_flag++;
         return ESP_OK;
