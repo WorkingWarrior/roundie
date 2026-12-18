@@ -30,6 +30,7 @@
 #define CTRL9_AHB_CLOCK_GATING 0x12
 #define STATUSINT_CMD_DONE 0x80
 #define STATUSINT_AVAILABLE 0x01
+#define STATUSINT_LOCKED 0x02
 #define RESET_DONE 0x80
 #define STATUS0_ACCEL_NEW 0x01 /* aDA */
 #define STATUS0_GYRO_NEW 0x02  /* gDA */
@@ -455,6 +456,24 @@ esp_err_t qmi8658_start(qmi8658_t *imu, bool gyro, uint32_t period_us)
     if (error == ESP_OK) {
         uint8_t sensors = gyro ? (CTRL7_ACCEL_ENABLE | CTRL7_GYRO_ENABLE) : CTRL7_ACCEL_ENABLE;
         error = write_register(imu, REG_CTRL7, CTRL7_SYNC_SAMPLE | sensors);
+    }
+    if (error == ESP_OK) {
+        /* Seen on the 1.85B (docs/progress.md, QMI8658 raw trace): 6 of 60
+         * starts after a 100-read run returned that run's last sample at the
+         * first read (STATUSINT 0x03, STATUS0 0x01, stamp 250 instead of
+         * 4..8); the release_lock() read happens with the sensors disabled.
+         * The datasheet clears a lock left from a previous configuration by
+         * reading GZ_H with the gyroscope enabled (section 11.5 step 4c,
+         * 11.2.3), so one burst through GZ_H is done here, before the first
+         * read. With it, 0 of 60 such starts returned a stale sample. The
+         * Locked bit was not seen set at this read in that run; the log
+         * below reports it if it is. */
+        uint8_t flush[QMI8658_BLOCK_BYTES];
+        error = read_registers(imu, REG_STATUSINT, flush, sizeof(flush));
+        if (error == ESP_OK && (flush[0] & STATUSINT_LOCKED) != 0) {
+            ESP_LOGI(TAG, "QMI8658 start: released a stale lock, STATUSINT 0x%02x STATUS0 0x%02x stamp %" PRIu32,
+                     flush[0], flush[1], qmi8658_timestamp(flush));
+        }
     }
     imu->running = error == ESP_OK;
     imu->gyro = gyro;
