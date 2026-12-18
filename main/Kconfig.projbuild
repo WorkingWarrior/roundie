@@ -218,4 +218,19 @@ config ROUNDIE_BOOT_STABILITY_SECONDS
     range 5 30
     default 10
 
+config ROUNDIE_HEAP_AUDIT
+    bool "Internal-heap audit: log new lows and per-task allocations"
+    default n
+    help
+        Diagnostic build only (internal-heap P1 audit, docs/progress.md). A
+        task with its stack in PSRAM logs every new low of the internal heap
+        with its time and, 90 s after the boot, the internal heap's regions.
+        With HEAP_TASK_TRACKING also set (a separate build: tracking adds
+        bytes to every block, so its totals are not the production layout)
+        the dump adds the allocations per task. Never in production or CI
+        firmware. Seen on the 1.85B with IDF v6.1 (0.3.210-heaptask): with
+        HEAP_TASK_TRACKING, free() inside the USB Serial/JTAG VFS select
+        critical section takes the tracking mutex, and while the dump held
+        it the interrupt watchdog fired (docs/internal-heap-audit.md).
+
 endmenu

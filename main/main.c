@@ -55,6 +55,7 @@
 #include "roundie_watchface.h"
 #include "gui_diagnostics.h"
 #include "stall_probe.h"
+#include "heap_audit.h"
 #include "roundie_launcher.h"
 #include "roundie_app_ui.h"
 #include "power_manager.h"
@@ -1621,6 +1622,7 @@ static void headless_recovery(void)
 void app_main(void)
 {
     const esp_app_desc_t *description = esp_app_get_description();
+    roundie_heap_audit_start();
     roundie_elf_crash_boot();
     roundie_elf_crash_firmware(description->app_elf_sha256);
     roundie_elf_crash_report_t crash;
