@@ -539,6 +539,96 @@ spread, n grows; δ does not change without a user decision.
 captures; this gate uses the runtime's counters only. The GUI benchmark keeps
 its own criterion.
 
+Status of 10.8: superseded by 10.9 on the user's instruction of 2026-12-17
+(12:33Z: per-callback distributions, tail percentiles, boots as dependent
+units, a tolerance from the runtime's requirements). Kept for the record.
+
+### 10.9 Dispatch regression gate v2 (PROPOSAL, pending user acceptance)
+
+Status: proposal of 2026-12-18. Nothing is implemented or measured for it;
+the E5b.2 gate in roadmap.md stays as written and OPEN until the user
+accepts a definition. The 2026-12-16 A/B is not repeated for it.
+
+**What is measured.** rep4_bench (examples/rep4_diag_elf/bench.c): an empty
+callback driven by a 50 ms core timer and the motion stream. Two quantities
+per event, both taken by the executor: the callback duration (dispatcher and
+native call; `budget_callback`, manager.c) and the queue latency (post to
+dispatch; `budget_latency`). Today the runtime keeps only their maxima and
+five coarse duration classes (<1 ms, <10 ms, <80 ms, ≤100 ms, over), so a
+distribution needs new instrumentation (below).
+
+**Absolute requirements (unchanged, every run, both phases).** 0 callbacks
+over `CONFIG_ROUNDIE_REP4_CALLBACK_BUDGET_US`, 0 dropped events, the runner's
+`bench run` check (UNLOADED, no error, nothing left allocated or
+outstanding); coalesced events reported. They are checked on the production
+image's own counters as well as on the instrumented build. One violation
+fails the gate.
+
+**Limits derived from the runtime's requirements** (fact: source and Kconfig
+defaults; the allocations marked *decision* are proposals for the user, not
+fitted to any result):
+
+| Metric (per boot) | Limit | Derivation |
+| --- | --- | --- |
+| Callback duration, P99.9 | 1000 µs | Batch budget `ROUNDIE_REP4_BATCH_US` 4000 µs must deliver one event of each of the `ROUNDIE_REP4_TIMER_QUOTA` 4 timers, which can fall due on the same tick, before it yields: 4000 / 4. |
+| Queue latency, maximum | 14 ms | Executor contract (`ROUNDIE_REP4_BATCH_US` help): a busy executor delivers for at most one batch, then yields for at least one tick; batch 4 ms + tick 10 ms (`CONFIG_FREERTOS_HZ` 100). |
+| Queue latency, P99.9 | 2000 µs | *Decision:* at most 10 % of the shortest event period, the motion stream's 20 ms (`period_min_us`), so delivery jitter stays within a tenth of a sample interval. |
+| Callback duration, mean | 143 µs | *Decision:* dispatch overhead at most 2 % of the executor core (core 1) at the highest event rate one application can request: 4 timers × 20/s + motion 50/s + 10/s for the low-rate services (assumption) = 140/s; 20 ms/s ÷ 140. |
+
+The measured order of magnitude today (bench maxima about 300 µs, 0.3.206)
+is well inside these limits; the limits guard the requirements, the
+tolerance below guards against drift.
+
+**Regression tolerance (relative part).** δ = 10 % of the metric's limit,
+not of the baseline: 100 µs for callback P99.9, 200 µs for latency P99.9,
+14 µs for the mean callback duration (*decision*: one change may consume at
+most a tenth of the requirement's allowance). The maximum latency is checked
+only against its limit (a maximum has no usable sampling distribution).
+
+**Instrumentation (to implement after acceptance).** A diagnostic-only
+Kconfig option (default n) adds to the executor, per instance: histograms of
+callback duration and queue latency with 8 µs linear bins up to 4088 µs and
+an overflow bin with the exact maximum (percentile error ≤ 8 µs, below every
+δ), plus count, sum, maximum and the first callback's duration after load.
+2 × 512 × 4 B = 4 KiB, placed in PSRAM (updated only in executor task
+context, never from an ISR or with the cache disabled), so the internal heap
+(P1) is not touched. Read out through a new `RS1` diagnostic line. Baseline
+and candidate are both built with the option; the overhead (a bin index and
+two increments per event) is the same in both.
+
+**Conditions.** As in 10.8: baseline rebuilt from the last accepted commit
+with the candidate's toolchain, both images in the two OTA slots, boots
+alternating B, C, B, C, ..., same board without a debugger, idle board, same
+power source, battery level and USB state recorded per boot.
+
+**Protocol (fixed before any candidate data).** 10 boots per image. After
+each boot: registry `allowed` 1, 30 s idle, then 4 runs of 60 s.
+- Cold start: run 1, plus the first callback after each load (reported
+  separately; the limits apply unchanged, requirements do not relax at
+  start).
+- Steady state: runs 2–4, their histograms pooled into one per boot (about
+  12 000 events, so P99.9 rests on about 12 tail events). Runs of one boot
+  are treated as dependent: the boot is the unit, never the run.
+- Per boot and phase: P50, P99, P99.9, mean, maximum of both quantities.
+
+**Decision.**
+1. Absolute requirements and limits: every boot of the candidate meets them
+   (10 of 10), in both phases.
+2. Relative, per metric with a δ and per phase: Hodges–Lehmann shift
+   (candidate minus baseline) of the 10 per-boot values with its exact
+   one-sided 95 % Mann–Whitney bound. PASS: upper bound ≤ δ. FAIL: lower
+   bound > 0 and estimate > δ. Otherwise INCONCLUSIVE: one repeat of the
+   whole protocol, after which the result stands.
+3. The gate passes when 1 holds and every relative test passes. P50, P99,
+   the per-run tables and the between-boot spread are reported, not gated.
+
+**Cost.** About 6 minutes per boot, about 2 hours per A/B; no multi-day run.
+
+**Open for the user.** Accept or change: the three *decision* allocations
+(10 % of the shortest period, 2 % CPU at 140 events/s, δ = 10 % of the
+limit), the 140 events/s assumption, and adding the diagnostic histogram
+option to the executor.
+
 ## 11. E5b.2: audit of the event-driven architecture
 
 Status: IN PROGRESS, gate NO-GO (docs/roadmap.md "E5b.2", docs/progress.md

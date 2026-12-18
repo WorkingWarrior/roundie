@@ -1,0 +1,188 @@
+# Internal heap audit (P1, ABI 4 freeze blocker)
+
+Status: **audit complete, no memory recovered yet.** The M9 requirement
+(at least 64 KiB of internal free heap under every workload,
+[m9-stabilization.md](m9-stabilization.md) section 1) is violated on the 1.85B
+`rep` profile. The budget is unchanged. Recovery needs the decisions in
+section 7. Decision of 2026-12-17 ([roadmap.md](roadmap.md)): P1 and a blocker
+for freezing ABI 4.
+
+## 1. Evidence
+
+| Source | What | Where |
+|---|---|---|
+| M9 rebuild, b0745ae, 0.3.57-hist | linker map, symbols | rebuilt from `git archive`, same IDF commit |
+| CI build, 1.85B `rep` and `rep-nodev` (2026-12-17) | `esp_idf_size` | `build-ci/` |
+| 0.3.212-eabif (current source) | symbols | `idf.py -DROUNDIE_PROFILE=rep` |
+| 0.3.209-heapaudit (`ROUNDIE_HEAP_AUDIT=y`) | every new internal low with its time; regions at 90 s; full rep4 diagnostics, 64 PASS, 0 FAIL | `trace-archive/eabif/heapaudit/` |
+| 0.3.210-heaptask (also `HEAP_TASK_TRACKING`) | allocations per task (partial, see section 6) | `trace-archive/eabif/heaptask/` |
+
+All runs were on board 28:84:85:87:98:7C. The metric is
+`heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)`, the
+same one as M9 (`recovery_diagnostics.c`). The audit build adds one task, and
+its stack is in PSRAM. It uses about 0.4 KiB of internal heap for the TCB and
+the timer.
+
+## 2. Is the M9 number comparable? (verified)
+
+- The metric and the profile are the same: `rep`, 1.85B, minimum-ever since
+  boot.
+- The workload is different. M9 used the M8 smoke run. Today's figure is the
+  rep4 diagnostic suite.
+- The difference does not matter here. 91 % of today's deficit is already
+  allocated 1.45 s after boot, before any workload runs (section 4). The boot
+  floor alone (45,320 B) is below 64 KiB.
+
+| | M9 (0.3.57) | Now (0.3.209 / 0.3.212) | Change |
+|---|---|---|---|
+| Static DIRAM (`esp_idf_size`) | 208,686 | 266,850 (CI `rep`) / 267,682 (audit) | +58,164 / +58,996 |
+| of which `.bss` | 131,024 | 180,168 | +49,144 |
+| of which `.data` | 19,163 | 22,839 | +3,676 |
+| of which IRAM text | 58,499 | 63,843 | +5,344 |
+| Internal free when `app_main` starts | not measured | 168,891 | |
+| Internal free after boot | 155,455 | 77,351 | −78,104 |
+| Minimum-ever internal free | 122,240 | 39,908 (diagnostic run) | −82,332 |
+
+Derived, not measured: the heap gets the DIRAM left after the static
+sections. So M9 had about 227 KiB at `app_main` (168,891 + 58,164), and its
+run-time allocations were about 105 KiB (227 − 122). Today's are 129 KiB
+(168.9 − 39.9). The loss is about **58 KiB static plus 24 KiB dynamic**.
+
+## 3. Static growth since M9, per archive (verified, linker maps)
+
+| Archive | M9 | Now | Change | Cause (main symbols) |
+|---|---|---|---|---|
+| libmain | 40,087 | 63,066 | +22,979 | diagnostic buffers (below), gauge telemetry 3,076, storage import and status 7,712 + 6,232 + 6,232 |
+| libroundie_elf | 2,060 | 18,518 | +16,458 | ABI 4 `core4` 6,848, `log_ring` 5,388, manifest/services 996 |
+| watchface | 0 | 4,040 | +4,040 | new component |
+| esp_system | | | +3,262 | IPC stack 1,536 ×2 (decision 2026-12-17), crash context |
+| launcher | | | +3,028 | status/model/before/after 1,504 ×3, 1,120 |
+| audio | | | +2,230 | 1,024-byte PCM/stereo buffers |
+| spi_flash | | | +1,980 | IDF |
+| roundie_storage | 0 | 1,211 | +1,211 | new |
+| packages, board, esp_timer, boot_guard | | | +2,928 | |
+
+Symbols of 1 KiB or more today: 41 symbols, 160,598 B. The largest is the
+LVGL built-in pool `work_mem_int` at 65,536 B (`CONFIG_LV_MEM_SIZE_KILOBYTES=64`,
+unchanged since M9). About 30 KiB are development diagnostic buffers: reply,
+response and navigation buffers in `gui_`, `package_`, `recovery_` and
+`audio_diagnostics`, `mic_dump` 4,096, `storage_bench` `chunk` 4,096,
+`stall_probe`, `face`. The CI `rep-nodev` build, without the development
+services, has 29,332 B less DIRAM than `rep` (237,518 against 266,850).
+
+## 4. When the minimum is reached (verified, 0.3.209, 4 normal boots, same steps and values)
+
+| Time after boot | Step (log line just before) | Internal free | Largest block |
+|---|---|---|---|
+| 0.05 s | `app_main` starts | 168,891 | 73,728 |
+| 0.57 → 0.61 s | system worker, io_worker, USB Serial/JTAG driver | 165,103 → 132,779 (−32.3 K) | 59,392 |
+| 1.09 s | ST77916 panel | 130,603 | 57,344 |
+| 1.35 → 1.43 s | I²S full duplex, speaker, ES7210 microphones, gauge | 124,239 → 107,231 (−23.4 K) | 34,816 |
+| 1.45 s | LVGL PARTIAL, 2 × 14,400 B internal DMA buffers | 77,351 (−29.9 K) | 31,744 |
+| 13.5 s | registry and package status | 75,927 | 31,744 |
+| 102–108 s | diagnostics: storage-prepare | **39,908** minimum, 71,939 free | 31,744 |
+
+- **Persistent:** 91,540 B allocated during boot (168,891 − 77,351), held for
+  the whole run.
+- **Transient:** at most 5.4 KiB below the post-boot floor in the full
+  diagnostic run (the storage-prepare step; io_worker peaks 1,340 B,
+  section 6). Normal operation stays within 2 KiB of the floor.
+- **Fragmentation:** after boot the largest block is 31,744 B of 77,351 B
+  free (41 %). Nothing in the measured paths needs more than 14,400 B
+  contiguous. Fragmentation is not today's cause, but it limits any future
+  single allocation above 31 KiB.
+
+One boot of the five was a Safe Mode boot during the suite's intended
+fault-injection steps. It starts without LittleFS, audio or the
+workers' services, and its floor was 102,867 B. It is not a measurement of
+normal operation.
+
+## 5. Cost per subsystem (internal RAM)
+
+| Subsystem | Static | Boot allocations | Total | Constraint |
+|---|---|---|---|---|
+| LVGL pool | 65,536 | | 65,536 | GUI task only; no ISR, no Flash-disabled path |
+| LVGL draw buffers | | ~29.9 K | ~29.9 K | DMA-capable (SPI LCD); see 7.3 |
+| Audio (I²S DMA 12 × 992, tasks, buffers) | ~2.2 K | ~23.4 K | ~25.6 K | DMA and ISR: internal |
+| System worker + io_worker stacks, USB rings | | ~32.3 K | ~32.3 K | they do Flash writes (OTA, LittleFS): stacks must stay internal; USB rings are filled by the ISR |
+| Development diagnostics (`rep` only) | ~29.3 K | | ~29.3 K | none: no DMA, no ISR |
+| ABI 4 runtime (`core4`, `log_ring`, manifest) | ~13.2 K | | ~13.2 K | check: `log_ring` may be written from the log hook in any context |
+| USB storage import state | ~20.2 K | | ~20.2 K | used only in storage mode |
+| Launcher, watch face | ~7.1 K | | ~7.1 K | GUI task |
+
+Stack marks after the full diagnostic run (free bytes):
+- system_worker 6,044 of 12,288;
+- io_worker 5,180 of 12,288;
+- main 2,188 of 8,192;
+- esp_timer 3,436 of 3,584;
+- motion 1,128 of 2,560;
+- rep_executor 62,096 of 65,536 (PSRAM).
+
+## 6. Tooling finding (verified): task tracking trips the interrupt watchdog
+
+0.3.210-heaptask panicked 90 s after boot with
+`Interrupt wdt timeout on CPU0`. The backtrace (addr2line, the build's ELF):
+
+1. `system_worker_wait` calls `esp_vfs_select`, which calls
+   `unregister_select` (IDF `usb_serial_jtag_vfs.c:450`).
+2. That function calls `free()` inside `portENTER_CRITICAL`.
+3. `free()` goes to `heap_caps_update_per_task_info_free`, which takes the
+   task-tracking mutex (`heap_task_info.c:407`).
+4. At that moment the audit dump held that mutex while printing.
+
+The boot guard entered Safe Mode (`core`). Before any action, the crash record
+and the cause were saved in `trace-archive/eabif/heaptask/`. Recovery was
+CLEAR, then REBOOT, then OTA to 0.3.212-eabif, which is VALID and in normal
+mode.
+
+The first SELECT of ota_0 was sent before CLEAR, against the order in
+[safe-mode.md](safe-mode.md), and left ota_0 INVALID. The OTA overwrote that
+slot. No data partition was touched.
+
+What this means:
+- Production and CI firmware are not affected: `HEAP_TASK_TRACKING` is off.
+- The per-task dump is cut off after `main`. It shows that `main` holds about
+  109 KiB of internal memory (88,832 + 20,216), most of it stacks and buffers
+  that `main` created for other tasks (blocks of 34,816, 14,848, 12,800, 4,352
+  and 12 × 992).
+- The Kconfig help of `ROUNDIE_HEAP_AUDIT` records the hazard.
+
+## 7. Recovery proposals (none applied; each needs its check first)
+
+Target: post-boot floor at least 64 KiB plus the measured 5.4 KiB transient
+plus a margin. That means recovering about **30 KiB** on `rep`.
+
+1. **LVGL pool 64 KiB.** First measure its peak use (`lv_mem_monitor`
+   `max_used`) over the launcher, the watch faces and the app UI. Then either:
+   - shrink it to the peak plus a margin; or
+   - move it to PSRAM (`LV_MEM_ADR`, or allocate it at boot).
+   Either option needs a render benchmark on the device (the 3E/O2 display
+   tests). Expected gain: 16 to 64 KiB. This is the largest lever.
+2. **Development diagnostic buffers, about 29 KiB, `rep` only.** Allocate them
+   when the diagnostic command runs, or put them in PSRAM
+   (`SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY` plus `EXT_RAM_BSS_ATTR`, a build
+   configuration change). Each one needs a check that no ISR,
+   Flash-disabled path or DMA uses it. Production `rep-nodev` already lacks
+   them.
+3. **USB storage import state, about 20 KiB.** Allocate it only when storage
+   mode is entered. In that mode the GUI shows only the storage screen.
+4. **Worker stacks.** Apply the M9 rule (peak plus 25 % of the size).
+   - system_worker 12,288 → 9,316 (about 2.9 KiB).
+   - io_worker 12,288 → 10,180 (about 2.1 KiB).
+   - These marks come from one diagnostic run. The OTA, package and storage
+     paths need their own marks first.
+   - The stacks stay internal (Flash writes).
+5. **Not proposed:**
+   - lowering the 64 KiB budget;
+   - moving audio DMA, the USB rings or the Flash-writing stacks to PSRAM;
+   - weakening the crash or log buffers;
+   - changing `SPIRAM_MALLOC_RESERVE_INTERNAL` (32 KiB). That pool counts as
+     internal free and keeps DMA allocations possible. Shrinking it moves no
+     memory.
+
+Pending experiments before any change:
+- LVGL peak use and the render cost from PSRAM. Accept if the frame time is
+  within the display gates of [display-performance.md](display-performance.md).
+- Stack marks on the OTA, package install and storage paths.
+- `log_ring` writer contexts, from the source and a test with the log hook
+  under load.
