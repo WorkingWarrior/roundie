@@ -44,7 +44,7 @@ static void audit_task(void *argument)
             heap_caps_print_all_task_stat(stdout);
 #endif
             heap_caps_print_heap_info(AUDIT_CAPS);
-            fflush(stdout);
+            fflush(stdout); /* vfs-ok: console stdout, not /storage */
             ESP_LOGI(TAG, "HEAPDUMP end");
         }
         vTaskDelay(pdMS_TO_TICKS(AUDIT_PERIOD_MS) > 0 ? pdMS_TO_TICKS(AUDIT_PERIOD_MS) : 1);
