@@ -186,3 +186,53 @@ Pending experiments before any change:
 - Stack marks on the OTA, package install and storage paths.
 - `log_ring` writer contexts, from the source and a test with the log hook
   under load.
+
+## 8. LVGL pool: peak use and a PSRAM placement experiment (2026-12-28)
+
+User decision of 2026-12-28: measure first, then decide. Board 98:7C, no
+debugger, USB power. Evidence: `trace-archive/heap-p1/lvmem/` and
+`trace-archive/heap-p1/lvpool/` (local, not in Git).
+
+**Peak use (verified, 0.3.213-lvmem, c77d65e with `ROUNDIE_HEAP_AUDIT`).**
+Workload: the three watch faces selected twice, the seven installed
+applications opened through the launcher twice (INJECTED selection, not
+touch proof), and the full REP4 runner (64/64 PASS, its fault cases
+included).
+- TLSF pool usable size 61,540–63,652 B of `LV_MEM_SIZE` 65,536.
+- Peak `max_used` **34,092 B** (during the REP4 runner's app UI steps);
+  33,6 KiB short of the pool. Largest free block at that moment 32,392 B,
+  fragmentation at most 16 %.
+- At boot the pool peaks at about 25 KB; the watch faces and launcher add
+  about 6 KB.
+- Limit of this evidence: the workload above, not every UI the platform
+  allows; an application UI with many objects can use more.
+
+**PSRAM placement experiment (verified, not committed).** The pool allocated
+from PSRAM at `lv_init` (`LV_MEM_POOL_ALLOC` = `heap_caps_malloc(...,
+MALLOC_CAP_SPIRAM)` through `LV_MEM_POOL_INCLUDE`; image 0.3.216-lvpsram,
+otherwise the same tree and options as 0.3.213-lvmem).
+- Static DIRAM 266,866 → 201,330 B (−65,536).
+- Internal heap after boot 77,119 → 142,655 B; minimum after the workload
+  39,892 → 105,428 B.
+- GUI full-frame benchmark on the home face (`roundie_display.py bench
+  200`, 5 runs per image, same session): handler mean 57.4–62.2 ms (PSRAM)
+  against 57.7–62.1 ms (internal), period mean 60.3–70.0 ms against
+  60.2–70.0 ms. No difference visible at this resolution; the runs are
+  bimodal (about 60 and 70 ms) in both images.
+- The launcher and face workload ran without error (14 app openings, 6
+  face selections); no panic.
+
+**Not measured (pending experiment).** GUI behaviour while Flash is being
+written. A cache-disabled window blocks PSRAM access; a GUI path that runs
+from IRAM (`main/lvgl_iram.lf`) and touches pool memory then waits too.
+The attempt to run the benchmark during a package upload failed: the serial
+port is exclusive, so the two host tools cannot run at once. Method needed:
+a firmware-side GUI stall measurement (maximum `lv_timer_handler` time)
+during a package install, both images. Acceptance criterion: no GUI stall
+beyond what the internal-pool image shows in the same test.
+
+**Options (decision open).**
+- Pool in PSRAM: +64 KiB internal, covers the 30 KiB target alone;
+  depends on the Flash-write test above.
+- Pool 64 → 48 KiB internal: +16 KiB, peak margin 14 KB (about 40 %);
+  needs another 14 KiB from proposals 2–4.
