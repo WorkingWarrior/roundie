@@ -5,3 +5,7 @@
  * and, once after the boot, the per-task internal allocations. No-op when
  * the option is off. */
 void roundie_heap_audit_start(void);
+
+/* GUI task only, after lv_timer_handler(): logs the LVGL built-in pool's
+ * peak use when it grows. No-op when the option is off. */
+void roundie_heap_audit_gui_poll(void);

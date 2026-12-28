@@ -12,6 +12,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/idf_additions.h"
+#include "lvgl.h"
 
 #define AUDIT_CAPS (MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)
 #define AUDIT_PERIOD_MS 5U
@@ -51,6 +52,27 @@ static void audit_task(void *argument)
     }
 }
 
+/* GUI task only (lv_mem_monitor walks the LVGL pool): once a second, the
+ * built-in pool's peak use, logged when it grows by a step. */
+void roundie_heap_audit_gui_poll(void)
+{
+    static int64_t next_us;
+    static size_t logged_peak;
+    int64_t now = esp_timer_get_time();
+    if (now < next_us) {
+        return;
+    }
+    next_us = now + 1000000;
+    lv_mem_monitor_t monitor;
+    lv_mem_monitor(&monitor);
+    if (logged_peak == 0 || monitor.max_used >= logged_peak + AUDIT_STEP_BYTES) {
+        logged_peak = monitor.max_used;
+        ESP_LOGI(TAG, "LVMEM t=%" PRId64 " peak=%zu used=%zu free=%zu biggest=%zu frag=%u total=%zu", now,
+                 monitor.max_used, monitor.total_size - monitor.free_size, monitor.free_size,
+                 monitor.free_biggest_size, (unsigned)monitor.frag_pct, monitor.total_size);
+    }
+}
+
 void roundie_heap_audit_start(void)
 {
     /* Stack and TCB in PSRAM: the audit takes no internal heap itself. */
@@ -61,6 +83,10 @@ void roundie_heap_audit_start(void)
 }
 #else
 void roundie_heap_audit_start(void)
+{
+}
+
+void roundie_heap_audit_gui_poll(void)
 {
 }
 #endif
