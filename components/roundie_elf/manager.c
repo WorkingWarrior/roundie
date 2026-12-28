@@ -21,6 +21,10 @@
 #include "roundie_trace.h"
 #include "log_ring.h"
 #include "roundie_elf_manifest.h"
+#if CONFIG_ROUNDIE_DISPATCH_HISTOGRAM
+#include "esp_heap_caps.h"
+#include "roundie_dispatch_hist.h"
+#endif
 
 /* ABI 4 limits (docs/device-services.md section 9.5): applications read them
  * from core limits(). The values are placeholders until F8 measures them per
@@ -145,6 +149,11 @@ static void core4_event_counters_rebase(void);
 /* Budget counters, under lock: this instance and every instance since boot. */
 static roundie_elf_budget_t budget;
 static roundie_elf_budget_t budget_boot;
+#if CONFIG_ROUNDIE_DISPATCH_HISTOGRAM
+/* Section 10.9 of docs/performance-tracing.md: PSRAM, so the internal heap is
+ * untouched; written only by the executor task, under the lock. */
+static roundie_dispatch_snapshot_t *dispatch;
+#endif
 static struct {
     void *pointer;
     uint32_t bytes;
@@ -262,6 +271,15 @@ bool roundie_elf_busy(void)
 
 bool roundie_elf_prepare(void)
 {
+#if CONFIG_ROUNDIE_DISPATCH_HISTOGRAM
+    /* Executor task, the only caller; allocated once, outside the lock. */
+    if (dispatch == NULL) {
+        dispatch = heap_caps_calloc(1, sizeof(*dispatch), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (dispatch == NULL) {
+            ESP_LOGW("elf", "dispatch histograms not allocated");
+        }
+    }
+#endif
     roundie_lock(&lock);
     if (!atomic_load(&allowed) || status.state != ROUNDIE_ELF_UNLOADED || status.instance == UINT32_MAX) {
         roundie_unlock(&lock);
@@ -275,6 +293,12 @@ bool roundie_elf_prepare(void)
     memset(&budget, 0, sizeof(budget));
     budget.instance = instance;
     budget_boot.instance = instance;
+#if CONFIG_ROUNDIE_DISPATCH_HISTOGRAM
+    if (dispatch != NULL) {
+        memset(dispatch, 0, sizeof(*dispatch));
+        dispatch->instance = instance;
+    }
+#endif
     status.instance = instance;
     status.completed = completed;
     status.unload_blocked = unload_blocked_total;
@@ -1543,6 +1567,43 @@ static void budget_latency(roundie_elf_budget_t *counters, uint32_t latency_us)
     }
 }
 
+/* Both latency call sites hold the lock; the instance histogram only. */
+static void dispatch_latency(uint32_t latency_us)
+{
+#if CONFIG_ROUNDIE_DISPATCH_HISTOGRAM
+    if (dispatch != NULL) {
+        roundie_dispatch_add(&dispatch->summary[ROUNDIE_DISPATCH_LATENCY], dispatch->bins[ROUNDIE_DISPATCH_LATENCY],
+                             latency_us);
+    }
+#else
+    (void)latency_us;
+#endif
+}
+
+#if CONFIG_ROUNDIE_DISPATCH_HISTOGRAM
+/* Copied in short locked pieces: the lock disables interrupts. */
+bool roundie_elf_dispatch_snapshot(roundie_dispatch_snapshot_t *out)
+{
+    const uint32_t piece = 64U;
+    if (dispatch == NULL) {
+        return false;
+    }
+    roundie_lock(&lock);
+    out->instance = dispatch->instance;
+    out->first_callback_us = dispatch->first_callback_us;
+    memcpy(out->summary, dispatch->summary, sizeof(out->summary));
+    roundie_unlock(&lock);
+    for (uint32_t kind = 0; kind < ROUNDIE_DISPATCH_KINDS; kind++) {
+        for (uint32_t first = 0; first < ROUNDIE_DISPATCH_BINS; first += piece) {
+            roundie_lock(&lock);
+            memcpy(&out->bins[kind][first], &dispatch->bins[kind][first], piece * sizeof(uint32_t));
+            roundie_unlock(&lock);
+        }
+    }
+    return true;
+}
+#endif
+
 void roundie_elf_budget(roundie_elf_budget_t *instance, roundie_elf_budget_t *boot)
 {
     roundie_lock(&lock);
@@ -1577,6 +1638,15 @@ static void callback_finished(int64_t started)
     roundie_lock(&lock);
     budget_callback(&budget, elapsed);
     budget_callback(&budget_boot, elapsed);
+#if CONFIG_ROUNDIE_DISPATCH_HISTOGRAM
+    if (dispatch != NULL) {
+        if (dispatch->summary[ROUNDIE_DISPATCH_CALLBACK].count == 0) {
+            dispatch->first_callback_us = elapsed;
+        }
+        roundie_dispatch_add(&dispatch->summary[ROUNDIE_DISPATCH_CALLBACK], dispatch->bins[ROUNDIE_DISPATCH_CALLBACK],
+                             elapsed);
+    }
+#endif
     roundie_unlock(&lock);
     callback_state(false);
 }
@@ -2032,6 +2102,7 @@ static uint32_t step4(int64_t now_us)
         roundie_lock(&lock);
         budget_latency(&budget, latency);
         budget_latency(&budget_boot, latency);
+        dispatch_latency(latency);
         roundie_unlock(&lock);
         callback_stack_top = (uintptr_t)__builtin_frame_address(0);
         callback_state(true);
@@ -2201,6 +2272,7 @@ uint32_t roundie_elf_step(int64_t now_us)
         roundie_lock(&lock);
         budget_latency(&budget, latency);
         budget_latency(&budget_boot, latency);
+        dispatch_latency(latency);
         roundie_unlock(&lock);
         callback_state(true);
         result = lifecycle.on_event(&context, &event);

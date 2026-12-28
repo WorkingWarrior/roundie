@@ -437,6 +437,93 @@ static void budget_reply(const char *id, esp_err_t error)
     }
 }
 
+#if CONFIG_ROUNDIE_DISPATCH_HISTOGRAM
+/* DISPATCH: the current instance's dispatch histograms (diagnostic option,
+ * docs/performance-tracing.md section 10.9). Per kind: count, maximum, sum,
+ * then the non-empty bins as [index,count]. Read after the instance stopped.
+ * Snapshot and reply live in PSRAM; worst case every bin is non-empty. */
+#define DISPATCH_RESPONSE (256U + ROUNDIE_DISPATCH_KINDS * ROUNDIE_DISPATCH_BINS * 18U)
+
+static size_t dispatch_kind(char *out, size_t capacity, const roundie_dispatch_snapshot_t *snapshot,
+                            roundie_dispatch_kind_t kind)
+{
+    const roundie_dispatch_summary_t *summary = &snapshot->summary[kind];
+    int added = snprintf(out, capacity, "[%" PRIu32 ",%" PRIu32 ",%" PRIu64 ",[", summary->count, summary->max_us,
+                         summary->sum_us);
+    if (added < 0 || (size_t)added >= capacity) {
+        return 0;
+    }
+    size_t length = (size_t)added;
+    bool first = true;
+    for (uint32_t bin = 0; bin < ROUNDIE_DISPATCH_BINS; bin++) {
+        uint32_t count = snapshot->bins[kind][bin];
+        if (count == 0) {
+            continue;
+        }
+        added = snprintf(out + length, capacity - length, "%s[%" PRIu32 ",%" PRIu32 "]", first ? "" : ",", bin, count);
+        if (added < 0 || (size_t)added >= capacity - length) {
+            return 0;
+        }
+        length += (size_t)added;
+        first = false;
+    }
+    added = snprintf(out + length, capacity - length, "]]");
+    if (added < 0 || (size_t)added >= capacity - length) {
+        return 0;
+    }
+    return length + (size_t)added;
+}
+
+static void dispatch_reply(const char *id, esp_err_t error)
+{
+    roundie_dispatch_snapshot_t *snapshot = heap_caps_malloc(sizeof(*snapshot), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    char *response = heap_caps_malloc(DISPATCH_RESPONSE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (snapshot == NULL || response == NULL) {
+        error = ESP_ERR_NO_MEM;
+    } else if (error == ESP_OK && !roundie_elf_dispatch_snapshot(snapshot)) {
+        error = ESP_ERR_INVALID_STATE;
+    }
+    size_t length = 0;
+    if (response != NULL) {
+        int added = 0;
+        if (error != ESP_OK) {
+            added = snprintf(response, DISPATCH_RESPONSE, "\n!RE1 %s %d {}\n", id, (int)error);
+            length = added > 0 && (size_t)added < DISPATCH_RESPONSE ? (size_t)added : 0;
+        } else {
+            added = snprintf(response, DISPATCH_RESPONSE, "\n!RE1 %s 0 {\"instance\":%" PRIu32 ",\"first_us\":%" PRIu32
+                             ",\"callback\":", id, snapshot->instance, snapshot->first_callback_us);
+            length = added > 0 && (size_t)added < DISPATCH_RESPONSE ? (size_t)added : 0;
+            size_t part = length > 0 ? dispatch_kind(response + length, DISPATCH_RESPONSE - length, snapshot,
+                                                     ROUNDIE_DISPATCH_CALLBACK) : 0;
+            length = part > 0 ? length + part : 0;
+            if (length > 0) {
+                added = snprintf(response + length, DISPATCH_RESPONSE - length, ",\"latency\":");
+                length = added > 0 && (size_t)added < DISPATCH_RESPONSE - length ? length + (size_t)added : 0;
+            }
+            part = length > 0 ? dispatch_kind(response + length, DISPATCH_RESPONSE - length, snapshot,
+                                              ROUNDIE_DISPATCH_LATENCY) : 0;
+            length = part > 0 ? length + part : 0;
+            if (length > 0) {
+                added = snprintf(response + length, DISPATCH_RESPONSE - length, "}\n");
+                length = added > 0 && (size_t)added < DISPATCH_RESPONSE - length ? length + (size_t)added : 0;
+            }
+        }
+        /* The reply is larger than the driver's buffer: write it in pieces,
+         * giving up when the host stops reading. */
+        size_t sent = 0;
+        while (sent < length) {
+            int written = usb_serial_jtag_write_bytes(response + sent, length - sent, pdMS_TO_TICKS(100));
+            if (written <= 0) {
+                break;
+            }
+            sent += (size_t)written;
+        }
+    }
+    heap_caps_free(response);
+    heap_caps_free(snapshot);
+}
+#endif
+
 /* APPDATA <package id> <name>: the contents of an ABI 4 application's private
  * file (docs/device-services.md section 12.12), at most APPDATA_MAX bytes, in
  * hex. Hardware tests read the report a diagnostic application wrote through
@@ -563,6 +650,16 @@ void roundie_elf_command(char *line, bool discard)
         appdata_reply(command.id, appdata_error, appdata_error == ESP_OK ? runtime + 8 : NULL);
         return;
     }
+#if CONFIG_ROUNDIE_DISPATCH_HISTOGRAM
+    if (strcmp(runtime, "DISPATCH") == 0) {
+        char frame[21];
+        memcpy(frame, line, 14);
+        memcpy(frame + 14, "STATUS", 7);
+        esp_err_t dispatch_error = roundie_transfer_parse(frame, discard, "!RE1 ", "RUN", &command);
+        dispatch_reply(command.id, dispatch_error);
+        return;
+    }
+#endif
     if (strcmp(runtime, "BUDGET") == 0) {
         char frame[21];
         memcpy(frame, line, 14);

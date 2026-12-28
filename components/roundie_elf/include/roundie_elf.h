@@ -228,6 +228,13 @@ typedef struct {
  * prepared) and of all instances since boot. Either pointer may be NULL. */
 void roundie_elf_budget(roundie_elf_budget_t *instance, roundie_elf_budget_t *boot);
 
+#include "roundie_dispatch_hist.h"
+/* The current instance's dispatch histograms; defined only with
+ * CONFIG_ROUNDIE_DISPATCH_HISTOGRAM (diagnostic option). Consistent
+ * only once the instance no longer runs callbacks: copied in pieces. False
+ * when the PSRAM block could not be allocated. */
+bool roundie_elf_dispatch_snapshot(roundie_dispatch_snapshot_t *out);
+
 /* Local wall time for REP3_CAP_CLOCK applications. The source is sampled by the
  * executor at most once per second, outside native callbacks; it returns false
  * while wall time is not valid. revision changes on time sync or zone change. */

@@ -42,6 +42,18 @@ config ROUNDIE_REP4_CALLBACK_BUDGET_US
         reported by core limits(). Callbacks over it are counted in the
         executor budget statistics and logged; it is not enforced.
 
+config ROUNDIE_DISPATCH_HISTOGRAM
+    bool "Dispatch histograms (diagnostic)"
+    depends on ROUNDIE_DEV_PACKAGES
+    default n
+    help
+        Diagnostic builds only (docs/performance-tracing.md section 10.9):
+        per application instance, histograms of the callback duration and
+        the queue latency (8 us bins up to 4088 us and an overflow bin),
+        with count, sum, maximum and the first callback's duration, read
+        through RE1 DISPATCH. 4 KiB in PSRAM, allocated at the first load;
+        two counter updates per event under the existing executor lock.
+
 config ROUNDIE_REP4_BATCH_US
     int "Event batch budget in microseconds"
     range 0 100000
