@@ -231,6 +231,28 @@ a firmware-side GUI stall measurement (maximum `lv_timer_handler` time)
 during a package install, both images. Acceptance criterion: no GUI stall
 beyond what the internal-pool image shows in the same test.
 
+**Flash-write GUI test: method and acceptance criterion (fixed 2026-12-28,
+before any data).** Runner `tools/hardware_validation/run_gui_flash_stall.py`.
+The firmware's own full-frame benchmark (`RP1 BENCH`) runs on the device
+while the host writes Flash; the host reads the result after the write, so
+the serial port is never shared.
+- Images: 0.3.213-lvmem (pool internal) and 0.3.216-lvpsram (pool in PSRAM),
+  same tree and options otherwise; alternated, two passes each.
+- Per pass, three repetitions of: idle `BENCH 300`; `BENCH 1000` during an
+  OTA upload of the running image to the other slot (erase and write of the
+  whole slot, no activation); `BENCH 300` during a package upload and
+  install (LittleFS writes), the package removed afterwards.
+- Accept the PSRAM pool only if all of these hold:
+  1. every benchmark completes all frames with 0 display errors, and the
+     device log shows no panic, watchdog or reset in either image;
+  2. during OTA and package writes, the PSRAM image's maximum frame period
+     is at most 1.10 × the internal image's maximum in the same case;
+  3. during those writes, the PSRAM image's mean frame period is at most
+     1.10 × the internal image's mean in the same case;
+  4. the OTA upload and the package install succeed in both images.
+- If any check fails, the pool stays internal and the data goes back to the
+  user.
+
 **Options (decision open).**
 - Pool in PSRAM: +64 KiB internal, covers the 30 KiB target alone;
   depends on the Flash-write test above.
