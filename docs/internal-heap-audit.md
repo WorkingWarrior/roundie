@@ -200,7 +200,7 @@ touch proof), and the full REP4 runner (64/64 PASS, its fault cases
 included).
 - TLSF pool usable size 61,540–63,652 B of `LV_MEM_SIZE` 65,536.
 - Peak `max_used` **34,092 B** (during the REP4 runner's app UI steps);
-  33,6 KiB short of the pool. Largest free block at that moment 32,392 B,
+  31,444 B below `LV_MEM_SIZE`. Largest free block at that moment 32,392 B,
   fragmentation at most 16 %.
 - At boot the pool peaks at about 25 KB; the watch faces and launcher add
   about 6 KB.
