@@ -12,6 +12,15 @@ made afterwards by tools/dispatch_gate.py from the two reports.
 
 usage: run_dispatch_v2.py --port PORT --log LOG --elf-dir DIR --out DIR
                           --baseline BUILD_DIR --candidate BUILD_DIR [--boots 10]
+                          [--baseline-elf-dir DIR] [--baseline-tools DIR]
+
+The same rep4_bench ELF serves both images where the baseline accepts it.
+A baseline from before an application-format change rejects the current
+ELF; --baseline-elf-dir then names one built from the baseline's own tree
+(same bench.c), and the report records which ELF each boot used.
+--baseline-tools names that tree's tools/ directory: its roundie_package.py
+builds, checks and uploads the baseline package, since the current one
+rejects the older manifest declaration on the host.
 """
 import argparse
 import hashlib
@@ -78,14 +87,39 @@ class GateRunner(run_rep4_diag.Runner):
         return {"run": index, "instance": instance, "seconds": round(time.monotonic() - started, 2),
                 "requirements": requirements, "account": account, "dispatch": histograms}
 
+    def tool(self, name, *arguments, timeout=120, check=True):
+        if name != "roundie_package.py":
+            return super().tool(name, *arguments, timeout=timeout, check=check)
+        package_tool = getattr(self, "package_tool", run_rep4_diag.TOOLS / name)
+        command = [sys.executable, str(package_tool), "--port", self.port, *arguments]
+        for attempt in range(3):
+            result = subprocess.run(command, capture_output=True, text=True, timeout=timeout)
+            transient = "response timeout" in result.stderr or "cannot open" in result.stderr
+            if result.returncode == 0 or not transient:
+                break
+            time.sleep(1.0 + attempt)
+        if check and result.returncode != 0:
+            raise RuntimeError(f"{name} {' '.join(arguments)}: {result.stdout[-400:]} {result.stderr[-400:]}")
+        return result
+
+    def package(self, elf, package_id, name):
+        rpk = self.work / f"{package_id}.rpk"
+        subprocess.run([sys.executable, str(self.package_tool), "build", str(elf), "--output", str(rpk),
+                        "--id", package_id, "--name", name, "--version", "1.0.0"], check=True, capture_output=True)
+        return rpk
+
     def boot(self, label, target, index):
+        self.elf_dir = Path(target["elf_dir"])
+        self.package_tool = Path(target["tools"]) / "roundie_package.py"
         status = self.boot_into(target)
         admitted = self.wait_admitted(120)
         time.sleep(IDLE_S)
+        bench_elf = self.elf_dir / "rep4_bench.app.elf"
         record = {"image": label, "index": index, "version": target["version"], "running": status.get("running"),
+                  "bench_elf_sha256": hashlib.sha256(bench_elf.read_bytes()).hexdigest(),
                   "admitted": admitted, "power": self.json_tool("roundie_power.py", "status", check=False),
                   "battery": self.json_tool("roundie_gauge.py", "battery", check=False), "runs": []}
-        self.install(self.elf_dir / "rep4_bench.app.elf", run_rep4_diag.BENCH_ID, "REP4 bench")
+        self.install(bench_elf, run_rep4_diag.BENCH_ID, "REP4 bench")
         try:
             for run in range(RUNS):
                 record["runs"].append(self.bench_run(run + 1))
@@ -104,11 +138,17 @@ def main():
     parser.add_argument("--baseline", required=True)
     parser.add_argument("--candidate", required=True)
     parser.add_argument("--boots", type=int, default=10)
+    parser.add_argument("--baseline-elf-dir", help="rep4_bench built from the baseline's tree (default --elf-dir)")
+    parser.add_argument("--baseline-tools", help="the baseline tree's tools/ directory (default this tree's)")
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     args.report = str(args.out / "runner.json")
     runner = GateRunner(args)
     targets = {"baseline": image(args.baseline), "candidate": image(args.candidate)}
+    targets["baseline"]["elf_dir"] = args.baseline_elf_dir or args.elf_dir
+    targets["candidate"]["elf_dir"] = args.elf_dir
+    targets["baseline"]["tools"] = args.baseline_tools or str(run_rep4_diag.TOOLS)
+    targets["candidate"]["tools"] = str(run_rep4_diag.TOOLS)
     if targets["baseline"]["version"] == targets["candidate"]["version"]:
         raise SystemExit("baseline and candidate need distinct versions to verify each boot")
     reports = {label: {"image": {k: str(v) for k, v in target.items()}, "boots": []}
