@@ -41,6 +41,8 @@ Długie próby planujemy tak, by nie blokowały implementacji: soak działa na p
 
 **Stan zadań z 2026-12-17 (2026-12-18).** QMI8658: przyczyna „wstrzymanych startów” potwierdzona: pierwszy odczyt po stopie zwraca ostatnią próbkę poprzedniego przebiegu (STATUSINT 0x03, znacznik 250), 6 z 60 takich startów; poprawka (odczyt do GZ_H po włączeniu czujników, datasheet §11.5 4c) dała 0 z 60, 121 PASS / 0 FAIL. Słowa 0x8000 ani `gyro-rest` nie wystąpiły w 300 startach z zapisem surowym, więc związek `gyro-rest` z tą blokadą pozostaje hipotezą, a pozycja otwarta ([postęp](progress.md)). Pamięć wewnętrzna: audyt w [internal-heap-audit.md](internal-heap-audit.md); około 58 KiB wzrostu statycznego i 24 KiB dynamicznego względem M9, 91 % deficytu powstaje w pierwszych 1,45 s rozruchu; propozycje odzyskania czekają na pomiary i decyzję, P1 otwarty. Bramka dispatch v2: [performance-tracing.md §10.9](performance-tracing.md), czeka na akceptację.
 
+**Decyzje użytkownika 2026-12-28.** Bramka dispatch v2 ([performance-tracing.md §10.9](performance-tracing.md)) zaakceptowana w całości; zastępuje względne kryterium dispatch bramki E5b.2, wymagania bezwzględne (0 przekroczeń budżetu, 0 zgubionych) zostają. Pamięć wewnętrzna: najpierw pomiar (szczytowe zużycie puli LVGL i koszt renderowania), potem decyzja o drodze odzyskania; bez zmian w budżecie 64 KiB.
+
 **Co może iść dalej mimo odroczonej bramki 72 h.** EABI-F (przegląd kontraktu, testy hosta i buildy) nie zależy od długiej próby. E6 może ruszyć po EABI-F; jego bramka sprzętowa jest osobna. Rzeczywiste zależności zostają: pełne GO E5b.2 wymaga soaku 72 h, a zamrożenie ABI 4 wymaga pełnej kwalifikacji wraz z walidacją współbieżności usług.
 
 ## E0 — baza obu płytek i runner

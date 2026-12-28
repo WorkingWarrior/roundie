@@ -543,11 +543,13 @@ Status of 10.8: superseded by 10.9 on the user's instruction of 2026-12-17
 (12:33Z: per-callback distributions, tail percentiles, boots as dependent
 units, a tolerance from the runtime's requirements). Kept for the record.
 
-### 10.9 Dispatch regression gate v2 (PROPOSAL, pending user acceptance)
+### 10.9 Dispatch regression gate v2 (decision: accepted 2026-12-28)
 
-Status: proposal of 2026-12-18. Nothing is implemented or measured for it;
-the E5b.2 gate in roadmap.md stays as written and OPEN until the user
-accepts a definition. The 2026-12-16 A/B is not repeated for it.
+Status: proposed 2026-12-18; **accepted by the user on 2026-12-28 as
+written**, including the three *decision* allocations, the 140 events/s
+assumption and the diagnostic histogram option. It replaces the relative
+dispatch criterion of the E5b.2 gate (roadmap.md); the absolute requirements
+stay. The gate is OPEN until the protocol below has been run.
 
 **What is measured.** rep4_bench (examples/rep4_diag_elf/bench.c): an empty
 callback driven by a 50 ms core timer and the motion stream. Two quantities
@@ -624,10 +626,27 @@ each boot: registry `allowed` 1, 30 s idle, then 4 runs of 60 s.
 
 **Cost.** About 6 minutes per boot, about 2 hours per A/B; no multi-day run.
 
-**Open for the user.** Accept or change: the three *decision* allocations
+**Accepted by the user (2026-12-28):** the three *decision* allocations
 (10 % of the shortest period, 2 % CPU at 140 events/s, δ = 10 % of the
 limit), the 140 events/s assumption, and adding the diagnostic histogram
 option to the executor.
+
+**Implementation (2026-12-28, before any gate data).**
+`CONFIG_ROUNDIE_DISPATCH_HISTOGRAM` (manager.c, dispatch_hist.c); readout
+`RE1 DISPATCH` (`tools/roundie_dispatch.py`), next to `RE1 BUDGET`: the
+counters belong to the runtime diagnostics, so the "RS1 line" of the text
+above is implemented on RE1. Runner `tools/hardware_validation/run_dispatch_v2.py`,
+decision `tools/dispatch_gate.py`, host tests `tests/test_dispatch_gate.py`.
+Fixed before data:
+- Quantiles are the upper edge of the bin holding the ceil(q·N)-th value,
+  capped by the exact maximum (overestimate at most 8 µs).
+- The first callback after each load, a single value, is checked against
+  the per-event duration limit (1000 µs, the callback P99.9 limit).
+- The exact Mann–Whitney bound assumes no ties; per-boot P99.9 values are
+  multiples of 8 µs and can tie, which makes the bound approximate.
+- Baseline: d251cb2 (E5b.1, the baseline of the 2026-12-16 A/B) with the
+  instrumentation applied unchanged (`0.3.215-e5b1base-disp`); candidate:
+  `eabi` with the option (`0.3.214-disp`). Same rep4_bench ELF for both.
 
 ## 11. E5b.2: audit of the event-driven architecture
 
