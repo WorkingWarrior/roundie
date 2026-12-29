@@ -2245,14 +2245,157 @@ ADC. The entropy of the source is not measured.
 
 ### 12.14 `network`, `http`, `media`
 
-- `network`: connectivity state and a connectivity lease (keeps Wi-Fi up for
-  the instance; policy-capped like §11). `http` operations take network demand
-  implicitly; an application needs the lease only to keep a connection warm.
-- `http`: request as an operation; response headers and body read in chunks
-  after completion; cancellation acknowledged by the worker (§8.2).
 - `media`: one decoded stream as a session; it is a client of the audio arbiter
   at `FOREGROUND_APP` priority, so an application cannot hold both a media
   session and an `audio_out` stream.
+
+`network` and `http` are detailed below. **Status: PROPOSED (2026-12-29),
+waiting for the user's decision; nothing is implemented.**
+
+#### 12.14.1 Scope of 1.0
+
+In: Wi-Fi station, HTTPS `GET` and `POST`, connectivity state, credentials set
+from Roundie Manager, time from SNTP when the clock is unknown.
+
+Out, each addable later as a minor or a new service: plain `http://`, sockets,
+servers, WebSocket, streaming bodies, application-provided certificates or
+client certificates, self-signed servers, Wi-Fi scan or SSID visible to
+applications, the connectivity lease, SoftAP or BLE provisioning, enterprise
+Wi-Fi, captive portals, BLE.
+
+#### 12.14.2 `network` 1.0 (state only)
+
+`get_state` and a change subscription. State: `NO_CONFIG`, `IDLE` (configured,
+radio off), `CONNECTING`, `ONLINE`, `FAILED`; a failure reason and a signal
+level 0..4. No SSID, MAC or address. `IDLE` is normal: submitting a request
+connects. The lease of the first draft moves to a later minor.
+
+#### 12.14.3 `http` 1.0
+
+```text
+submit(instance, request, &operation)
+cancel(instance, operation)
+read(instance, operation, offset, buffer, capacity, &bytes)   after completion
+core->handle_close(operation)                                 frees the response
+```
+
+| Request field | Limit (proposed) |
+|---|---|
+| method | `GET`, `POST` |
+| URL, `https://` only | 512 B |
+| extra headers (`Name: value` lines; `Host`, `Content-Length`, `Connection`, `Transfer-Encoding` refused) | 1 KiB |
+| body (`POST`) | 4 KiB |
+| timeout, whole operation including connect | default 15 s, max 30 s |
+
+Completion is delivered exactly once with the HTTP status, the body length and
+a reason: none, no configuration, no network, time unknown, DNS, connect,
+certificate, timeout, response too large, redirect refused. Any HTTP status is
+a successful operation. Redirects: at most 3, `https` only; extra headers are
+dropped when the host changes. Response headers are not exposed in 1.0.
+
+Per instance: one operation in flight (a second one gets `REP_ERR_BUSY`), a
+response of at most 64 KiB held in PSRAM under its own limit (not the core
+heap quota; a larger response fails and keeps nothing). Across the system: one
+worker, so one request at a time.
+
+#### 12.14.4 Permission and user control
+
+`NETWORK` permission (§7.2), shown by Manager at install. One global Wi-Fi
+switch in Quick Settings; while off, `http` and `network` report
+`DISABLED_GLOBALLY` and a running request completes as no network. No
+per-application switch and no domain allowlist in 1.0: the applications are
+trusted native code (§7.1).
+
+#### 12.14.5 Radio policy
+
+On demand. The radio is off until a request (or a time sync) needs it, and is
+stopped and de-initialised 10 s after the last one, which also returns the
+driver's buffers. Modem sleep (`WIFI_PS_MIN_MODEM`) while connected. A
+failed connection is not retried until the next request.
+
+#### 12.14.6 Credentials
+
+Up to 4 networks (WPA2 or WPA3 Personal, or open), written by Roundie Manager
+over USB and kept in NVS. Write-only: the device reports SSIDs, never a
+password, and logs neither passwords nor URLs or headers. **NVS is not
+encrypted** (no Flash encryption), so anyone with the device and a USB cable
+can read the passwords from Flash. The package protocol Manager uses today
+exists only in development builds (`ROUNDIE_DEV_PACKAGES`); production
+provisioning stays open until that transport is decided.
+
+#### 12.14.7 TLS and time
+
+ESP-IDF certificate bundle, "most common" subset (about 38 roots); it is
+updated only with the firmware. Server name and chain are always verified;
+there is no switch to skip it. `CONFIG_MBEDTLS_HAVE_TIME_DATE` must be turned
+on: it is off by default in IDF 6.1, and certificate validity dates are then
+ignored. Without a trusted clock (1.75C after power loss) the system first
+syncs by SNTP; if that fails the request ends with "time unknown". SNTP is not
+authenticated: an attacker on the same network could move the clock, which
+weakens expiry checks only.
+
+#### 12.14.8 Lifecycle and power
+
+- STOP: a `GET` is cancelled; a `POST` accepted before STOP still runs
+  detached (§8.3), bounded by its timeout, and its result is discarded.
+- SUSPEND: the request runs, completion is held.
+- Screen off: nothing changes.
+- Light sleep, OTA, USB storage mode, restart: the worker aborts the request
+  (also a detached `POST`) and stops the radio first. A request never blocks
+  an explicit sleep. No application stays loaded across sleep (V11).
+- Safe Mode never starts the network.
+
+#### 12.14.9 Memory (estimate, not measured)
+
+Verified: the lowest internal free heap under the REP4 suite is 76,540 B on
+the 1.85B `rep` image ([internal-heap-audit.md](internal-heap-audit.md) §8),
+**11,004 B above the 64 KiB floor**.
+
+Configuration assumed: `SPIRAM_TRY_ALLOCATE_WIFI_LWIP` (forces static TX
+buffers, allocated from PSRAM first), static RX buffers reduced from 16 to 6,
+`ESP_WIFI_IRAM_OPT` and `ESP_WIFI_RX_IRAM_OPT` off (about 15 + 16 KB IRAM),
+`MBEDTLS_EXTERNAL_MEM_ALLOC`, `MBEDTLS_DYNAMIC_BUFFER`, HTTP worker stack in
+PSRAM (it writes no Flash).
+
+| Internal SRAM while a request runs | Estimate |
+|---|---|
+| static RX buffers, 6 × 1.6 KB (IDF Kconfig figure) | about 10 KB |
+| Wi-Fi, TCP/IP and event task stacks | about 12 KB |
+| driver allocations, static data and remaining IRAM code | 20–35 KB |
+| TLS internal (crypto DMA buffers; the session itself in PSRAM) | 0–5 KB |
+| **total** | **about 40–60 KB** |
+
+So the floor would be missed by roughly **30–50 KB** unless memory is
+recovered. Candidates: the development diagnostic buffers (about 29 KB, `rep`
+only, absent from `rep-nodev`) and worker stacks (about 5 KB),
+internal-heap-audit §7. They may not be enough. PSRAM: the IDF
+`https_request` example uses about 42 KB of heap, 22 KB with dynamic buffers
+([mbedTLS guide](https://docs.espressif.com/projects/esp-idf/en/v6.1/esp32s3/api-reference/protocols/mbedtls.html)),
+plus the 64 KiB response. Flash: Wi-Fi, lwIP, TLS and the bundle grow the
+image by an amount still to be measured (slot 3.5 MiB).
+
+#### 12.14.10 Energy (estimate, not measured)
+
+Wi-Fi transmit peaks are 283–340 mA (ESP32-S3 datasheet, chip level);
+receive is assumed to be about 100 mA. One request with a 2–4 s connect and
+the 10 s linger is then of the order of 0.2–0.4 mAh; one per minute would be
+10–25 mAh/h on the 600 mAh cell of the 1.85B. There is no current meter, so
+this stays PENDING.
+
+#### 12.14.11 Implementation slices
+
+Each slice: unit tests once and one short smoke.
+
+| # | Slice | Done when |
+|---|---|---|
+| N0 | Measurement spike on the 1.85B, not merged: the configuration above, connect, one verified HTTPS `GET` | Internal minimum ≥ 64 KiB with the REP4 suite and a request at the same time; image size recorded. **If it fails, stop and return to the user.** |
+| N1 | `rep_network`: credential store, on-demand connect state machine (host-testable), global switch, USB command | connects, loses the access point, reconnects on the next request, radio off when idle |
+| N2 | Manager: Wi-Fi page | a network added from Manager works |
+| N3 | SNTP into `roundie_time`, certificate dates on | request succeeds starting from an unknown clock |
+| N4 | `network` 1.0 and `http` 1.0, SDK headers, desktop fake transport | host tests for limits, cancel, STOP; on the board a good request, a bad certificate, a timeout |
+| N5 | Sample application fetching a short text | runs on the 1.85B from Manager |
+
+1.75C: BLOCKED (no board verification).
 
 ## 13. Concurrency model (SPECIFIED)
 

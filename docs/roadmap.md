@@ -322,6 +322,8 @@ Porównać wartość grafiki, sieci i radia z wynikami obu płytek. Użyć delty
 
 ## E7a/b/c — Wi-Fi, czas, HTTPS
 
+**Projekt do akceptacji (2026-12-29):** zakres 1.0, interfejs, limity, szacunek pamięci i podział na kroki N0–N5 są w [device-services.md §12.14](device-services.md). Decyzja o kolejności (przed zamrożeniem ABI 4 czy po nim) należy do użytkownika.
+
 Wspólny zakres obejmuje worker sieciowy, konfigurację z Managera, ograniczone operacje i anulowanie z potwierdzeniem. Aktywne zadanie może czasowo blokować light sleep. Po zamknięciu usługi wracają do stanu spoczynkowego. Każda podbramka obejmuje na obu płytkach pamięć oraz prąd podczas pracy, po zwolnieniu zasobów i w light sleep.
 
 | Etap | Zakres i aplikacja | Bramka | Zależności i ryzyko |
