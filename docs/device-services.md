@@ -1283,6 +1283,9 @@ maximum 229 µs, PSRAM back to the pre-launch level after unload.
 **PENDING:** real touch, a visual check (the frames' pixels on the panel),
 suspend/resume with a view, the 1.75C board, input on a `CANVAS` widget.
 
+**Decision (user, 2026-12-29).** In `ui` 1.0 removing the whole view is
+enough; single widgets are not removed.
+
 ### 12.3 `display`
 
 `describe`: logical size, shape, visible radius, safe inset, baseline pixel
