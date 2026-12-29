@@ -117,6 +117,21 @@ static void count_error(void)
     portEXIT_CRITICAL(&status_lock);
 }
 
+/* esp_codec_dev 1.6.2 marks the device open before it configures the codec
+ * (set_fs, enable over I2C); a failed open stays half open and the next open
+ * returns OK without configuring anything. Close it on failure, and log
+ * which step failed so a session that ends FAILED can be traced. */
+static bool codec_open(esp_codec_dev_sample_info_t *format, const char *what)
+{
+    int result = esp_codec_dev_open(device, format);
+    if (result != ESP_CODEC_DEV_OK) {
+        ESP_LOGE(TAG, "%s: codec open failed (%d)", what, result);
+        esp_codec_dev_close(device);
+        return false;
+    }
+    return true;
+}
+
 /* One note through the open codec. False after a write failure. */
 static bool play_note(uint32_t frequency_hz, uint32_t duration_ms, uint32_t sample_rate, int16_t *chunk)
 {
@@ -154,7 +169,7 @@ static void play(const tone_request_t *request)
         .sample_rate = sample_rate,
     };
     /* Opening the codec also switches the amplifier on and enables I2S. */
-    if (esp_codec_dev_open(device, &format) != ESP_CODEC_DEV_OK) {
+    if (!codec_open(&format, "tone")) {
         count_error();
     } else {
         if (esp_codec_dev_set_out_vol(device, (float)volume) != ESP_CODEC_DEV_OK) {
@@ -330,7 +345,7 @@ static void stream_service(void)
                 .sample_rate = stream.sample_rate,
             };
             uint8_t volume = codec_volume_for_master();
-            if (esp_codec_dev_open(device, &format) != ESP_CODEC_DEV_OK) {
+            if (!codec_open(&format, "stream")) {
                 count_error();
                 stream_release(ROUNDIE_AUDIO_END_FAILED);
                 return;
@@ -349,14 +364,19 @@ static void stream_service(void)
             size_t got = roundie_ring_read(&stream.ring, pcm, chunk_bytes);
             uint32_t frames = (uint32_t)(got / ((size_t)stream.channels * sizeof(int16_t)));
             roundie_pcm_to_stereo(pcm, frames, stream.channels, stream.gain_q15, stereo);
-            if (frames > 0 && esp_codec_dev_write(device, stereo, (int)(frames * 2U * sizeof(int16_t))) != ESP_CODEC_DEV_OK) {
+            int written = frames > 0 ? esp_codec_dev_write(device, stereo, (int)(frames * 2U * sizeof(int16_t))) :
+                ESP_CODEC_DEV_OK;
+            if (written != ESP_CODEC_DEV_OK) {
+                ESP_LOGE(TAG, "stream: codec write failed (%d)", written);
                 count_error();
                 stream_release(ROUNDIE_AUDIO_END_FAILED);
                 return;
             }
         } else if (action == ROUNDIE_PLAYBACK_ACTION_SILENCE) {
             memset(stereo, 0, sizeof(stereo));
-            if (esp_codec_dev_write(device, stereo, (int)sizeof(stereo)) != ESP_CODEC_DEV_OK) {
+            int written = esp_codec_dev_write(device, stereo, (int)sizeof(stereo));
+            if (written != ESP_CODEC_DEV_OK) {
+                ESP_LOGE(TAG, "stream: codec silence write failed (%d)", written);
                 count_error();
                 stream_release(ROUNDIE_AUDIO_END_FAILED);
                 return;

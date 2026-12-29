@@ -145,6 +145,9 @@ static void capture_task(void *unused)
             int opened = esp_codec_dev_open(microphone, &format);
             vTaskPrioritySet(NULL, TASK_PRIORITY);
             if (opened != ESP_CODEC_DEV_OK) {
+                /* esp_codec_dev 1.6.2 leaves a failed open half open (audio.c). */
+                ESP_LOGE(TAG, "codec open failed (%d)", opened);
+                esp_codec_dev_close(microphone);
                 count_error();
                 release(ROUNDIE_AUDIO_END_FAILED);
                 continue;
@@ -157,7 +160,9 @@ static void capture_task(void *unused)
         }
         /* Blocks for one chunk (16 ms at 16 kHz); bounded by the driver's
          * 1 s timeout if the clocks stopped. */
-        if (esp_codec_dev_read(microphone, stereo, (int)sizeof(stereo)) != ESP_CODEC_DEV_OK) {
+        int read = esp_codec_dev_read(microphone, stereo, (int)sizeof(stereo));
+        if (read != ESP_CODEC_DEV_OK) {
+            ESP_LOGE(TAG, "codec read failed (%d)", read);
             count_error();
             release(ROUNDIE_AUDIO_END_FAILED);
             continue;
