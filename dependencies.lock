@@ -156,6 +156,6 @@ direct_dependencies:
 - joltwallet/littlefs
 - lvgl/lvgl
 - waveshare/esp_lcd_touch_cst9217
-manifest_hash: 9b757eec6f6b0099d01a3b580a8d08a941c3161916a8c9602676a9710c44fa7a
+manifest_hash: 688f6ca86f2b670b24af3c342d561ac2c22a8915d736ffc9e7d7ce05ec000f76
 target: esp32s3
 version: 3.0.0
