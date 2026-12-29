@@ -102,6 +102,14 @@ static void check_pmic(void)
     assert(!board_pmic_charging((const uint8_t[]){0x08, 0x14})); /* device: standby, done */
     assert(!board_pmic_charging((const uint8_t[]){0x08, 0x55})); /* device: discharging */
     assert(!board_pmic_charging((const uint8_t[]){0x08, 0x60}));
+    /* 0x00 bit 5 VBUS good, 0x01 bits 2..0 charge state (device histories). */
+    assert(board_pmic_vbus_good((const uint8_t[]){0x38, 0x33}));
+    assert(board_pmic_vbus_good((const uint8_t[]){0x28, 0x14}));
+    assert(!board_pmic_vbus_good((const uint8_t[]){0x18, 0x55}));
+    assert(board_pmic_charge_done((const uint8_t[]){0x28, 0x14}));
+    assert(!board_pmic_charge_done((const uint8_t[]){0x38, 0x33}));
+    assert(!board_pmic_charge_done((const uint8_t[]){0x18, 0x55}));
+    assert(!board_pmic_charge_done((const uint8_t[]){0x28, 0x15}));
     assert(!board_pmic_discharging((const uint8_t[]){0x08, 0x00}));
     assert(!board_pmic_discharging((const uint8_t[]){0x08, 0x20}));
     assert(board_pmic_discharging((const uint8_t[]){0x08, 0x40}));

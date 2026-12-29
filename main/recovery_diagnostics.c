@@ -3,6 +3,7 @@
 #include <stdatomic.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "driver/usb_serial_jtag.h"
 #include "esp_heap_caps.h"
@@ -17,10 +18,16 @@
 #include "esp_timer.h"
 #include "sdkconfig.h"
 #include "roundie_elf_crash.h"
+#if CONFIG_ROUNDIE_DEV_ELF
+#include "roundie_board.h"
+#endif
+#include "io_worker.h"
+#include "input_latency.h"
 #if CONFIG_ROUNDIE_APP_RUNTIME
 #include "app_runtime.h"
 #include "roundie_elf.h"
 static bool deferred_safe_restart;
+static int64_t deferred_safe_deadline_us;
 #endif
 
 /* HEALTH counters. The callback runs in the failing caller's context, so it
@@ -33,6 +40,7 @@ static atomic_uint_least32_t failed_allocation_caps;
  * not found reports -1. */
 static const char *const HEALTH_TASKS[] = {
     "main", "system_worker", "rep_executor", "audio", "esp_timer", "ipc0", "ipc1", "IDLE0", "IDLE1",
+    "io_worker", "motion", /* E5b.2: soak stack margins */
 };
 
 static void count_failed_allocation(size_t size, uint32_t caps, const char *function_name)
@@ -102,9 +110,13 @@ static int append_health(char *response, size_t capacity, int length)
         usable_min = free_bytes > red_zone ? free_bytes - red_zone : 0;
     }
     added = snprintf(response + length, capacity - (size_t)length,
-                     "},\"executor_guard\":{\"armed\":%lu,\"limit\":%lu,\"usable_min\":%ld,\"spurious\":%lu}",
+                     "},\"executor_guard\":{\"armed\":%lu,\"limit\":%lu,\"usable_min\":%ld,\"spurious\":%lu,"
+                     "\"deferred\":%lu,\"off_max_us\":%lu,\"off_ms\":%lu}",
                      (unsigned long)guard.armed, (unsigned long)guard.limit, usable_min,
-                     (unsigned long)roundie_elf_crash_monitor_spurious_count());
+                     (unsigned long)roundie_elf_crash_monitor_spurious_count(),
+                     (unsigned long)roundie_elf_crash_monitor_deferred_count(),
+                     (unsigned long)roundie_elf_crash_monitor_off_max_us(),
+                     (unsigned long)roundie_elf_crash_monitor_off_total_ms());
     if (added < 0 || (size_t)added >= capacity - (size_t)length) {
         return -1;
     }
@@ -149,18 +161,33 @@ bool roundie_recovery_confirmation_allowed(int ota_state)
         status.reason == ROUNDIE_SAFE_STORAGE;
 }
 
-void roundie_recovery_poll(int64_t now_us)
+bool roundie_recovery_poll(int64_t now_us)
 {
 #if CONFIG_ROUNDIE_APP_RUNTIME
     if (deferred_safe_restart && !roundie_app_runtime_busy()) {
         deferred_safe_restart = false;
         if (roundie_boot_persistence_sync()) {
             roundie_boot_planned_restart();
+            (void)roundie_io_worker_park(ROUNDIE_IO_PARK_TIMEOUT_US);
             esp_restart();
         } else {
             ESP_LOGE("recovery", "Deferred Safe Mode persistence failed; restart refused");
         }
-        return;
+        return false;
+    }
+    if (deferred_safe_restart && now_us >= deferred_safe_deadline_us) {
+        /* io_worker did not confirm the teardown in time (blocked or starved):
+         * Safe Mode must not depend on it. The request is already sealed in the
+         * RTC record (roundie_boot_enter_safe), so a planned restart enters Safe
+         * Mode without the NVS write, which is skipped while an application may
+         * still run. Power loss before Safe Mode persists it loses the request. */
+        deferred_safe_restart = false;
+        ESP_LOGW("recovery", "Teardown not confirmed in %lld ms: Safe Mode restart without it",
+                 (long long)(ROUNDIE_SAFE_TEARDOWN_TIMEOUT_US / 1000));
+        roundie_boot_planned_restart();
+        (void)roundie_io_worker_park(ROUNDIE_IO_PARK_TIMEOUT_US);
+        esp_restart();
+        return false;
     }
 #endif
     roundie_ota_status_t ota;
@@ -177,6 +204,11 @@ void roundie_recovery_poll(int64_t now_us)
     }
 #else
     roundie_boot_persistence_sync();
+#endif
+#if CONFIG_ROUNDIE_APP_RUNTIME
+    return deferred_safe_restart;
+#else
+    return false;
 #endif
 }
 
@@ -198,6 +230,10 @@ static void crash_reply(const char *id, const roundie_elf_crash_report_t *found,
         char digest[65];
         for (unsigned i = 0; i < 32; i++) {
             snprintf(digest + i * 2, 3, "%02x", context->digest[i]);
+        }
+        char firmware[ROUNDIE_ELF_CRASH_FIRMWARE * 2U + 1U];
+        for (unsigned i = 0; i < ROUNDIE_ELF_CRASH_FIRMWARE; i++) {
+            snprintf(firmware + i * 2, 3, "%02x", fault->firmware[i]);
         }
         length = snprintf(response, sizeof(response),
             "\n!RS1 %s 0 {\"crash\":{%s\"valid\":1,\"loaded\":%u,\"fault\":%u,\"instance\":%lu,"
@@ -224,12 +260,12 @@ static void crash_reply(const char *id, const roundie_elf_crash_report_t *found,
             const roundie_elf_crash_stack_t *stack = &fault->stack;
             length += snprintf(response + length, sizeof(response) - (size_t)length,
                 "],\"frame\":%lu,\"phase\":\"%s\",\"trigger\":%lu,\"monitor_pc\":%lu,"
-                "\"stack\":[%lu,%lu,%lu,%lu,%lu],\"origin\":\"%s\"}}\n",
+                "\"stack\":[%lu,%lu,%lu,%lu,%lu],\"origin\":\"%s\",\"firmware\":\"%s\"}}\n",
                 (unsigned long)fault->frame, roundie_elf_crash_phase_name(fault->phase),
                 (unsigned long)fault->trigger, (unsigned long)fault->monitor_pc,
                 (unsigned long)stack->guard_low, (unsigned long)stack->stack_low, (unsigned long)stack->limit,
                 (unsigned long)stack->stack_high, (unsigned long)stack->armed,
-                roundie_elf_crash_origin_name(roundie_elf_crash_classify(&report)));
+                roundie_elf_crash_origin_name(roundie_elf_crash_classify(&report)), firmware);
         }
     }
     if (length > 0 && (size_t)length < sizeof(response)) {
@@ -239,12 +275,12 @@ static void crash_reply(const char *id, const roundie_elf_crash_report_t *found,
 
 /* E0 1.85B report §9.4 item 3: the retained crash record lives in RTC RAM
  * and is lost on power loss. After a panic or watchdog reset it is copied once
- * to NVS ("crash" in the boot_guard namespace, 224 B on Xtensa and the host, at most
+ * to NVS ("crash" in the boot_guard namespace, 232 B on Xtensa and the host, at most
  * ROUNDIE_BOOT_DIAG_BLOB_MAX) through the bounded diagnostic store, which
  * skips the copy rather than cut into the reserve kept for settings. Data
  * only: no Safe Mode or boot guard decision reads it. */
 #define STORED_CRASH_MAGIC UINT32_C(0x52434331)
-#define STORED_CRASH_VERSION 1U
+#define STORED_CRASH_VERSION 2U /* 2: report.details.firmware */
 typedef struct {
     uint32_t magic;
     uint32_t version;
@@ -338,16 +374,21 @@ static void cause_reply(const char *id)
     roundie_boot_session_t previous;
     roundie_boot_diag_stored_cause(&cause);
     roundie_boot_diag_previous(&previous);
+    roundie_boot_status_t status;
+    roundie_boot_status(&status);
+    /* The record stays after the latch is cleared: it is history unless it
+     * explains the latch that holds now. */
+    unsigned active = cause.valid && status.latch != ROUNDIE_SAFE_NONE && cause.latch == status.latch;
     char image[17];
     for (unsigned i = 0; i < sizeof(cause.image); i++) {
         snprintf(image + i * 2, 3, "%02x", cause.image[i]);
     }
     char response[1024];
     int length = snprintf(response, sizeof(response),
-        "\n!RS1 %s 0 {\"cause\":{\"valid\":%u,\"latch\":%lu,\"site\":%lu,\"raw_reset\":%lu,"
+        "\n!RS1 %s 0 {\"cause\":{\"valid\":%u,\"active\":%u,\"latch\":%lu,\"site\":%lu,\"raw_reset\":%lu,"
         "\"previous_stage\":%lu,\"failures\":%lu,\"retained_valid\":%u,\"fault_app\":\"%s\","
         "\"image\":\"%s\",\"session\":",
-        id, cause.valid, (unsigned long)cause.latch, (unsigned long)cause.site, (unsigned long)cause.raw_reset,
+        id, cause.valid, active, (unsigned long)cause.latch, (unsigned long)cause.site, (unsigned long)cause.raw_reset,
         (unsigned long)cause.previous_stage, (unsigned long)cause.failures, cause.retained_valid,
         cause.fault_app, image);
     if (length > 0 && (size_t)length < sizeof(response)) {
@@ -410,6 +451,14 @@ void roundie_recovery_command(char *line, bool discard)
             memcpy(id, line + 5, 8);
             if (!discard && length < 128) {
                 const char *operation = line + 14;
+#if CONFIG_ROUNDIE_DEV_ELF
+                if (roundie_io_worker_dev_command(operation, id)) {
+                    return;
+                }
+                if (roundie_input_latency_command(operation, id)) {
+                    return;
+                }
+#endif
                 roundie_ota_status_t ota;
                 roundie_ota_status(&ota);
                 bool idle_valid = ota.initialized && ota.running.state == ESP_OTA_IMG_VALID &&
@@ -440,8 +489,9 @@ void roundie_recovery_command(char *line, bool discard)
                 } else if (strcmp(operation, "REQUEST") == 0 && idle_valid) {
                     roundie_boot_enter_safe(ROUNDIE_SAFE_REQUEST);
 #if CONFIG_ROUNDIE_APP_RUNTIME
+                    /* io_worker's next poll (at most 10 ms) starts the teardown;
+                     * the deferred restart below waits for it. */
                     roundie_elf_set_allowed(false);
-                    roundie_app_runtime_poll(esp_timer_get_time());
 #endif
                     /* NVS commit is a Flash write too. REQUEST first closes
                      * admission; persistence/restart follow completed teardown. */
@@ -450,8 +500,11 @@ void roundie_recovery_command(char *line, bool discard)
                      * or storage teardown is performed by the USB owner. */
                     restart = error == ESP_OK;
 #if CONFIG_ROUNDIE_APP_RUNTIME
-                    if (restart && !app_idle) {
+                    if (restart && !app_idle && !deferred_safe_restart) {
                         deferred_safe_restart = true;
+                        deferred_safe_deadline_us = esp_timer_get_time() + ROUNDIE_SAFE_TEARDOWN_TIMEOUT_US;
+                    }
+                    if (restart && !app_idle) {
                         restart = false;
                     }
 #endif
@@ -502,6 +555,32 @@ void roundie_recovery_command(char *line, bool discard)
                     hang = true;
                     error = ESP_OK;
 #endif
+#if CONFIG_ROUNDIE_DEV_ELF
+                } else if (strncmp(operation, "IOSTALL ", 8) == 0) {
+                    /* Development only: io_worker stops serving for the given
+                     * time (it keeps feeding its watchdog), to test the Safe
+                     * Mode path without io_worker. */
+                    char *end = NULL;
+                    unsigned long stall_ms = strtoul(operation + 8, &end, 10);
+                    if (end != operation + 8 && *end == '\0' && stall_ms >= 1 && stall_ms <= 30000) {
+                        roundie_io_worker_stall((uint32_t)stall_ms);
+                        error = ESP_OK;
+                    } else {
+                        error = ESP_ERR_INVALID_ARG;
+                    }
+                } else if (strncmp(operation, "IMUNACK ", 8) == 0) {
+                    /* Development only (E5b.1): the motion sensor NACKs every
+                     * transfer for the given time. */
+                    char *end = NULL;
+                    unsigned long nack_ms = strtoul(operation + 8, &end, 10);
+                    if ((ROUNDIE_BOARD_CAPABILITIES & ROUNDIE_BOARD_CAP_MOTION) != 0 && end != operation + 8 &&
+                        *end == '\0' && nack_ms >= 1 && nack_ms <= 60000) {
+                        roundie_board_motion_inject_nack((uint32_t)nack_ms);
+                        error = ESP_OK;
+                    } else {
+                        error = ESP_ERR_INVALID_ARG;
+                    }
+#endif
                 } else {
                     error = ESP_ERR_INVALID_STATE;
                 }
@@ -522,14 +601,19 @@ void roundie_recovery_command(char *line, bool discard)
             version[i] = '_';
         }
     }
-    char response[1024];
+    /* STATUS with HEALTH measured 1016 bytes (0.3.172); with every field at
+     * its widest (fault_app 63, version 32, labels 16, 10-digit counters, the
+     * nine stacks) it is about 1370. 1024 dropped the whole reply when a field
+     * grew. Below the 2048-byte TX ring; static: system worker only. */
+    static char response[1536];
     int length_out = snprintf(response, sizeof(response),
         "\n!RS1 %s %d {\"safe\":%u,\"reason\":\"%s\",\"latch\":%lu,\"failures\":%lu,"
         "\"reset\":%lu,\"raw_reset\":%d,\"stage\":%lu,\"previous_stage\":%lu,"
         "\"retained\":%u,\"persistence\":%u,\"skip_gui\":%u,\"trial\":%u,\"fault_remaining\":%lu,"
         "\"test_build\":%u,\"version\":\"%s\",\"running\":\"%s\",\"ota_state\":\"%s\",\"elf\":\"%s\","
         "\"other\":\"%s\",\"other_state\":\"%s\",\"other_image\":%u,\"other_compatible\":%u,"
-        "\"other_elf\":\"%s\",\"internal_free\":%zu,\"restart\":%u,\"fault_app\":\"%s\",\"storage\":%u",
+        "\"other_elf\":\"%s\",\"internal_free\":%zu,\"restart\":%u,\"fault_app\":\"%s\",\"app_blocked\":%u,"
+        "\"app_faults\":%lu,\"storage\":%u",
         id, (int)error, status.safe, roundie_boot_reason_name(status.reason),
         (unsigned long)status.latch, (unsigned long)status.failures, (unsigned long)status.reset,
         (int)esp_reset_reason(), (unsigned long)status.stage, (unsigned long)status.previous_stage,
@@ -543,7 +627,8 @@ void roundie_recovery_command(char *line, bool discard)
         version, ota.running.label, roundie_ota_image_state_name(ota.running.state), ota.running.elf,
         ota.other.label, roundie_ota_image_state_name(ota.other.state), ota.other.image_valid,
         ota.other.compatible, ota.other.elf, heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
-        restart || fault || hang, status.fault_app, roundie_storage_mode_active());
+        restart || fault || hang, status.fault_app, status.app_blocked, (unsigned long)status.app_faults,
+        roundie_storage_mode_active());
     if (health) {
         length_out = append_health(response, sizeof(response), length_out);
     }
@@ -573,6 +658,7 @@ void roundie_recovery_command(char *line, bool discard)
         }
         usb_serial_jtag_wait_tx_done(pdMS_TO_TICKS(100));
         vTaskDelay(pdMS_TO_TICKS(100));
+        (void)roundie_io_worker_park(ROUNDIE_IO_PARK_TIMEOUT_US);
         esp_restart();
     }
 }

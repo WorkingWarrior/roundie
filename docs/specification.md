@@ -380,6 +380,15 @@ Każda instancja aplikacji ma własny identyfikator generacji.
 
 Opóźnione zdarzenia odnoszące się do nieaktywnej generacji są odrzucane.
 
+ABI 4 (SPECIFIED, [device-services.md](device-services.md) §9): jeden 64-bajtowy rekord zdarzenia dla wszystkich usług oraz klasy dostarczania:
+
+- lifecycle — osobna ścieżka sterowania;
+- komunikaty końcowe (`REVOKED`, `EXPIRED`, zakończenie sesji) i zakończenia operacji — rekordy rezerwowane przy przyjęciu, poza kolejką FIFO, dostarczane dokładnie raz, zachowywane w czasie SUSPENDED;
+- stan — jedna oczekująca pozycja na źródło, najnowsza wartość;
+- strumień — ograniczona kolejka FIFO z odrzucaniem najstarszych i licznikiem utraconych.
+
+Kolejność dostarczania wynika z numeru sekwencyjnego; zdarzenie stanu zajmuje pozycję najnowszej aktualizacji, a komunikat końcowy jest ostatnim zdarzeniem uchwytu.
+
 ## 6.2. Run-to-completion
 
 Callback aplikacji musi przetworzyć zdarzenie i oddać sterowanie.
@@ -407,6 +416,8 @@ System powinien obsługiwać:
 - Diagnostykę długości kolejki.
 - Raportowanie przepełnienia.
 
+Producent nigdy nie czeka na aplikację. Głębokości kolejek i limity są ustalane pomiarami i odczytywane przez aplikację w runtime (`core.limits`).
+
 ## 6.4. Anulowanie
 
 Każda zarządzana operacja asynchroniczna ma identyfikator i stan.
@@ -426,6 +437,12 @@ FAILED
 Żądanie anulowania nie oznacza, że operacja została natychmiast zakończona.
 
 ResourceManager nie może zwolnić pamięci wykorzystywanej przez workera przed otrzymaniem potwierdzenia zakończenia lub anulowania.
+
+Uzupełnienie dla ABI 4 (SPECIFIED, [device-services.md](device-services.md) §8.2, §10):
+
+- Stan końcowy ustala pierwsze atomowe przejście (zakończenie albo anulowanie); `cancel` po zakończeniu zwraca `REP_OK`, a wynik jest dostarczany raz.
+- Zakończona operacja przechodzi przez `READY` (oczekuje na dostarczenie) do `RETIRED`.
+- Przy STOP operacja w toku przechodzi w `DETACHED`: worker kończy ją na własnych buforach systemowych i sam je zwalnia; wynik nie jest dostarczany. Worker nigdy nie pisze do pamięci aplikacji, więc odłączenie nie opóźnia zwolnienia ELF.
 
 # 7. Application Lifecycle
 
@@ -607,9 +624,16 @@ Brak obsługi wymaganej relokacji powinien skutkować odrzuceniem modułu, nie p
 
 ## 9.1. Model API
 
-System udostępnia jedną wersjonowaną tablicę funkcji.
+ABI 1–3: aplikacja importuje gettery tabel z białej listy (stan zweryfikowany, [device-services.md](device-services.md) §2).
 
-Przykład koncepcyjny:
+ABI 4 (SPECIFIED, [device-services.md](device-services.md) §3): fundament (punkt wejścia, deskryptor, kontekst, rekord zdarzenia, kody statusu, reguły uchwytów i struktur, usługa `core`) ma numer generacji ABI. Każda usługa urządzenia ma trwały identyfikator i własny kontrakt `(major, minor)`:
+
+- `minor` — zgodne rozszerzenie: dopisane funkcje lub pola, wykrywane przez `struct_size`;
+- `major` — zmiana niezgodna, nowy typ tabeli.
+
+Aplikacja ABI 4 nie importuje żadnego symbolu. Tabele usług otrzymuje w runtime przez `core->service_get(instance, service, major, min_minor, &table)`, a wymagania i opcjonalne użycie deklaruje w manifeście. Dzięki temu aplikacja może działać bez usługi opcjonalnej, a firmware może wycofać wersję major bez łamania loadera.
+
+Pierwotny przykład koncepcyjny (zastąpiony w ABI 4 przez `rep_core_v1_t` i `service_get`):
 
 ```c
 typedef struct {
@@ -629,7 +653,9 @@ Publiczny interfejs ma być niezależny od wewnętrznych struktur LVGL, FreeRTOS
 
 ## 9.2. Punkt wejścia
 
-Aplikacja eksportuje uzgodniony symbol:
+ABI 4 (SPECIFIED): jedynym symbolem jest `const rep_descriptor_v4_t *rep_app_entry_v4(const rep_core_v1_t *core)`, a ELF ABI 4 z jakimkolwiek niezdefiniowanym symbolem jest odrzucany. Wersja ABI jest wybierana z jednej tabeli `{abi, symbol wejścia, dozwolone importy, ścieżka startu}`; ABI 1–3 pozostają bez zmian.
+
+Pierwotna forma koncepcyjna:
 
 ```c
 const rep_app_descriptor_t *rep_app_entry(
@@ -668,6 +694,16 @@ Zasady:
 - Brak polegania na niejawnych rozmiarach enumów.
 - Brak struktur zawierających prywatne typy frameworka.
 
+Reguły ABI 4 (SPECIFIED, [device-services.md](device-services.md) §4):
+
+- Struktury danych zawierają tylko typy o stałej szerokości i tablice `char`; bez wskaźników, `enum`, `bool`, `float`, `size_t`, `long` i pól bitowych. Mają jeden layout na każdym celu.
+- Pola 64-bitowe leżą na offsetach podzielnych przez 8, a rozmiar takiej struktury jest wielokrotnością 8; dzięki temu i386 daje te same offsety.
+- Struktury natywne (tablice funkcji, deskryptor) zawierają wskaźniki i są sprawdzane osobno dla ILP32 i LP64.
+- Funkcje przyjmują i zwracają tylko `int32_t`, `uint32_t` i wskaźniki. Wartości 64-bitowe i struktury przechodzą przez wskaźniki, bo konwencje zwracania struktur różnią się między Xtensa i RISC-V.
+- Wejściowe `struct_size` może być większe od znanego (nadmiar musi być zerowy); wyjściowe otrzymuje `min(caller, firmware)` bajtów.
+- Pola zarezerwowane wejściowe muszą być zerowe, a nieznane flagi wejściowe są odrzucane.
+- Zgodność źródłowa obejmuje wszystkie cele; zgodność binarna istnieje tylko w obrębie jednego celu binarnego (ISA i ABI zmiennoprzecinkowe), np. `xtensa-esp32s3`. Binaria Xtensa nie działają na RISC-V.
+
 ## 9.4. Sprawdzanie layoutu
 
 Publiczne struktury ABI powinny posiadać testy kompilacyjne.
@@ -687,6 +723,10 @@ Nagłówki SDK muszą być zgodne co najmniej z C11 oraz C23.
 Testy hostowe powinny sprawdzać semantykę struktur, ale nie mogą zakładać identycznego layoutu wskaźników na hoście 64-bitowym i na Xtensa.
 
 Definicje layoutu docelowego ABI należy walidować właściwym toolchainem Xtensa.
+
+Dla ABI 4 walidacja obejmuje też RISC-V (ilp32, ilp32f), x86-64, i386 i AArch64. Służy do tego skrypt [`tests/abi4/check_abi4_layout.py`](../tests/abi4/check_abi4_layout.py): kompiluje sondę layoutu każdym toolchainem i odczytuje wynik przez `objcopy` bez uruchamiania kodu na celu. Ten sam skrypt kompiluje nagłówki jako C11/C17/C23 i C++17/C++20. Nagłówki publiczne muszą mieć `extern "C"` i makro asercji działające w C i C++.
+
+Stan zweryfikowany 2026-12-08 dla szkicu fundamentu: 8 celów zgodnych, 10 trybów nagłówka bez ostrzeżeń. Nagłówki ABI 1–3 nie kompilują się jako C++ (V14 w device-services.md).
 
 # 10. ResourceManager
 
@@ -717,6 +757,13 @@ Każdy uchwyt powinien umożliwiać sprawdzenie:
 - Właściciela.
 
 Nieaktualne uchwyty muszą być odrzucane.
+
+ABI 4 (SPECIFIED, [device-services.md](device-services.md) §8.1):
+
+- Uchwyt jest nieprzezroczystym, niezerowym `uint32_t`.
+- Generacje slotów startują z losowej wartości po starcie systemu i nie są zerowane dla nowej instancji. Slot, którego generacja doszłaby do przepełnienia, jest wyłączany do restartu.
+- Uchwyt odebrany przez system (wywłaszczenie, utrata uprawnienia) pozostaje własnością instancji w stanie `REVOKED`. Wywołania na nim zwracają `REP_ERR_UNAVAILABLE`, a `REP_ERR_STALE` oznacza wyłącznie błąd programisty.
+- Zamknięcie jest idempotentne.
 
 ## 10.3. Alokator aplikacyjny
 
@@ -752,6 +799,19 @@ Sekwencja:
 11. Zwolnienie obrazu ELF.
 
 Próba utworzenia nowego zasobu po przejściu do `STOPPING` powinna zwracać odpowiednik `REP_ERR_STOPPING`.
+
+Kolejność dla ABI 4 (SPECIFIED, [device-services.md](device-services.md) §8.4) zastępuje powyższą przy wdrażaniu ABI 4:
+
+1. `STOPPING`; zamknięte przyjmowanie nowych zasobów.
+2. Zakończenie bieżącego callbacku.
+3. Unieważnienie uchwytów, odłączenie subskrypcji, zakończenie dzierżaw i wycofanie oczekujących zdarzeń.
+4. Żądanie anulowania.
+5. `on_stop`.
+6. Ograniczone czasowo oczekiwanie na potwierdzenia sesji i GUI. Po przekroczeniu czasu następuje `UNLOAD_BLOCKED`: ELF i jego pamięć zostają w kwarantannie, a urządzenie restartuje się w bezpiecznym momencie. Pamięć nigdy nie jest zwalniana po timeoucie.
+7. `on_destroy`.
+8. Wycofanie UI i zwolnienie pożyczonych buforów systemowych.
+9. Zwolnienie alokacji SDK.
+10. Zwolnienie ELF.
 
 Po zwolnieniu ELF nie może istnieć żadna aktywna ścieżka wywołania prowadząca do jego kodu.
 
@@ -1311,6 +1371,15 @@ Każda blokada ma:
 
 Blokady aplikacyjne są zwalniane przez ResourceManager.
 
+ABI 4 (SPECIFIED, [device-services.md](device-services.md) §11): aplikacja nie dostaje blokad, lecz dzierżawy usługi `power`: `KEEP_SCREEN_ON`, `BRIGHTNESS` i `SLEEP_INHIBIT`.
+
+- Dzierżawa ma ograniczony okres, jest odnawiana i ma limit ciągłego trzymania bez interakcji użytkownika.
+- Wygasa bez traktowania jako wyciek.
+- Kończy się przy SUSPEND i STOP.
+- Pierwszeństwo: użytkownik > krytyczna bateria > polityka systemu > aplikacja.
+
+Progi baterii i okresy są PENDING. `SLEEP_INHIBIT` pozostaje wyłączone, dopóki nie istnieje automatyczne uśpienie.
+
 ## 17.4. Wybudzanie
 
 Kandydaci:
@@ -1652,6 +1721,8 @@ Nie posiadają izolacji procesu ani MMU.
 
 Ograniczenie eksportowanych symboli i użycie SDK nie tworzy granicy bezpieczeństwa pamięci.
 
+Gwarancje systemowe, m.in. dotyczące uprawnień, wskaźnika nagrywania, globalnego wyłącznika mikrofonu, dzierżaw i deklaracji manifestu, obowiązują na ścieżkach SDK i systemu. Nie chronią przed aplikacją, która bezpośrednio programuje peryferia lub zapisuje pamięć firmware'u. Przed taką aplikacją chroni pochodzenie pakietu (podpis, instalacja). Tabela gwarancji: [device-services.md](device-services.md) §7.1.
+
 ## 21.2. Podpisywanie firmware'u
 
 Do rozważenia jest wykorzystanie:
@@ -1986,10 +2057,15 @@ Następujące zagadnienia wymagają pomiarów lub osobnego rozstrzygnięcia:
 21. Procedura ROM Recovery przy zasilaniu bateryjnym.
 22. Zachowanie BOOT jako źródła wybudzania: light sleep zweryfikowany 2026-11-03
     ([PowerManager](power-manager.md)); deep sleep i strapping przy wybudzeniu otwarte.
-23. Dopuszczalne czasy callbacków.
-24. Budżety i polityki kolejek.
+23. Dopuszczalne czasy callbacków: polityka (licznik przekroczeń → zatrzymanie
+    instancji) określona w [device-services.md](device-services.md) §13; wartości PENDING.
+24. Budżety i polityki kolejek: klasy dostarczania określone w
+    [device-services.md](device-services.md) §9; głębokości PENDING (pomiar, odczyt w runtime).
 25. Ostateczna polityka Sleep Inhibitors: etap 8 blokuje uśpienie warunkami systemowymi,
-    bez uchwytów aplikacyjnych i bez zmiany ABI ([PowerManager](power-manager.md)); otwarte.
+    bez uchwytów aplikacyjnych i bez zmiany ABI ([PowerManager](power-manager.md)). Dla ABI 4
+    model dzierżaw jest określony w [device-services.md](device-services.md) §11; progi
+    i okresy otwarte.
+26. Zamrożenie ABI 4: warunki F1–F8 w [device-services.md](device-services.md) §17; otwarte.
 
 Nie należy uznawać tych decyzji za rozstrzygnięte wyłącznie na podstawie dokumentacji, jeżeli można je zweryfikować prostym eksperymentem na urządzeniu.
 

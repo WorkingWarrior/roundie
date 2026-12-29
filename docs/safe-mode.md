@@ -86,6 +86,64 @@ HEALTH is read-only. It returns the STATUS fields and appends:
 It needs no FreeRTOS trace facility. Added in 0.3.55 for the M8.1 endurance
 runs.
 
+### Application faults
+
+**Architectural decision, 2026-12-09 (project owner):** a crash attributed to
+an application blocks that application instead of entering Safe Mode.
+Previously every abnormal reset after STABLE entered Safe Mode (`core`); on
+the 1.85B that happened after each of rep4-diag faults 2–4.
+
+- **Attribution.** `app_main` reads the RTC crash record before
+  `roundie_boot_begin`. A reset is an application fault when its class is
+  panic or watchdog, the record is *fresh* (written by this reset: the record
+  carries a `seen` flag that the first boot to read it sets, so a later reset
+  that records no fault cannot reuse it), it holds a fault with an
+  application loaded, and `roundie_elf_crash_classify` gives `app_code`,
+  `app_callback` or `app_stack_overflow`. `core`, `core_while_app_active`,
+  `executor_core` and `executor_stack_overflow` are not application faults.
+- **Which image.** BootGuard retains the id and the ELF SHA-256 of the image
+  it launched (`fault_app`, set at launch, cleared at unload). The record's
+  ELF digest must equal that digest; otherwise, or with no package loaded,
+  the reset is a core fault. A planned restart is never a fault. Packages
+  run only after STABLE, so a fault before STABLE stays a startup failure
+  (boot-loop count).
+- **Effect.** No Safe Mode, no startup-failure count. Nothing launches a
+  package at boot, so this cannot loop. `persistence_init` writes the block
+  to NVS (`boot_guard` namespace, key `blk` + CRC-32 of the id in hex, a
+  versioned CRC-checked record holding the id and the faulted ELF digest).
+  If that write fails the device enters Safe Mode `core` as before.
+- **Repeated faults.** `app_callback` is a firmware PC during a callback, so
+  an SDK defect looks like a fault of whichever application called it.
+  BootGuard counts attributed faults in RTC memory (`app_faults` in RS1
+  STATUS); an application session that ends without a reset resets the
+  count, and so does RS1 CLEAR. The third in a row
+  (`ROUNDIE_BOOT_APP_FAULT_LIMIT`) enters Safe Mode `core`, the image is
+  still blocked. Trial boots after an OTA keep their own rule: an abnormal
+  reset of a trial is a boot loop and rolls back, before any package runs.
+- **Enforcement.** `roundie_packages_launch` refuses the blocked image with
+  `launch-blocked-package`. Another image of the same package (an update)
+  is not blocked, even while the entry stays. An entry that cannot be read,
+  or a version 1 entry (0.3.105, id only), counts as a block of every image
+  of the package and is kept as found; without NVS every package counts as
+  blocked (the device is in Safe Mode then anyway). RP1 LIST/INFO report
+  `blocked`, a bit mask over `apps`.
+- **Unblock.** Installing a new version of the package, removing it, or the
+  user's explicit RP1 `UNBLOCK <id>` (`roundie_package.py unblock ID`, no
+  reinstall) erases the entry. If the erase fails, install reports
+  `install-unblock` (the new version is committed; it runs anyway when its
+  ELF differs), removal reports `remove-unblock` and UNBLOCK reports
+  `unblock`; each can be retried. There is no unblock in the launcher UI yet.
+- **Power loss and NVS errors.** The block is one NVS blob with its own
+  commit: a power loss leaves the old or the new entry. A power loss after
+  the fault but before that commit loses the RTC state, so no block is
+  written and the image may fault once more. The stored crash cause is
+  history: RS1 CAUSE reports `active` 1 only while the latch it explains
+  still holds (the `latch` 5 seen after faults on 0.3.104 is such history).
+- **Not covered.** A watchdog that resets without the panic handler (RTC or
+  interrupt watchdog) records no fault, so such a reset is treated as core.
+  Two ids with the same CRC-32 share a key; the entry belongs to the id it
+  names, so the second is not blocked.
+
 ### Boot history
 
 HISTORY is read-only. It returns a diagnostic ring of the last eight boots,
@@ -139,7 +197,7 @@ that the sequence of latch records written is identical to the fault-free run.
     previous session.
 - **Crash copy** (NVS `boot_guard`/`crash`): after a panic or watchdog reset
   with a native crash record (`RS1 CRASH`), the record is copied once with the
-  raw reset and image prefix. The copy is 224 B (hard limit
+  raw reset and image prefix. The copy is 232 B (hard limit
   `ROUNDIE_BOOT_DIAG_BLOB_MAX` = 256 B, a compile-time assertion), 9 NVS
   entries. It is rewritten only when the copy differs.
 - **Bounded store:** both blobs go through `roundie_boot_diag_store()`.
@@ -153,7 +211,7 @@ that the sequence of latch records written is identical to the fault-free run.
 
 ```text
 !RS1 <id> 0 {"cause":{"valid":1,"latch":N,"site":N,"raw_reset":N,"previous_stage":N,"failures":N,"retained_valid":N,"fault_app":"...","image":"<16 hex>","session":{...}},"previous":{...}}
-!RS1 <id> 0 {"crash":{"stored":1,"store":S,"limit":256,"size":224,"nvs":[valid,used,available,total],"raw_reset":N,"image":"<16 hex>", <RS1 CRASH fields>}}
+!RS1 <id> 0 {"crash":{"stored":1,"store":S,"limit":256,"size":232,"nvs":[valid,used,available,total],"raw_reset":N,"image":"<16 hex>", <RS1 CRASH fields>}}
 ```
 
 - Session object:

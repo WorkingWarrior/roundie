@@ -6,7 +6,9 @@ ELF and its section map. This tool finds the stripped `X.app.elf` with that
 digest among the given files or directories, reads symbols from its sibling
 `X.app.debug.elf` (the unstripped link output the example builds keep), maps
 each address into the ELF address space and names the function. Addresses
-outside the application can be named from the firmware ELF (--firmware).
+outside the application can be named from the firmware ELF (--firmware); by
+default the record's "firmware" hash (the image that panicked) finds it in
+the build archive (tools/roundie_build_archive.py, --archive).
 Function names come from .symtab; the examples are built without -g, so there
 are no line numbers.
 
@@ -112,7 +114,22 @@ PHASES = ("idle", "load", "callback", "unload", "unknown")
 TRIGGERS = {0: "exception", 1: "executor stack monitor", 2: "stack monitor under another task"}
 
 
-def symbolize(record, elf_paths=(), firmware=None):
+def firmware_elf(record, archive=None):
+    """(ELF path or None, note) for the firmware named by the record."""
+    import roundie_build_archive
+    prefix = record.get("firmware", "")
+    if not prefix or set(prefix) == {"0"}:
+        return None, "Firmware: not identified by the record (older firmware)."
+    try:
+        elf = roundie_build_archive.find(prefix, archive)
+    except roundie_build_archive.ArchiveError as error:
+        return None, f"Firmware {prefix}: {error}"
+    if elf is None:
+        return None, f"Firmware {prefix}: not in the build archive; firmware addresses are not named."
+    return elf, f"Firmware {prefix}: {elf}"
+
+
+def symbolize(record, elf_paths=(), firmware=None, archive=None):
     """Lines describing the record, application addresses first mapped to the ELF."""
     if not record.get("valid"):
         return ["No valid crash record (none since power-on, or a torn record)."]
@@ -143,6 +160,9 @@ def symbolize(record, elf_paths=(), firmware=None):
             application = symbols(debug)
     else:
         lines.append("No application was loaded at the panic: firmware fault.")
+    if firmware is None:
+        firmware, note = firmware_elf(record, archive)
+        lines.append(note)
     firmware_table = symbols(firmware) if firmware else None
     frames = [("pc", record["pc"])] + [(f"#{i}", pc) for i, pc in enumerate(record["frames"])]
     if record.get("monitor_pc"):
@@ -189,6 +209,8 @@ def validate(record):
         if (any(type(v) is not int or not 0 <= v <= 0xffffffff for v in extra) or len(record["stack"]) != 5 or
                 record["phase"] not in PHASES or record["origin"] not in ORIGINS):
             raise ValueError("crash record M9.1 fields")
+    if "firmware" in record and re.fullmatch(r"[0-9a-f]{16}", record["firmware"]) is None:
+        raise ValueError("firmware")
     return record
 
 
@@ -205,7 +227,10 @@ def main(argv=None):
     source.add_argument("--port", help="ask the board (RS1 CRASH, read-only)")
     source.add_argument("--report", type=Path, help="a saved RS1 CRASH reply or its crash JSON object")
     parser.add_argument("--elf", action="append", default=[], help="*.app.elf file or directory (repeatable)")
-    parser.add_argument("--firmware", type=Path, help="firmware ELF for addresses outside the application")
+    parser.add_argument("--firmware", type=Path, help="firmware ELF for addresses outside the application "
+                        "(default: the archived build the record names)")
+    parser.add_argument("--archive", type=Path, help="build archive (default: $ROUNDIE_BUILD_ARCHIVE or "
+                        "~/.local/share/roundie/builds)")
     parser.add_argument("--json", action="store_true", help="print the record instead of symbolizing it")
     args = parser.parse_args(argv)
     try:
@@ -225,7 +250,7 @@ def main(argv=None):
     except Exception as error:  # TransportError, DeviceError, OSError
         print(f"crash record unavailable: {error}", file=sys.stderr)
         return 1
-    print(json.dumps(record, indent=2) if args.json else "\n".join(symbolize(record, args.elf, args.firmware)))
+    print(json.dumps(record, indent=2) if args.json else "\n".join(symbolize(record, args.elf, args.firmware, args.archive)))
     return 0
 
 

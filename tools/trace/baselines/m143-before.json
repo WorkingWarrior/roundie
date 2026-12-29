@@ -1,0 +1,145 @@
+{
+ "span_s": 43.69,
+ "overflows": 132,
+ "marks": {
+  "calibrate": {
+   "count": 600,
+   "mean": 5.4,
+   "median": 5,
+   "p90": 6,
+   "p99": 10,
+   "max": 10
+  },
+  "callback": {
+   "count": 710,
+   "mean": 53.4,
+   "median": 47,
+   "p90": 55,
+   "p99": 106,
+   "max": 1372
+  },
+  "motion_lock": {
+   "count": 909,
+   "mean": 35.5,
+   "median": 41,
+   "p90": 45,
+   "p99": 63,
+   "max": 114
+  },
+  "motion_read": {
+   "count": 906,
+   "mean": 2449.3,
+   "median": 2438,
+   "p90": 2524,
+   "p99": 2678,
+   "max": 15783
+  },
+  "step": {
+   "count": 3016,
+   "mean": 65.8,
+   "median": 51,
+   "p90": 98,
+   "p99": 175,
+   "max": 1421
+  }
+ },
+ "wake": {
+  "IDLE1 / already ready": {
+   "count": 1,
+   "mean": 554.0,
+   "median": 554,
+   "p90": 554,
+   "p99": 554,
+   "max": 554
+  },
+  "io_worker / already ready": {
+   "count": 2,
+   "mean": 3265.5,
+   "median": 3924,
+   "p90": 3924,
+   "p99": 3924,
+   "max": 3924
+  },
+  "motion / already ready": {
+   "count": 14,
+   "mean": 307.9,
+   "median": 378,
+   "p90": 421,
+   "p99": 423,
+   "max": 423
+  },
+  "motion / made ready": {
+   "count": 694,
+   "mean": 94.8,
+   "median": 66,
+   "p90": 227,
+   "p99": 406,
+   "max": 1390
+  }
+ },
+ "ready": {
+  "io_worker": {
+   "count": 603,
+   "mean": 67.8,
+   "median": 59,
+   "p90": 64,
+   "p99": 274,
+   "max": 1383
+  },
+  "irq:SysTick": {
+   "count": 2287,
+   "mean": 5026.2,
+   "median": 4992,
+   "p90": 5274,
+   "p99": 5345,
+   "max": 160058
+  },
+  "irq:USB_SERIAL_JTAG": {
+   "count": 3,
+   "mean": 136.7,
+   "median": 58,
+   "p90": 294,
+   "p99": 294,
+   "max": 294
+  },
+  "main": {
+   "count": 80,
+   "mean": 230.0,
+   "median": 305,
+   "p90": 390,
+   "p99": 431,
+   "max": 431
+  },
+  "system_worker": {
+   "count": 7,
+   "mean": 111.9,
+   "median": 73,
+   "p90": 298,
+   "p99": 298,
+   "max": 298
+  }
+ },
+ "dispatch": {
+  "run_to_callback": {
+   "count": 709,
+   "mean": 85.6,
+   "median": 74,
+   "p90": 117,
+   "p99": 174,
+   "max": 1396
+  },
+  "callback_to_step_end": {
+   "count": 709,
+   "mean": 26.6,
+   "median": 26,
+   "p90": 29,
+   "p99": 36,
+   "max": 41
+  }
+ },
+ "discarded": {
+  "mark motion_read": 1,
+  "ready": 35,
+  "wake": 1
+ }
+}

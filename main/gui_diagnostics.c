@@ -1,5 +1,6 @@
 #include "gui_diagnostics.h"
 #include <inttypes.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 #include "driver/usb_serial_jtag.h"
@@ -31,6 +32,7 @@ static uint32_t wait_max;
 static uint32_t errors_seen;
 static uint32_t dma_completions;
 static uint32_t stack_min = UINT32_MAX;
+static void (*_Atomic gui_wake)(void);
 static struct {
     bool active;
     uint32_t requested;
@@ -59,6 +61,11 @@ unsigned roundie_gui_batch(void)
     unsigned value = batch;
     portEXIT_CRITICAL(&lock);
     return value;
+}
+
+void roundie_gui_set_wake(void (*wake)(void))
+{
+    atomic_store(&gui_wake, wake);
 }
 
 bool roundie_gui_bench_due(void)
@@ -181,6 +188,7 @@ static void bench_command(const char *operation, const char *id, int parsed)
         bench.errors_at_start = errors_seen;
         bench.stack_min = UINT32_MAX;
     }
+    bool started = result == ESP_OK && start;
     bool active = bench.active;
     uint32_t wanted = bench.requested;
     uint32_t frames = bench.frames;
@@ -193,6 +201,10 @@ static void bench_command(const char *operation, const char *id, int parsed)
     uint32_t errors = errors_seen - bench.errors_at_start;
     uint32_t bench_stack_min = bench.stack_min;
     portEXIT_CRITICAL(&lock);
+    void (*wake)(void) = atomic_load(&gui_wake);
+    if (started && wake != NULL) {
+        wake();
+    }
     static char response[400];
     int length = snprintf(response, sizeof(response), "\n!RP1 %s %d {\"format\":3,\"active\":%u,"
         "\"requested\":%" PRIu32 ",\"frames\":%" PRIu32 ",\"period_sum_us\":%" PRIu64

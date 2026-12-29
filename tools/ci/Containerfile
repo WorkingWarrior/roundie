@@ -16,7 +16,8 @@ FROM docker.io/library/archlinux:base-20261108.0.623074@sha256:d4594bb2300cba11f
 ARG ARCH_SNAPSHOT=2026/11/15
 
 # Packages, by test group:
-#   host C harnesses and tools: gcc (ASan/UBSan/TSan runtimes), cmake, python
+#   host C harnesses and tools: gcc (ASan/UBSan/TSan runtimes), cmake, python;
+#            python-pyserial (serial hub test), lib32-glibc (i386 ABI layout)
 #   desktop: meson, ninja, pkgconf, sdl3, vulkan-headers, vulkan-icd-loader,
 #            mbedtls (4.x, tfpsacrypto); vulkan-swrast is Mesa lavapipe,
 #            Vulkan without a GPU
@@ -27,8 +28,9 @@ ARG ARCH_SNAPSHOT=2026/11/15
 #   roundie-manager: nodejs, npm (npm ci from its package-lock.json)
 RUN echo "Server = https://archive.archlinux.org/repos/${ARCH_SNAPSHOT}/\$repo/os/\$arch" \
         > /etc/pacman.d/mirrorlist \
+ && printf '\n[multilib]\nInclude = /etc/pacman.d/mirrorlist\n' >> /etc/pacman.conf \
  && pacman -Syyuu --noconfirm --needed \
-        gcc make cmake pkgconf python git which diffutils \
+        gcc make cmake pkgconf python python-pyserial git which diffutils lib32-glibc \
         meson ninja sdl3 vulkan-headers vulkan-icd-loader vulkan-swrast mesa mbedtls \
         gamescope xdotool xorg-xwayland \
         kwin dbus wayland plasma-wayland-protocols \
@@ -36,17 +38,20 @@ RUN echo "Server = https://archive.archlinux.org/repos/${ARCH_SNAPSHOT}/\$repo/o
  && pacman -Scc --noconfirm \
  && rm -rf /var/cache/pacman/pkg/*
 
-# The Xtensa toolchain for the Xtensa ELF parts of the host tests, and the
+# The Xtensa toolchain for the Xtensa ELF parts of the host tests, the RISC-V
+# toolchain for the ABI layout check on a second target architecture, and the
 # ESP-IDF paths the host tests read (esp_err.h, esp_system.h, the S3 SPI
 # clock divider, the partition table generator). This is not a working IDF:
 # firmware builds run in the ESP-IDF image.
-COPY --from=idf /opt/esp/tools/xtensa-esp-elf/esp-15.2.0_20251204/xtensa-esp-elf /opt/xtensa-esp-elf
+COPY --from=idf /opt/esp/tools/xtensa-esp-elf /opt/espressif/tools/xtensa-esp-elf
+COPY --from=idf /opt/esp/tools/riscv32-esp-elf /opt/espressif/tools/riscv32-esp-elf
 COPY --from=idf /opt/esp/idf/components/esp_common/include /opt/esp-idf/components/esp_common/include
 COPY --from=idf /opt/esp/idf/components/esp_system/include /opt/esp-idf/components/esp_system/include
 COPY --from=idf /opt/esp/idf/components/esp_hal_gpspi/esp32s3/include /opt/esp-idf/components/esp_hal_gpspi/esp32s3/include
 COPY --from=idf /opt/esp/idf/components/partition_table /opt/esp-idf/components/partition_table
 ENV IDF_PATH=/opt/esp-idf \
-    ROUNDIE_XTENSA_TOOLCHAIN=/opt/xtensa-esp-elf/bin
+    IDF_TOOLS_PATH=/opt/espressif \
+    ROUNDIE_XTENSA_TOOLCHAIN=/opt/espressif/tools/xtensa-esp-elf/esp-15.2.0_20251204/xtensa-esp-elf/bin
 
 # KWin's file capability (cap_sys_nice, for real-time scheduling) makes its
 # exec fail with EPERM under no-new-privileges; the tests do not need it.

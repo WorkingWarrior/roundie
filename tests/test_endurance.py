@@ -62,17 +62,6 @@ class AnalysisTests(unittest.TestCase):
         # The warm-up hides the lazy creation of rep_executor.
         self.assertEqual(endurance.task_stability([7, 8, 8, 8, 8, 8], 1)["verdict"], "stable")
 
-    def test_burst_accounting(self):
-        ui0 = {"injected": 10, "input_dropped": 0}
-        ui1 = {"injected": 18, "input_dropped": 1}
-        result = endurance.burst_accounting(ui0, ui1, {"ui_events": 5, "rejected": 2},
-                                            {"ui_events": 9, "rejected": 6}, 9, 0)
-        self.assertEqual((result["accepted"], result["delivered"], result["stale_rejected"], result["lost"]),
-                         (8, 4, 4, 0))
-        lost = endurance.burst_accounting(ui0, ui1, {"ui_events": 5, "rejected": 2},
-                                          {"ui_events": 8, "rejected": 6}, 9, 0)
-        self.assertEqual(lost["lost"], 1)
-
     def test_find_edge_brackets_the_second_change(self):
         t = [0.0]
 
@@ -138,8 +127,8 @@ class AnalysisTests(unittest.TestCase):
                         "input_latency_max_us": 0}) for k in range(12)]
         samples.append(dict(samples[0], t_s=20, state="home", uptime_us=5))
         runner = types.SimpleNamespace(
-            counts={}, latency={"start_ms": {}, "close_ms": {}, "event_ms": [], "ui_input_ms": []},
-            delivery={"bursts": []}, samples=samples, edges=[], args=types.SimpleNamespace(warmup=3),
+            counts={}, latency={"start_ms": {}, "close_ms": {}},
+            samples=samples, edges=[], args=types.SimpleNamespace(warmup=3),
             report={"steps": [], "host_time_sync": {}})
         runner.analyze_state = functools.partial(endurance.EnduranceRunner.analyze_state, runner)
         analysis = endurance.EnduranceRunner.analyze(runner)
@@ -160,19 +149,16 @@ class AnalysisTests(unittest.TestCase):
         self.assertEqual(results["memory"], "UNTESTED")
         self.assertEqual(results["tasks"], "UNTESTED")
         self.assertEqual(results["allocation"], "UNTESTED")
-        self.assertEqual(results["delivery"], "UNTESTED")
         self.assertEqual(results["resets"], PASS)
 
     def test_evaluate_failures(self):
         monitoring = {"unexpected_resets": [{}], "faults": [], "lost": [{"step": "soak"}]}
         analysis = {"alloc_failed_growth": 2, "memory": {"home": {"internal_free": {"verdict": "leak"}}},
-                    "tasks": {"home": {"verdict": "growing"}},
-                    "delivery": {"checked": True, "lost": 1, "undelivered_spaced": 0}}
-        steps = [{"details": {"problems": ["delivery: round 1: lost"]}}]
+                    "tasks": {"home": {"verdict": "growing"}}}
+        steps = [{"details": {"problems": ["cycle 1: watch: application error"]}}]
         results = endurance.evaluate(analysis, monitoring, steps)
         self.assertEqual(set(results.values()), {FAIL, PASS})
-        self.assertEqual(results["integrity"], PASS)  # delivery problems count under delivery
-        for name in ("resets", "allocation", "memory", "tasks", "delivery", "communication"):
+        for name in ("resets", "integrity", "allocation", "memory", "tasks", "communication"):
             self.assertEqual(results[name], FAIL, name)
 
 
@@ -205,7 +191,6 @@ class SoakTests(RunnerTestCase):
         self.assertGreaterEqual(len(self.telemetry()), 14)
         self.assertEqual(report["analysis"]["tasks"]["home"]["verdict"], "stable")
         self.assertEqual(report["analysis"]["memory"]["home"]["internal_free"]["verdict"], "stable")
-        self.assertEqual(report["criteria_results"]["delivery"], "NOT APPLICABLE")
         self.assertTrue((self.out / "report.md").read_text().startswith("# M8.1 endurance"))
 
     def test_budget_counters_are_sampled_and_older_firmware_is_asked_once(self):
@@ -328,7 +313,7 @@ class SoakTests(RunnerTestCase):
                 with self.assertRaises(SystemExit):
                     endurance.parse_args(argv)
         args = endurance.parse_args(["--level", "stress"])
-        self.assertEqual((args.cycles, args.ui_rounds, args.rtc_every), (100, 30, 0.0))
+        self.assertEqual((args.cycles, args.rtc_every), (100, 0.0))
 
 
 if __name__ == "__main__":

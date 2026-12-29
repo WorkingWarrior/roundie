@@ -1,0 +1,185 @@
+{
+ "span_s": 44.68,
+ "overflows": 152,
+ "marks": {
+  "calibrate": {
+   "count": 539,
+   "mean": 5.4,
+   "median": 5,
+   "p90": 6,
+   "p99": 10,
+   "max": 51
+  },
+  "callback": {
+   "count": 697,
+   "mean": 55.1,
+   "median": 49,
+   "p90": 54,
+   "p99": 122,
+   "max": 1883
+  },
+  "motion_lock": {
+   "count": 895,
+   "mean": 22.0,
+   "median": 24,
+   "p90": 27,
+   "p99": 38,
+   "max": 43
+  },
+  "motion_read": {
+   "count": 889,
+   "mean": 2478.7,
+   "median": 2464,
+   "p90": 2555,
+   "p99": 2640,
+   "max": 12827
+  },
+  "step": {
+   "count": 2285,
+   "mean": 77.9,
+   "median": 52,
+   "p90": 134,
+   "p99": 173,
+   "max": 1964
+  }
+ },
+ "wake": {
+  "esp_timer / already ready": {
+   "count": 13,
+   "mean": 410.9,
+   "median": 227,
+   "p90": 1358,
+   "p99": 1511,
+   "max": 1511
+  },
+  "esp_timer / made ready": {
+   "count": 1598,
+   "mean": 52.9,
+   "median": 34,
+   "p90": 42,
+   "p99": 414,
+   "max": 752
+  },
+  "io_worker / made ready": {
+   "count": 2,
+   "mean": 32.0,
+   "median": 34,
+   "p90": 34,
+   "p99": 34,
+   "max": 34
+  },
+  "motion / already ready": {
+   "count": 9,
+   "mean": 430.3,
+   "median": 381,
+   "p90": 1430,
+   "p99": 1430,
+   "max": 1430
+  },
+  "motion / made ready": {
+   "count": 683,
+   "mean": 98.5,
+   "median": 61,
+   "p90": 278,
+   "p99": 444,
+   "max": 534
+  }
+ },
+ "ready": {
+  "esp_timer": {
+   "count": 1647,
+   "mean": 46.1,
+   "median": 27,
+   "p90": 38,
+   "p99": 404,
+   "max": 745
+  },
+  "io_worker": {
+   "count": 530,
+   "mean": 64.2,
+   "median": 53,
+   "p90": 58,
+   "p99": 341,
+   "max": 398
+  },
+  "irq:FROM_CPU_INTR0": {
+   "count": 1,
+   "mean": 62.0,
+   "median": 62,
+   "p90": 62,
+   "p99": 62,
+   "max": 62
+  },
+  "irq:SPI2": {
+   "count": 1,
+   "mean": 457.0,
+   "median": 457,
+   "p90": 457,
+   "p99": 457,
+   "max": 457
+  },
+  "irq:SYSTIMER_TARGET2": {
+   "count": 1,
+   "mean": 81.0,
+   "median": 81,
+   "p90": 81,
+   "p99": 81,
+   "max": 81
+  },
+  "irq:USB_SERIAL_JTAG": {
+   "count": 2,
+   "mean": 52.5,
+   "median": 53,
+   "p90": 53,
+   "p99": 53,
+   "max": 53
+  },
+  "main": {
+   "count": 88,
+   "mean": 254.2,
+   "median": 339,
+   "p90": 426,
+   "p99": 526,
+   "max": 526
+  },
+  "system_worker": {
+   "count": 13,
+   "mean": 122.8,
+   "median": 53,
+   "p90": 317,
+   "p99": 431,
+   "max": 431
+  },
+  "trace_cal": {
+   "count": 3,
+   "mean": 255.7,
+   "median": 340,
+   "p90": 360,
+   "p99": 360,
+   "max": 360
+  }
+ },
+ "dispatch": {
+  "run_to_callback": {
+   "count": 695,
+   "mean": 123.9,
+   "median": 125,
+   "p90": 134,
+   "p99": 166,
+   "max": 185
+  },
+  "callback_to_step_end": {
+   "count": 695,
+   "mean": 26.2,
+   "median": 25,
+   "p90": 28,
+   "p99": 41,
+   "max": 81
+  }
+ },
+ "discarded": {
+  "mark motion_read": 3,
+  "ready": 3,
+  "wake": 4
+ }
+}

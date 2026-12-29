@@ -51,7 +51,7 @@ static void finish_sleep(bool user_wake, roundie_power_refusal_t refusal, esp_er
     roundie_unlock(&roundie_power_shared.lock);
 }
 
-void roundie_power_worker_poll(int64_t now_us)
+static void power_worker_step(int64_t now_us)
 {
     roundie_lock(&roundie_power_shared.lock);
     roundie_board_t *board = roundie_power_shared.board;
@@ -145,4 +145,15 @@ void roundie_power_worker_poll(int64_t now_us)
     roundie_pm_woke(&roundie_power_shared.pm, wake_source ? 0x80U : 0x10U, wake_source, false, slept_us, now_us);
     roundie_unlock(&roundie_power_shared.lock);
     finish_sleep(wake_source, ROUNDIE_POWER_ALLOWED, ESP_OK, slept_us);
+}
+
+bool roundie_power_worker_poll(int64_t now_us)
+{
+    power_worker_step(now_us);
+    roundie_lock(&roundie_power_shared.lock);
+    sleep_phase_t phase = roundie_power_shared.phase;
+    bool active = roundie_power_shared.command != COMMAND_NONE || phase == SLEEP_REQUESTED ||
+                  phase == SLEEP_PARK || phase == SLEEP_PARKED;
+    roundie_unlock(&roundie_power_shared.lock);
+    return active;
 }

@@ -26,6 +26,21 @@
 #include "freertos/task.h"
 #include "lcd_init_tables.h"
 #include "board_pins.h"
+#include "qmi8658.h"
+#if CONFIG_ROUNDIE_I2C_TWDT_DUMP
+#include "i2c_twdt_dump.h"
+#endif
+#if CONFIG_ROUNDIE_P0_ALLOCA_STRESS
+#include "p0_alloca_stress.h"
+#endif
+#if CONFIG_ROUNDIE_P0_GUARD_PROBE
+#include "p0_guard_probe.h"
+#endif
+
+/* Assumption (2026-12-09): the chip's axes are the screen's. Checked on the
+ * board only with the board lying still (z); the six orientations are a
+ * pending device test (docs/device-services.md section 12.9). */
+static const qmi8658_axes_t motion_axes = {{0, 1, 2}, {1, 1, 1}};
 #include "bq27220_config.h"
 #include "lcd_config.h"
 #include "sensor_codec.h"
@@ -59,10 +74,16 @@ struct roundie_board {
     bool spi_started;
     bool backlight_started;
     bool boot_button_ready;
+    bool boot_interrupt_ready; /* BOOT edges reach boot_interrupt() (E5b.1) */
     bool wake_armed;
+    /* Runs in interrupt context on touch and BOOT input (E5b.1). */
+    void (*volatile input_wake)(void);
     roundie_board_draw_done_t draw_done;
     void *draw_done_context;
     const audio_codec_ctrl_if_t *codec_control;
+    const audio_codec_data_if_t *codec_data; /* the duplex I2S pair, shared by both codecs */
+    bool microphone_started;
+    qmi8658_t motion;
 };
 
 static esp_err_t read_register(i2c_master_dev_handle_t device, uint8_t address,
@@ -90,6 +111,15 @@ static esp_err_t start_i2c(roundie_board_t *board, roundie_board_status_t *statu
         status->gauge = error;
         return error;
     }
+#if CONFIG_ROUNDIE_I2C_TWDT_DUMP
+    roundie_i2c_twdt_dump_register(board->i2c_bus, BOARD_I2C_SDA, BOARD_I2C_SCL);
+#endif
+#if CONFIG_ROUNDIE_P0_ALLOCA_STRESS
+    roundie_p0_alloca_stress_start();
+#endif
+#if CONFIG_ROUNDIE_P0_GUARD_PROBE
+    roundie_p0_guard_probe_start();
+#endif
 
     status->touch = i2c_master_probe(board->i2c_bus, BOARD_TOUCH_ADDRESS, I2C_TIMEOUT_MS);
     status->rtc = i2c_master_probe(board->i2c_bus, BOARD_RTC_ADDRESS, I2C_TIMEOUT_MS);
@@ -121,6 +151,8 @@ static esp_err_t start_i2c(roundie_board_t *board, roundie_board_status_t *statu
         ESP_LOGE(TAG, "Gauge handle: %s", esp_err_to_name(gauge_add));
         status->gauge = gauge_add;
     }
+    status->motion = qmi8658_attach(&board->motion, board->i2c_bus, BOARD_I2C_DEVICE_HZ, &motion_axes);
+    ESP_LOGI(TAG, "QMI8658 0x6B: %s", esp_err_to_name(status->motion));
     return ESP_OK;
 }
 
@@ -128,6 +160,45 @@ static void touch_interrupt(esp_lcd_touch_handle_t touch)
 {
     roundie_board_t *board = touch->config.user_data;
     board->touch_irq_pending = true;
+    void (*wake)(void) = board->input_wake;
+    if (wake != NULL) {
+        wake();
+    }
+}
+
+/* Each BOOT edge; the power policy debounces the level the GUI then reads. */
+static void boot_interrupt(void *context)
+{
+    roundie_board_t *board = context;
+    void (*wake)(void) = board->input_wake;
+    if (wake != NULL) {
+        wake();
+    }
+}
+
+static void start_boot_interrupt(roundie_board_t *board)
+{
+    /* The touch driver may have installed the service already. */
+    esp_err_t error = gpio_install_isr_service(0);
+    if (error == ESP_ERR_INVALID_STATE) {
+        error = ESP_OK;
+    }
+    if (error == ESP_OK) {
+        error = gpio_isr_handler_add(BOARD_BOOT_BUTTON, boot_interrupt, board);
+    }
+    if (error == ESP_OK) {
+        error = gpio_set_intr_type(BOARD_BOOT_BUTTON, GPIO_INTR_ANYEDGE);
+        if (error == ESP_OK) {
+            error = gpio_intr_enable(BOARD_BOOT_BUTTON);
+        }
+        if (error != ESP_OK) {
+            log_cleanup_error("BOOT interrupt handler", gpio_isr_handler_remove(BOARD_BOOT_BUTTON));
+        }
+    }
+    board->boot_interrupt_ready = error == ESP_OK;
+    if (error != ESP_OK) {
+        ESP_LOGE(TAG, "BOOT interrupt: %s (BOOT is polled)", esp_err_to_name(error));
+    }
 }
 
 static esp_err_t start_touch(roundie_board_t *board)
@@ -367,6 +438,7 @@ static esp_err_t start_board(roundie_board_t **out_board,
     status->touch = ESP_ERR_NOT_FOUND;
     status->rtc = ESP_ERR_NOT_FOUND;
     status->gauge = ESP_ERR_NOT_FOUND;
+    status->motion = ESP_ERR_NOT_FOUND;
 
     roundie_board_t *board = calloc(1, sizeof(*board));
     if (board == NULL) {
@@ -393,6 +465,8 @@ static esp_err_t start_board(roundie_board_t **out_board,
         board->boot_button_ready = button_error == ESP_OK;
         if (button_error != ESP_OK) {
             ESP_LOGE(TAG, "BOOT button input: %s", esp_err_to_name(button_error));
+        } else {
+            start_boot_interrupt(board);
         }
     }
 
@@ -423,6 +497,10 @@ void roundie_board_stop(roundie_board_t *board)
     if (board == NULL) {
         return;
     }
+    if (board->boot_interrupt_ready) {
+        log_cleanup_error("BOOT interrupt", gpio_intr_disable(BOARD_BOOT_BUTTON));
+        log_cleanup_error("BOOT interrupt handler", gpio_isr_handler_remove(BOARD_BOOT_BUTTON));
+    }
     if (board->backlight_started) {
         log_cleanup_error("backlight PWM",
                           ledc_stop(LEDC_LOW_SPEED_MODE, BOARD_BACKLIGHT_CHANNEL, 0));
@@ -450,6 +528,7 @@ void roundie_board_stop(roundie_board_t *board)
         log_cleanup_error("gauge I2C device",
                           i2c_master_bus_rm_device(board->gauge));
     }
+    qmi8658_detach(&board->motion);
     if (board->rtc != NULL) {
         log_cleanup_error("RTC I2C device",
                           i2c_master_bus_rm_device(board->rtc));
@@ -587,6 +666,25 @@ bool roundie_board_boot_pressed(roundie_board_t *board)
     return gpio_get_level(BOARD_BOOT_BUTTON) == 0;
 }
 
+bool roundie_board_set_input_wake(roundie_board_t *board, void (*wake)(void))
+{
+    if (board == NULL) {
+        return false;
+    }
+    board->input_wake = wake;
+    bool touch_ok = board->touch != NULL;
+    bool boot_ok = !board->boot_button_ready || board->boot_interrupt_ready;
+    return touch_ok && boot_ok;
+}
+
+bool roundie_board_touch_active(roundie_board_t *board)
+{
+    if (board == NULL || board->touch == NULL) {
+        return false;
+    }
+    return board->touch_irq_pending || board->touch_polling;
+}
+
 bool roundie_board_wake_source_active(roundie_board_t *board)
 {
     if (board == NULL) {
@@ -615,7 +713,11 @@ esp_err_t roundie_board_wake_arm(roundie_board_t *board)
         }
     }
     if (error == ESP_OK && board->boot_button_ready) {
-        error = gpio_wakeup_enable(BOARD_BOOT_BUTTON, GPIO_INTR_LOW_LEVEL);
+        /* As for touch: a held BOOT must not retrigger a level interrupt. */
+        error = gpio_intr_disable(BOARD_BOOT_BUTTON);
+        if (error == ESP_OK) {
+            error = gpio_wakeup_enable(BOARD_BOOT_BUTTON, GPIO_INTR_LOW_LEVEL);
+        }
     }
     if (error == ESP_OK) {
         error = esp_sleep_enable_gpio_wakeup();
@@ -664,10 +766,14 @@ esp_err_t roundie_board_speaker_start(roundie_board_t *board, uint32_t sample_ra
         i2c_master_bus_rm_device(identity);
     }
 
+    /* Transmit and receive are created together: the receive channel is the
+     * full-duplex slave of the transmit clocks (IDF i2s_common.c), which the
+     * ES7210 needs. Nothing receives until the microphone device opens. */
     i2s_chan_handle_t transmit = NULL;
+    i2s_chan_handle_t receive = NULL;
     i2s_chan_config_t channel_config = I2S_CHANNEL_DEFAULT_CONFIG(BOARD_I2S_PORT, I2S_ROLE_MASTER);
     channel_config.auto_clear = true; /* silence, not a repeated buffer, if the feed stops */
-    esp_err_t error = i2s_new_channel(&channel_config, &transmit, NULL);
+    esp_err_t error = i2s_new_channel(&channel_config, &transmit, &receive);
     if (error != ESP_OK) {
         speaker->failed_step = "i2s channel";
         return error;
@@ -680,11 +786,15 @@ esp_err_t roundie_board_speaker_start(roundie_board_t *board, uint32_t sample_ra
             .bclk = BOARD_I2S_BCLK,
             .ws = BOARD_I2S_WS,
             .dout = BOARD_I2S_DOUT,
-            .din = I2S_GPIO_UNUSED,
+            .din = BOARD_I2S_DIN,
         },
     };
     error = i2s_channel_init_std_mode(transmit, &standard_config);
+    if (error == ESP_OK) {
+        error = i2s_channel_init_std_mode(receive, &standard_config);
+    }
     if (error != ESP_OK) {
+        i2s_del_channel(receive);
         i2s_del_channel(transmit);
         speaker->failed_step = "i2s init";
         return error;
@@ -693,10 +803,13 @@ esp_err_t roundie_board_speaker_start(roundie_board_t *board, uint32_t sample_ra
     audio_codec_i2c_cfg_t i2c_config = {.addr = ES8311_CODEC_DEFAULT_ADDR, .bus_handle = board->i2c_bus};
     const audio_codec_ctrl_if_t *control = audio_codec_new_i2c_ctrl(&i2c_config);
     board->codec_control = control;
-    audio_codec_i2s_cfg_t i2s_config = {.port = BOARD_I2S_PORT, .tx_handle = transmit, .rx_handle = NULL};
+    audio_codec_i2s_cfg_t i2s_config = {.port = BOARD_I2S_PORT, .tx_handle = transmit, .rx_handle = receive};
     const audio_codec_data_if_t *data = audio_codec_new_i2s_data(&i2s_config);
+    board->codec_data = data;
     const audio_codec_gpio_if_t *gpio = audio_codec_new_gpio();
     if (control == NULL || data == NULL || gpio == NULL) {
+        board->codec_data = NULL;
+        i2s_del_channel(receive);
         i2s_del_channel(transmit);
         speaker->failed_step = "codec interfaces";
         return ESP_ERR_NO_MEM;
@@ -711,6 +824,8 @@ esp_err_t roundie_board_speaker_start(roundie_board_t *board, uint32_t sample_ra
     };
     const audio_codec_if_t *codec = es8311_codec_new(&codec_config);
     if (codec == NULL) {
+        board->codec_data = NULL;
+        i2s_del_channel(receive);
         i2s_del_channel(transmit);
         speaker->failed_step = "es8311";
         return ESP_FAIL;
@@ -718,6 +833,8 @@ esp_err_t roundie_board_speaker_start(roundie_board_t *board, uint32_t sample_ra
     esp_codec_dev_cfg_t device_config = {.dev_type = ESP_CODEC_DEV_TYPE_OUT, .codec_if = codec, .data_if = data};
     speaker->device = esp_codec_dev_new(&device_config);
     if (speaker->device == NULL) {
+        board->codec_data = NULL;
+        i2s_del_channel(receive);
         i2s_del_channel(transmit);
         speaker->failed_step = "codec device";
         return ESP_FAIL;
@@ -725,6 +842,83 @@ esp_err_t roundie_board_speaker_start(roundie_board_t *board, uint32_t sample_ra
     speaker->failed_step = "ok";
     ESP_LOGI(TAG, "Speaker: ES8311 id %02x %02x %02x, amplifier on GPIO%d", speaker->codec_id[0],
              speaker->codec_id[1], speaker->codec_id[2], (int)BOARD_SPEAKER_PA);
+    return ESP_OK;
+}
+
+/* After roundie_board_speaker_start(): the ES7210 on the speaker's duplex
+ * I2S pair. Identity probe, then the codec with MIC1 and MIC2 (left and
+ * right of a 16-bit stereo frame, standard I2S; MIC3, the echo reference,
+ * would need TDM). Started once; nothing here is torn down. */
+esp_err_t roundie_board_microphone_start(roundie_board_t *board, roundie_board_microphone_t *microphone)
+{
+    if (microphone == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    *microphone = (roundie_board_microphone_t){.failed_step = "speaker"};
+    if (board == NULL || board->i2c_bus == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (board->codec_data == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (board->microphone_started) {
+        microphone->failed_step = "already started";
+        return ESP_ERR_INVALID_STATE;
+    }
+    esp_err_t probe = i2c_master_probe(board->i2c_bus, BOARD_MIC_ADDRESS, I2C_TIMEOUT_MS);
+    microphone->codec_ack = probe == ESP_OK;
+    if (!microphone->codec_ack) {
+        microphone->failed_step = "codec not found";
+        return probe;
+    }
+    const i2c_device_config_t identity_config = {
+        .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+        .device_address = BOARD_MIC_ADDRESS,
+        .scl_speed_hz = BOARD_I2C_DEVICE_HZ,
+    };
+    i2c_master_dev_handle_t identity;
+    if (i2c_master_bus_add_device(board->i2c_bus, &identity_config, &identity) == ESP_OK) {
+        for (uint8_t index = 0; index < 2; index++) {
+            uint8_t reg = (uint8_t)(0x3D + index);
+            i2c_master_transmit_receive(identity, &reg, 1, &microphone->codec_id[index], 1, I2C_TIMEOUT_MS);
+        }
+        i2c_master_bus_rm_device(identity);
+    }
+    /* esp_codec_dev addresses are 8-bit: 0x80 is 7-bit 0x40. */
+    audio_codec_i2c_cfg_t i2c_config = {.addr = ES7210_CODEC_DEFAULT_ADDR, .bus_handle = board->i2c_bus};
+    const audio_codec_ctrl_if_t *control = audio_codec_new_i2c_ctrl(&i2c_config);
+    if (control == NULL) {
+        microphone->failed_step = "codec interfaces";
+        return ESP_ERR_NO_MEM;
+    }
+    es7210_codec_cfg_t codec_config = {
+        .ctrl_if = control,
+        .master_mode = false,
+        .mic_selected = ES7210_SEL_MIC1 | ES7210_SEL_MIC2,
+    };
+    const audio_codec_if_t *codec = es7210_codec_new(&codec_config);
+    if (codec == NULL) {
+        microphone->failed_step = "es7210";
+        return ESP_FAIL;
+    }
+    esp_codec_dev_cfg_t device_config = {.dev_type = ESP_CODEC_DEV_TYPE_IN, .codec_if = codec,
+                                         .data_if = board->codec_data};
+    microphone->device = esp_codec_dev_new(&device_config);
+    if (microphone->device == NULL) {
+        microphone->failed_step = "codec device";
+        return ESP_FAIL;
+    }
+    if (esp_codec_dev_set_in_gain(microphone->device, BOARD_MIC_GAIN_DB) != ESP_CODEC_DEV_OK) {
+        esp_codec_dev_delete(microphone->device);
+        microphone->device = NULL;
+        microphone->failed_step = "microphone gain";
+        return ESP_FAIL;
+    }
+    board->microphone_started = true;
+    microphone->microphones = 2;
+    microphone->failed_step = "ok";
+    ESP_LOGI(TAG, "Microphones: ES7210 id %02x %02x, MIC1 left, MIC2 right", microphone->codec_id[0],
+             microphone->codec_id[1]);
     return ESP_OK;
 }
 
@@ -750,7 +944,11 @@ void roundie_board_wake_disarm(roundie_board_t *board)
     if (board->boot_button_ready) {
         log_cleanup_error("BOOT wake", gpio_wakeup_disable(BOARD_BOOT_BUTTON));
         log_cleanup_error("BOOT interrupt type",
-                          gpio_set_intr_type(BOARD_BOOT_BUTTON, GPIO_INTR_DISABLE));
+                          gpio_set_intr_type(BOARD_BOOT_BUTTON,
+                                             board->boot_interrupt_ready ? GPIO_INTR_ANYEDGE : GPIO_INTR_DISABLE));
+        if (board->boot_interrupt_ready) {
+            log_cleanup_error("BOOT interrupt", gpio_intr_enable(BOARD_BOOT_BUTTON));
+        }
     }
     if (board->touch != NULL) {
         /* Sample before restoring: low means CST816S is reporting a touch
@@ -1058,4 +1256,42 @@ esp_err_t roundie_board_gauge_capacity_set(roundie_board_t *board, uint16_t capa
              capacity_mah, full_mah, esp_err_to_name(error), capacity->step, capacity->written,
              capacity->design_mah, capacity->dm_full_mah, capacity->operation_flags);
     return error;
+}
+
+bool roundie_board_motion_limits(roundie_board_t *board, roundie_motion_limits_t *out)
+{
+    memset(out, 0, sizeof(*out));
+    if (board == NULL || !board->motion.present) {
+        return false;
+    }
+    out->gyro = true;
+    out->period_min_us = QMI8658_PERIOD_MIN_US;
+    out->period_max_us = QMI8658_PERIOD_MAX_US;
+    out->accel_range_mg = QMI8658_ACCEL_RANGE_MG;
+    out->gyro_range_dps = QMI8658_GYRO_RANGE_DPS;
+    return true;
+}
+
+esp_err_t roundie_board_motion_start(roundie_board_t *board, bool gyro, uint32_t period_us)
+{
+    if (board == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    return qmi8658_start(&board->motion, gyro, period_us);
+}
+
+esp_err_t roundie_board_motion_read(roundie_board_t *board, roundie_motion_reading_t *out)
+{
+    if (board == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    return qmi8658_read(&board->motion, out);
+}
+
+esp_err_t roundie_board_motion_stop(roundie_board_t *board)
+{
+    if (board == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    return qmi8658_stop(&board->motion);
 }

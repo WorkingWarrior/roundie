@@ -102,6 +102,17 @@ void roundie_launcher_resume_home(void);
 void roundie_launcher_status(roundie_launcher_status_t *out);
 /* Sole existing system worker; allowed means confirmed normal/STABLE policy. */
 void roundie_launcher_poll(bool allowed, bool transfer_busy);
+/* Set once at start (E5b): `wake` is called, any task, no lock held, after a
+ * request that roundie_launcher_poll() must act on, so its worker need not
+ * poll for requests. */
+void roundie_launcher_set_wake(void (*wake)(void));
+/* Called once, at start: `wake` runs (from the worker, no lock held) after
+ * roundie_launcher_poll() changed the status the GUI shows (E5b). */
+void roundie_launcher_set_gui_wake(void (*wake)(void));
+/* Called once, at start: `wake` runs in an interrupt (the GDMA completion of
+ * an ABI 4 draw frame copy) and returns whether it woke a task. Without it
+ * the GUI copies frames itself. */
+void roundie_launcher_set_gui_wake_from_isr(bool (*wake)(void));
 /* Quick settings, opened by a swipe down from the top edge of the home
  * application (docs/quick-settings.md). The actions run on the GUI task and
  * must not block. battery returns false without a valid charge reading;
@@ -119,3 +130,6 @@ void roundie_launcher_gui_set_quick_settings(const roundie_launcher_quick_t *qui
 /* Existing GUI task only; safe closes UI admission before Safe Mode cleanup. */
 void roundie_launcher_gui_bind(void);
 void roundie_launcher_gui_pump(bool safe);
+/* E5b.1, GUI task: when roundie_launcher_gui_pump() has due work without a
+ * wake (INT64_MAX: none): the battery refresh of open quick settings. */
+int64_t roundie_launcher_gui_deadline(void);

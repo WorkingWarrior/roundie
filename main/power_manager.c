@@ -1,4 +1,7 @@
 #include "power_manager.h"
+#include "roundie_clock_port.h"
+#include "roundie_rtc_time.h"
+#include "roundie_elf_deadline.h"
 #include "roundie_storage_mode.h"
 #include "sdkconfig.h"
 #if CONFIG_ROUNDIE_AUDIO
@@ -27,6 +30,7 @@
 #include "roundie_elf.h"
 #include "roundie_launcher.h"
 #endif
+#include "io_worker.h"
 #if CONFIG_ROUNDIE_DEV_POWER
 #include "driver/usb_serial_jtag.h"
 #endif
@@ -118,6 +122,9 @@ static void restart(bool safe)
     ESP_LOGI(TAG, "Power menu %s", safe ? "Safe Mode restart" : "restart");
     roundie_boot_planned_restart();
     vTaskDelay(pdMS_TO_TICKS(100));
+    /* Narrow the restart to a chunk boundary; LittleFS keeps a torn write safe
+     * if the bounded wait expires, as after a power loss. */
+    (void)roundie_io_worker_park(ROUNDIE_IO_PARK_TIMEOUT_US);
     esp_restart();
 }
 
@@ -172,6 +179,7 @@ static void enter_storage_mode(void)
     ESP_LOGI(TAG, "Power menu: restart into USB storage mode");
     roundie_boot_planned_restart();
     vTaskDelay(pdMS_TO_TICKS(100));
+    (void)roundie_io_worker_park(ROUNDIE_IO_PARK_TIMEOUT_US);
     esp_restart();
 }
 
@@ -204,6 +212,32 @@ static void finish_sleep(bool user_wake, roundie_power_refusal_t refusal, esp_er
     portEXIT_CRITICAL(&roundie_power_shared.lock);
 }
 
+/* The battery-backed RTC as the reference for the sleep clock: reads it at the
+ * change of a second (its resolution) together with the system time. False on
+ * a board without one or with an invalid one. At most about 1 s. */
+static bool reference_edge(roundie_board_t *board, int64_t *rtc_s, int64_t *system_us)
+{
+    roundie_rtc_sample_t sample;
+    int64_t first = 0;
+    for (unsigned attempt = 0; attempt < 120U; attempt++) {
+        roundie_board_rtc_read(board, &sample);
+        int64_t seconds = 0;
+        if (sample.state != ROUNDIE_SENSOR_VALID || sample.oscillator_stopped ||
+            !roundie_rtc_unix_seconds(&sample.time, &seconds)) {
+            return false;
+        }
+        if (attempt == 0) {
+            first = seconds;
+        } else if (seconds != first) {
+            *rtc_s = seconds;
+            *system_us = roundie_clock_port_wall_us();
+            return true;
+        }
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    return false;
+}
+
 static void light_sleep(roundie_board_t *board, uint32_t limit_s)
 {
     ESP_LOGI(TAG, "Entering light sleep; USB Serial/JTAG is unavailable until wake");
@@ -213,8 +247,17 @@ static void light_sleep(roundie_board_t *board, uint32_t limit_s)
     roundie_elf_guard_recheck();
 #endif
     esp_err_t error = roundie_board_wake_arm(board);
-    if (error == ESP_OK && limit_s > 0) {
-        error = esp_sleep_enable_timer_wakeup((uint64_t)limit_s * 1000000U);
+    /* Every sleep (menu, safety, diagnostics) wakes by the next armed deadline
+     * or alarm: a timer wake keeps the screen off, and the notification turns
+     * it on (section 12.11). At least 1 s, for one that is already due. */
+    int64_t rtc_before = 0;
+    int64_t system_before = 0;
+    bool has_reference = reference_edge(board, &rtc_before, &system_before);
+    bool for_deadline = false;
+    uint64_t timer_us = roundie_power_sleep_timer_us(limit_s, roundie_elf_deadline4_until_us(), has_reference,
+                                                     &for_deadline);
+    if (error == ESP_OK && timer_us > 0) {
+        error = esp_sleep_enable_timer_wakeup(timer_us);
     }
     int64_t started_us = esp_timer_get_time();
     portENTER_CRITICAL(&roundie_power_shared.lock);
@@ -225,14 +268,22 @@ static void light_sleep(roundie_board_t *board, uint32_t limit_s)
     }
     int64_t slept_us = esp_timer_get_time() - started_us;
     uint32_t causes = esp_sleep_get_wakeup_causes();
-    if (limit_s > 0) {
+    if (timer_us > 0) {
         esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
     }
     roundie_board_wake_disarm(board);
     /* Only a pure timer wake keeps the screen off; a failure shows it. */
     bool timer_only = causes == (1U << ESP_SLEEP_WAKEUP_TIMER);
     bool user_wake = error != ESP_OK || !timer_only;
+    /* A wake for a deadline or alarm, not a technical one (the safety limit). */
+    bool deadline_wake = error == ESP_OK && timer_only && for_deadline;
+    int64_t woke_us = esp_timer_get_time();
     portENTER_CRITICAL(&roundie_power_shared.lock);
+    if (deadline_wake) {
+        roundie_power_shared.deadline_wakes++;
+        roundie_power_shared.deadline_alert_ms = 0;
+        roundie_power_shared.last_deadline_wake_us = woke_us;
+    }
     roundie_power_shared.wake_causes = causes;
     roundie_power_shared.last_sleep_us = slept_us;
     if (error == ESP_OK) {
@@ -252,11 +303,27 @@ static void light_sleep(roundie_board_t *board, uint32_t limit_s)
     roundie_pm_woke(&roundie_power_shared.pm, causes, user_wake, error != ESP_OK, slept_us, esp_timer_get_time());
     portEXIT_CRITICAL(&roundie_power_shared.lock);
     finish_sleep(user_wake, ROUNDIE_POWER_ALLOWED, error);
+    /* After the GUI was released: the sleep clock's drift against the RTC is
+     * taken out of the system time and of the relative deadlines. */
+    int64_t rtc_after = 0;
+    int64_t system_after = 0;
+    if (error == ESP_OK && has_reference && reference_edge(board, &rtc_after, &system_after)) {
+        int64_t drift = roundie_power_sleep_error_us((rtc_after - rtc_before) * 1000000, system_after - system_before);
+        if (drift != 0 && roundie_clock_port_wall_adjust(-drift)) {
+            roundie_elf_deadline4_correct(drift);
+            portENTER_CRITICAL(&roundie_power_shared.lock);
+            roundie_power_shared.clock_correction_ms = (int32_t)(-drift / 1000);
+            portEXIT_CRITICAL(&roundie_power_shared.lock);
+            ESP_LOGI(TAG, "Sleep clock corrected by %" PRId64 " ms", -drift / 1000);
+        }
+    }
     ESP_LOGI(TAG, "Light sleep %" PRId64 " ms, wake causes 0x%08" PRIx32 ", result %s",
              slept_us / 1000, causes, esp_err_to_name(error));
 }
 
-void roundie_power_worker_poll(int64_t now_us)
+static void wake_tasks(bool worker);
+
+static void power_worker_step(int64_t now_us)
 {
     portENTER_CRITICAL(&roundie_power_shared.lock);
     roundie_board_t *board = roundie_power_shared.board;
@@ -331,7 +398,39 @@ void roundie_power_worker_poll(int64_t now_us)
         finish_sleep(true, refusal, ESP_ERR_INVALID_STATE);
         return;
     }
+    /* io_worker parks only at a 4 KiB chunk boundary; give up this sleep
+     * rather than wait without bound (docs/storage-io.md requirement 3). */
+    if (!roundie_io_worker_park(ROUNDIE_IO_PARK_TIMEOUT_US)) {
+        ESP_LOGW(TAG, "Sleep aborted: %s", roundie_power_refusal_name(ROUNDIE_POWER_REFUSED_STORAGE));
+        portENTER_CRITICAL(&roundie_power_shared.lock);
+        roundie_pm_cancel(&roundie_power_shared.pm, ROUNDIE_POWER_REFUSED_STORAGE, now_us);
+        portEXIT_CRITICAL(&roundie_power_shared.lock);
+        finish_sleep(true, ROUNDIE_POWER_REFUSED_STORAGE, ESP_ERR_TIMEOUT);
+        return;
+    }
     light_sleep(board, limit_s);
+    roundie_io_worker_resume();
+}
+
+bool roundie_power_worker_poll(int64_t now_us)
+{
+    portENTER_CRITICAL(&roundie_power_shared.lock);
+    sleep_phase_t phase_before = roundie_power_shared.phase;
+    screen_request_t request_before = roundie_power_shared.screen_request;
+    uint32_t message_before = roundie_power_shared.message_serial;
+    portEXIT_CRITICAL(&roundie_power_shared.lock);
+    power_worker_step(now_us);
+    portENTER_CRITICAL(&roundie_power_shared.lock);
+    sleep_phase_t phase = roundie_power_shared.phase;
+    bool changed = phase != phase_before || roundie_power_shared.screen_request != request_before ||
+                   roundie_power_shared.message_serial != message_before;
+    bool active = roundie_power_shared.command != COMMAND_NONE || phase == SLEEP_REQUESTED ||
+                  phase == SLEEP_PARK || phase == SLEEP_PARKED;
+    portEXIT_CRITICAL(&roundie_power_shared.lock);
+    if (changed) {
+        wake_tasks(false);
+    }
+    return active;
 }
 
 #if CONFIG_ROUNDIE_DEV_POWER
@@ -369,7 +468,38 @@ bool roundie_power_diagnostics_hold(uint32_t *handle, uint32_t kinds, uint32_t s
         }
     }
     portEXIT_CRITICAL(&roundie_power_shared.lock);
+    wake_tasks(false); /* the GUI applies a display inhibitor's change (E5b.1) */
     return held;
+}
+
+void roundie_power_set_gui_wake(void (*wake)(void))
+{
+    portENTER_CRITICAL(&roundie_power_shared.lock);
+    roundie_power_shared.gui_wake = wake;
+    portEXIT_CRITICAL(&roundie_power_shared.lock);
+}
+
+/* After the unlock: the GUI and, when worker is true, this worker see a
+ * change now rather than at their next poll (E5b). */
+static void wake_tasks(bool worker)
+{
+    portENTER_CRITICAL(&roundie_power_shared.lock);
+    void (*gui)(void) = roundie_power_shared.gui_wake;
+    void (*self)(void) = roundie_power_shared.worker_wake;
+    portEXIT_CRITICAL(&roundie_power_shared.lock);
+    if (gui != NULL) {
+        gui();
+    }
+    if (worker && self != NULL) {
+        self();
+    }
+}
+
+void roundie_power_set_worker_wake(void (*wake)(void))
+{
+    portENTER_CRITICAL(&roundie_power_shared.lock);
+    roundie_power_shared.worker_wake = wake;
+    portEXIT_CRITICAL(&roundie_power_shared.lock);
 }
 
 bool roundie_power_request_timed_sleep(uint32_t limit_s)
@@ -387,7 +517,11 @@ bool roundie_power_request_timed_sleep(uint32_t limit_s)
         roundie_power_shared.sleep_limit_s = limit_s;
         accepted = true;
     }
+    void (*wake)(void) = roundie_power_shared.worker_wake;
     portEXIT_CRITICAL(&roundie_power_shared.lock);
+    if (accepted && wake != NULL) {
+        wake();
+    }
     return accepted;
 }
 
@@ -397,6 +531,21 @@ uint32_t roundie_power_light_sleeps(void)
     uint32_t sleeps = roundie_power_shared.sleeps;
     portEXIT_CRITICAL(&roundie_power_shared.lock);
     return sleeps;
+}
+
+int64_t roundie_power_deadline_wake_us(void)
+{
+    portENTER_CRITICAL(&roundie_power_shared.lock);
+    int64_t woke = roundie_power_shared.last_deadline_wake_us;
+    portEXIT_CRITICAL(&roundie_power_shared.lock);
+    return woke;
+}
+
+void roundie_power_deadline_alerted(uint32_t ms)
+{
+    portENTER_CRITICAL(&roundie_power_shared.lock);
+    roundie_power_shared.deadline_alert_ms = ms;
+    portEXIT_CRITICAL(&roundie_power_shared.lock);
 }
 
 void roundie_power_sleep_counters(roundie_power_sleep_counters_t *counters)
@@ -421,6 +570,17 @@ void roundie_power_battery_alert(uint8_t alert)
         roundie_power_shared.screen_request = SCREEN_REQUEST_ON;
     }
     portEXIT_CRITICAL(&roundie_power_shared.lock);
+    wake_tasks(false);
+}
+
+void roundie_power_wake_screen(void)
+{
+    portENTER_CRITICAL(&roundie_power_shared.lock);
+    if (roundie_power_shared.board != NULL) {
+        roundie_power_shared.screen_request = SCREEN_REQUEST_ON;
+    }
+    portEXIT_CRITICAL(&roundie_power_shared.lock);
+    wake_tasks(false);
 }
 
 #if CONFIG_ROUNDIE_DEV_POWER
@@ -561,6 +721,9 @@ void roundie_power_command(char *line, bool discard)
     bool bound = roundie_power_shared.board != NULL;
     unsigned brightness = roundie_power_shared.brightness;
     roundie_pm_t pm = roundie_power_shared.pm;
+    uint32_t deadline_wakes = roundie_power_shared.deadline_wakes;
+    uint32_t deadline_alert_ms = roundie_power_shared.deadline_alert_ms;
+    int32_t clock_correction_ms = roundie_power_shared.clock_correction_ms;
     uint32_t owners = 0;
     uint32_t held = roundie_power_inhibit_held(&roundie_power_shared.inhibitors, &owners);
     uint32_t kinds = roundie_power_inhibit_active(&roundie_power_shared.inhibitors);
@@ -577,7 +740,7 @@ void roundie_power_command(char *line, bool discard)
         "\"pm\":\"%s\",\"pm_from\":\"%s\",\"pm_age_ms\":%" PRId64 ",\"transitions\":%" PRIu32 ","
         "\"rejected\":%" PRIu32 ",\"attempts\":%" PRIu32 ",\"refused\":%" PRIu32 ",\"last_refusal\":\"%s\","
         "\"admission\":\"%s\",\"light_sleeps\":%" PRIu32 ",\"user_wakes\":%" PRIu32 ",\"timer_wakes\":%" PRIu32 ","
-        "\"sleep_errors\":%" PRIu32 ",\"t_active_ms\":%" PRId64 ",\"t_screen_off_ms\":%" PRId64 ","
+        "\"deadline_wakes\":%" PRIu32 ",\"deadline_alert_ms\":%" PRIu32 ",\"clock_correction_ms\":%" PRId32 ",\"sleep_errors\":%" PRIu32 ",\"t_active_ms\":%" PRId64 ",\"t_screen_off_ms\":%" PRId64 ","
         "\"t_light_sleep_ms\":%" PRId64 ",\"t_pending_ms\":%" PRId64 ",\"t_resuming_ms\":%" PRId64 ","
         "\"suspend_ms\":%" PRId64 ",\"suspend_max_ms\":%" PRId64 ",\"resume_ms\":%" PRId64 ",\"resume_max_ms\":%" PRId64 ","
         "\"inhibitors\":%" PRIu32 ",\"inhibit_kinds\":%" PRIu32 ",\"inhibit_owners\":%" PRIu32 ","
@@ -591,7 +754,7 @@ void roundie_power_command(char *line, bool discard)
         roundie_pm_state_name(pm.state), roundie_pm_state_name(pm.last_from),
         (now_us - pm.last_transition_us) / 1000, pm.transitions, pm.rejected, pm.attempts, pm.refused,
         roundie_power_refusal_name(pm.last_refusal), roundie_power_refusal_name(admission), pm.light_sleeps,
-        pm.user_wakes, pm.timer_wakes, pm.sleep_errors,
+        pm.user_wakes, pm.timer_wakes, deadline_wakes, deadline_alert_ms, clock_correction_ms, pm.sleep_errors,
         roundie_pm_time_in(&pm, ROUNDIE_PM_ACTIVE, now_us) / 1000,
         roundie_pm_time_in(&pm, ROUNDIE_PM_SCREEN_OFF, now_us) / 1000,
         roundie_pm_time_in(&pm, ROUNDIE_PM_LIGHT_SLEEP, now_us) / 1000,
@@ -604,6 +767,7 @@ void roundie_power_command(char *line, bool discard)
     if (length_out > 0 && (size_t)length_out < sizeof(response)) {
         usb_serial_jtag_write_bytes(response, (size_t)length_out, pdMS_TO_TICKS(100));
     }
+    wake_tasks(true); /* a request is acted on at the worker's next pass */
 }
 #endif
 #endif

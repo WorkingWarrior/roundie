@@ -322,7 +322,6 @@ commands and models are in `docs/virtual-hardware.md`.
 | `lv_conf.h` | LVGL options mirroring the firmware Kconfig (tested against the generated `sdkconfig` files) |
 | `app_runtime.c` | Package manager seams on files; application storage flow; native applications only with `--native-apps`; stall report (D6) |
 | `audio.c` | `roundie_audio.h` stream contract on SDL3 audio, with the firmware's `stream.c` (D6) |
-| `rep_exports.list` | The only symbols the desktop exports: the REP service tables (D6) |
 | `desktop.c` | GUI loop in the firmware's order, system worker thread, display flush through `display_scale.c`, touch, scripts |
 | `desktop_input.c` | Emulated touch panel (mouse, scripted taps and swipes) and BOOT/PWR keys |
 | `board.c` | Emulated board at the `roundie_board.h` boundary for the power manager: display power, backlight, BOOT and touch as wake sources |

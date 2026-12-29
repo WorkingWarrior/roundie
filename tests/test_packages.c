@@ -9,14 +9,20 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "roundie_packages.h"
+#include "roundie_elf_draw.h"
+#include "roundie_elf_manifest.h"
 #include "psa/crypto.h"
+#ifdef ROUNDIE_IO_READ
+#include "fake_vfs.h"
+#endif
 
-static ssize_t injected_write(int file, const void *bytes, size_t size);
-static int injected_sync(int file);
-static int injected_rename(const char *source, const char *destination);
-#define write injected_write
-#define fsync injected_sync
-#define rename injected_rename
+ssize_t injected_write(int file, const void *bytes, size_t size);
+int injected_sync(int file);
+int injected_rename(const char *source, const char *destination);
+/* manager.c reaches the VFS through the roundie_io_* helpers: inject there. */
+#define roundie_io_write injected_write
+#define roundie_io_fsync injected_sync
+#define roundie_io_rename injected_rename
 #include "../components/roundie_packages/manager.c"
 #undef write
 #undef fsync
@@ -50,19 +56,19 @@ static bool fault(unsigned *counter)
     return false;
 }
 
-static ssize_t injected_write(int file, const void *bytes, size_t size)
+ssize_t injected_write(int file, const void *bytes, size_t size)
 {
     assert(!runtime_busy && allowed);
     return fault(&write_failure) ? -1 : write(file, bytes, size);
 }
 
-static int injected_sync(int file)
+int injected_sync(int file)
 {
     assert(!runtime_busy && allowed);
     return fault(&sync_failure) ? -1 : fsync(file);
 }
 
-static int injected_rename(const char *source, const char *destination)
+int injected_rename(const char *source, const char *destination)
 {
     assert(!runtime_busy && allowed);
     return fault(&rename_failure) ? -1 : rename(source, destination);
@@ -70,6 +76,26 @@ static int injected_rename(const char *source, const char *destination)
 
 bool roundie_packages_allowed(void) { return allowed; }
 bool roundie_packages_runtime_busy(void) { return runtime_busy; }
+/* BootGuard's block of a package after an application fault. */
+static char blocked_id[64];
+static uint8_t blocked_digest[32];
+static uint8_t executed_digest[32];
+static bool unblock_fails;
+bool roundie_packages_blocked(const char *id, const uint8_t elf_digest[32])
+{
+    return strcmp(blocked_id, id) == 0 && memcmp(blocked_digest, elf_digest, 32) == 0;
+}
+bool roundie_packages_unblock(const char *id)
+{
+    if (strcmp(blocked_id, id) != 0) {
+        return true;
+    }
+    if (unblock_fails) {
+        return false;
+    }
+    blocked_id[0] = '\0';
+    return true;
+}
 bool roundie_packages_capacity(size_t *out) { *out = free_space; return true; }
 int64_t roundie_packages_clock(void) { return clock_us++; }
 void *roundie_packages_allocate(size_t size)
@@ -91,11 +117,56 @@ void roundie_packages_free(void *memory)
         free(memory);
     }
 }
-int roundie_packages_execute(const char *id, uint8_t *bytes, size_t size, uint16_t abi)
+static uint32_t requirements_size(void)
 {
+    return (uint32_t)package[20] | (uint32_t)package[21] << 8 | (uint32_t)package[22] << 16 |
+        (uint32_t)package[23] << 24;
+}
+
+static void put32(uint8_t *at, uint32_t value)
+{
+    for (unsigned i = 0; i < 4; i++) {
+        at[i] = (uint8_t)(value >> (8 * i));
+    }
+}
+
+/* The real check runs in tests/test_elf.c (launch) against the firmware's
+ * services; here a switch makes the device refuse the requirements. */
+static bool manifest_unsupported;
+bool roundie_elf_manifest_supported(const void *bytes, size_t size, char error[ROUNDIE_ELF_ERROR_SIZE])
+{
+    roundie_elf_manifest_t manifest;
+    if (!roundie_elf_manifest_parse(bytes, size, &manifest, error)) {
+        return false;
+    }
+    if (manifest_unsupported) {
+        snprintf(error, ROUNDIE_ELF_ERROR_SIZE, "manifest-unsupported:0x%02x", (unsigned)manifest.services[0].service);
+        return false;
+    }
+    return true;
+}
+
+/* Removal and replacement drop the package's deadlines. */
+void roundie_elf_deadline4_purge(const char *package, const uint8_t digest[32])
+{
+    (void)digest;
+    assert(package != NULL);
+}
+
+/* None of the harness's packages has resources: launch binds none. */
+void roundie_elf_draw4_bind_resources(const char *path, uint32_t offset, uint32_t length)
+{
+    assert(path == NULL && offset == 0 && length == 0);
+}
+
+int roundie_packages_execute(const char *id, uint8_t *bytes, size_t size, uint16_t abi,
+                             const uint8_t elf_digest[32])
+{
+    memcpy(executed_digest, elf_digest, sizeof(executed_digest));
     assert(allowed && !runtime_busy && !roundie_packages_busy() && roundie_package_id_valid(id));
-    assert(size == package_size - ROUNDIE_PACKAGE_PREFIX);
-    assert(memcmp(bytes, package + ROUNDIE_PACKAGE_PREFIX, size) == 0);
+    size_t elf_offset = ROUNDIE_PACKAGE_PREFIX + requirements_size();
+    assert(size == package_size - elf_offset);
+    assert(memcmp(bytes, package + elf_offset, size) == 0);
     retained = bytes;
     runtime_busy = true;
     executed_abi = abi;
@@ -171,9 +242,127 @@ static void group(const char *name)
     printf("package group %u PASS: %s\n", groups, name);
 }
 
+#ifdef ROUNDIE_IO_READ
+/* Substituted VFS: end of file in the middle of a chunk must refuse, never
+ * accept a prefix. Needs a package whose ELF is larger than one 4 KiB chunk. */
+static void expect_reason(const char *reason)
+{
+    if (strcmp(status.error, reason) != 0) {
+        fprintf(stderr, "expected '%s', got '%s'\n", reason, status.error);
+        abort();
+    }
+}
+
+static void launch_with_eof(size_t bytes, esp_err_t expected, const char *reason)
+{
+    unsigned before = submissions;
+    fake_vfs_eof_after(bytes);
+    assert(roundie_packages_launch("org.roundie.stopwatch") == expected);
+    fake_vfs_disarm();
+    expect_reason(reason);
+    assert(submissions == before && retained == NULL && allocations == 0 && !runtime_busy);
+    assert(!roundie_packages_busy());
+}
+
+static void install_with_eof(size_t bytes, const char *reason)
+{
+    assert(stage() == ESP_OK);
+    fake_vfs_eof_after(bytes);
+    assert(install() == ESP_ERR_INVALID_ARG);
+    fake_vfs_disarm();
+    expect_reason(reason);
+    assert(!roundie_packages_busy() && access(TRANSFER, F_OK) != 0 && allocations == 0);
+    assert(roundie_packages_scan() == ESP_OK && status.count == 0);
+}
+
+static void data_read_with_eof(const char *id, size_t bytes, size_t capacity, const uint8_t *expected,
+                               size_t expected_length, const char *path)
+{
+    static uint8_t buffer[8192];
+    size_t length = 1;
+    fake_vfs_eof_after(bytes);
+    assert(roundie_packages_data_read(id, buffer, capacity, &length) == ESP_ERR_INVALID_CRC);
+    fake_vfs_disarm();
+    expect_reason("data-corrupt");
+    assert(length == 0 && access(path, F_OK) == 0);
+    assert(roundie_packages_data_read(id, buffer, capacity, &length) == ESP_OK && length == expected_length &&
+           memcmp(buffer, expected, length) == 0);
+}
+
+static void eof_cases(const char *path_elf)
+{
+    fixture(path_elf);
+    size_t elf_offset = ROUNDIE_PACKAGE_PREFIX + requirements_size();
+    size_t elf_size = package_size - elf_offset;
+    size_t record_size = requirements_size();
+    /* inspect() reads the whole file and the requirements record again;
+     * validate_file() then reads the ELF. */
+    size_t inspected = package_size + record_size;
+    assert(elf_size > ROUNDIE_IO_CHUNK + 512);
+    const char *id = "org.roundie.stopwatch";
+    /* Install: the package hash loop (512 B blocks) and the ELF load (4 KiB
+     * chunks) of validate_file() on the transfer file. */
+    install_with_eof(20, "package-integrity-or-envelope");
+    install_with_eof(ROUNDIE_PACKAGE_PREFIX + 512 + 100, "package-integrity-or-envelope");
+    install_with_eof(inspected + 2000, "package-ELF-read");
+    install_with_eof(inspected + ROUNDIE_IO_CHUNK + 100, "package-ELF-read");
+    group("EOF mid-chunk: install hash loop and ELF load refused, nothing installed");
+    assert(stage() == ESP_OK && install() == ESP_OK);
+    /* launch: scan (selection + inspect), then validate_file (inspect + ELF). */
+    fake_vfs_reset_read_total();
+    assert(roundie_packages_launch(id) == ESP_OK);
+    assert(fake_vfs_read_total() == SELECTION_SIZE + 2 * inspected + elf_size);
+    unload();
+    roundie_package_record_t record;
+    fake_vfs_eof_after(10);
+    assert(roundie_packages_scan() == ESP_OK);
+    fake_vfs_disarm();
+    assert(roundie_packages_find(id, &record) == ESP_OK && record.health == ROUNDIE_PACKAGE_CORRUPT);
+    launch_with_eof(SELECTION_SIZE + ROUNDIE_PACKAGE_PREFIX + 512 + 100, ESP_ERR_INVALID_STATE,
+                    "launch-unhealthy-package");
+    launch_with_eof(SELECTION_SIZE + inspected + ROUNDIE_PACKAGE_PREFIX + 512 + 100, ESP_ERR_INVALID_ARG,
+                    "package-integrity-or-envelope");
+    launch_with_eof(SELECTION_SIZE + 2 * inspected + 2000, ESP_ERR_INVALID_ARG, "package-ELF-read");
+    launch_with_eof(SELECTION_SIZE + 2 * inspected + ROUNDIE_IO_CHUNK + 100, ESP_ERR_INVALID_ARG,
+                    "package-ELF-read");
+    assert(roundie_packages_launch(id) == ESP_OK);
+    unload();
+    group("EOF mid-chunk: launch selection, hash loop and ELF load refused, still launchable");
+    /* App data: the 512 B ROUNDIE_PACKAGES_DATA_CAPACITY keeps firmware reads below one
+     * chunk, but the function takes a capacity: 6000 B spans two chunks. */
+    static uint8_t blob[6000];
+    static uint8_t other[6000];
+    for (size_t i = 0; i < sizeof(blob); i++) {
+        blob[i] = (uint8_t)(i * 7 + 1);
+        other[i] = (uint8_t)(i * 3 + 2);
+    }
+    char path[PATH_SIZE];
+    path_for(path, id, "data");
+    assert(roundie_packages_data_write(id, blob, sizeof(blob)) == ESP_OK);
+    data_read_with_eof(id, 20, sizeof(blob), blob, sizeof(blob), path);
+    data_read_with_eof(id, DATA_HEADER + 2000, sizeof(blob), blob, sizeof(blob), path);
+    data_read_with_eof(id, DATA_HEADER + ROUNDIE_IO_CHUNK + 100, sizeof(blob), blob, sizeof(blob), path);
+    assert(roundie_packages_data_write(id, other, 400) == ESP_OK);
+    data_read_with_eof(id, DATA_HEADER + 200, 512, other, 400, path);
+    assert(roundie_packages_data_write(id, blob, sizeof(blob)) == ESP_OK);
+    group("EOF mid-chunk: app data read refused, file kept");
+    /* A write that returns 0 in the middle of a chunk keeps the old data. */
+    path_for(path, id, "data.tmp");
+    fake_vfs_write_fail_after(DATA_HEADER + ROUNDIE_IO_CHUNK + 100);
+    assert(roundie_packages_data_write(id, other, sizeof(other)) == ESP_FAIL);
+    fake_vfs_disarm();
+    expect_reason("data-commit");
+    assert(access(path, F_OK) != 0);
+    path_for(path, id, "data");
+    data_read_with_eof(id, DATA_HEADER + 2000, sizeof(blob), blob, sizeof(blob), path);
+    group("write returning 0 mid-chunk: app data commit refused, old data kept");
+    assert(roundie_packages_remove(id) == ESP_OK && status.count == 0 && allocations == 0);
+}
+#endif
+
 int main(int argc, char **argv)
 {
-    assert(argc == 4);
+    assert(argc == 5 || argc == 6); /* the last is the probe package */
     fixture(argv[1]);
     roundie_package_metadata_t decoded;
     char error[ROUNDIE_ELF_ERROR_SIZE];
@@ -200,6 +389,82 @@ int main(int argc, char **argv)
     assert(roundie_packages_scan() == ESP_OK && status.count == 0);
     assert(submissions == 0);
     group("empty registry/no autostart");
+    /* RPK2 (ABI 4): the .rep.abi copy between manifest and ELF, checked when
+     * staged, installed and launched (docs/package-format.md). */
+    fixture(argv[argc - 1]);
+    assert(memcmp(package, "RPK2", 4) == 0);
+    uint32_t record_size = requirements_size();
+    assert(roundie_package_decode(package, package_size, package_size, &decoded, error));
+    assert(decoded.format == 2 && decoded.abi == 4 && decoded.requirements_size == record_size &&
+           decoded.elf_offset == ROUNDIE_PACKAGE_PREFIX + record_size && roundie_package_compatible(&decoded));
+    assert(record_size >= ROUNDIE_PACKAGE_REQUIREMENTS_MIN && record_size % 16U == 0);
+    put32(package + 20, record_size + 16U); /* no longer adds up to the total */
+    assert(!roundie_package_decode(package, package_size, package_size, &decoded, error));
+    put32(package + 20, 0); /* an RPK2 without a record_size */
+    assert(!roundie_package_decode(package, package_size, package_size, &decoded, error));
+    put32(package + 20, record_size + 8U); /* adds up, but not a multiple of 16 */
+    put32(package + 8, (uint32_t)package_size + 8U);
+    assert(!roundie_package_decode(package, package_size + 8U, package_size + 8U, &decoded, error));
+    put32(package + 8, (uint32_t)package_size);
+    put32(package + 20, record_size);
+    assert(roundie_package_decode(package, package_size, package_size, &decoded, error));
+    roundie_package_metadata_t altered = decoded;
+    altered.abi = 3; /* RPK2 is ABI 4 only */
+    assert(!roundie_package_compatible(&altered));
+    roundie_elf_info_t elf_info;
+    assert(roundie_elf_validate(package + decoded.elf_offset, decoded.elf_size, &elf_info, error));
+    assert(roundie_package_requirements_match(&decoded, package + ROUNDIE_PACKAGE_PREFIX,
+                                              package + decoded.elf_offset, &elf_info));
+    altered = decoded;
+    altered.requirements_size += 16U; /* a longer record whose prefix matches */
+    assert(!roundie_package_requirements_match(&altered, package + ROUNDIE_PACKAGE_PREFIX,
+                                               package + decoded.elf_offset, &elf_info));
+    altered = decoded;
+    altered.format = 1; /* RPK1 never carries an ELF with a .rep.abi record */
+    assert(!roundie_package_requirements_match(&altered, package + ROUNDIE_PACKAGE_PREFIX,
+                                               package + decoded.elf_offset, &elf_info));
+    assert(stage() == ESP_OK && install() == ESP_OK);
+    assert(roundie_packages_launch("org.roundie.probe") == ESP_OK && executed_abi == 4);
+    unload();
+    manifest_unsupported = true; /* e.g. a firmware without a required service */
+    roundie_package_record_t probe;
+    assert(roundie_packages_scan() == ESP_OK);
+    assert(roundie_packages_find("org.roundie.probe", &probe) == ESP_OK && probe.health == ROUNDIE_PACKAGE_INCOMPATIBLE);
+    /* The registry reports it, so launch refuses it before reading the ELF. */
+    assert(roundie_packages_launch("org.roundie.probe") == ESP_ERR_INVALID_STATE &&
+           strcmp(status.error, "launch-unhealthy-package") == 0 && !runtime_busy);
+    assert(stage() != ESP_OK && strncmp(status.error, "manifest-unsupported:", 21) == 0);
+    manifest_unsupported = false;
+    assert(roundie_packages_scan() == ESP_OK);
+    assert(roundie_packages_find("org.roundie.probe", &probe) == ESP_OK && probe.health == ROUNDIE_PACKAGE_OK);
+    assert(roundie_packages_remove("org.roundie.probe") == ESP_OK && status.count == 0 && allocations == 0);
+    group("RPK2: ABI 4 staged, installed, launched; requirements refused at staging and launch");
+    package[ROUNDIE_PACKAGE_PREFIX + 12] ^= 0x01; /* the copy's permissions: not the ELF's */
+    assert(stage() != ESP_OK && strcmp(status.error, "package-requirements") == 0);
+    fixture(argv[argc - 1]);
+    memmove(package + ROUNDIE_PACKAGE_PREFIX, package + ROUNDIE_PACKAGE_PREFIX + record_size,
+            package_size - ROUNDIE_PACKAGE_PREFIX - record_size);
+    package_size -= record_size; /* the same ABI 4 ELF in an RPK1 envelope */
+    memcpy(package, "RPK1", 4);
+    package[4] = 1;
+    put32(package + 8, (uint32_t)package_size);
+    put32(package + 20, 0);
+    assert(roundie_package_decode(package, package_size, package_size, &decoded, error));
+    assert(decoded.format == 1 && !roundie_package_compatible(&decoded));
+    put32(package + 20, 16U); /* RPK1 has no record, even when the lengths add up */
+    put32(package + 8, (uint32_t)package_size + 16U);
+    assert(!roundie_package_decode(package, package_size + 16U, package_size + 16U, &decoded, error));
+    put32(package + 8, (uint32_t)package_size);
+    put32(package + 20, 0);
+    assert(stage() != ESP_OK && strcmp(status.error, "package-incompatible") == 0);
+    for (uint8_t abi = 1; abi <= 3; abi++) { /* a package of a removed ABI */
+        package[198] = abi;
+        assert(stage() != ESP_OK && strcmp(status.error, "package-abi-removed") == 0);
+    }
+    assert(roundie_packages_scan() == ESP_OK && status.count == 0 && submissions == 1);
+    submissions = 0;
+    group("RPK2: tampered record and ABI 4 in RPK1 rejected");
+    fixture(argv[1]);
     uint8_t digest[32];
     hash(package, package_size, digest);
     assert(roundie_packages_begin(0, package_size, digest) != ESP_OK);
@@ -241,9 +506,9 @@ int main(int argc, char **argv)
     package[24] ^= 1;
     assert(stage() != ESP_OK && submissions == 0);
     package[24] ^= 1;
-    package[198] = 2;
+    package[198] = 3; /* the manifest's ABI field */
     assert(stage() != ESP_OK && submissions == 0);
-    package[198] = 1;
+    package[198] = 4;
     package[200] = 'x';
     assert(stage() != ESP_OK);
     package[200] = 'e';
@@ -253,7 +518,7 @@ int main(int argc, char **argv)
     assert(install() == ESP_OK && !roundie_packages_busy());
     active_version(1);
     group("validated install and activation");
-    assert(roundie_packages_launch("org.roundie.hello") == ESP_OK && executed_abi == 1);
+    assert(roundie_packages_launch("org.roundie.hello") == ESP_OK && executed_abi == 4);
     assert(allocations == 1);
     /* All loaded states share the same reservation. Simulate RUNNING,
      * SUSPENDED and STOPPED ownership, not merely a RUNNING state check. */
@@ -302,14 +567,14 @@ int main(int argc, char **argv)
     group("non-executable failed replacement preserves original");
     fixture(argv[2]);
     assert(stage() == ESP_OK && install() == ESP_OK);
-    assert(roundie_packages_launch("org.roundie.events") == ESP_OK && executed_abi == 2);
+    assert(roundie_packages_launch("org.roundie.events") == ESP_OK && executed_abi == 4);
     unload();
     fixture(argv[3]);
     assert(stage() == ESP_OK && install() == ESP_OK);
-    assert(roundie_packages_launch("org.roundie.ui") == ESP_OK && executed_abi == 3);
+    assert(roundie_packages_launch("org.roundie.ui") == ESP_OK && executed_abi == 4);
     unload();
     assert(roundie_packages_scan() == ESP_OK && status.count == 3);
-    group("multiple packages/ABI 2 and 3 submission");
+    group("multiple packages");
     /* Reconstruct all metadata from disk with no persisted host cache. */
     memset(registry, 0, sizeof(registry));
     status.count = 0;
@@ -389,7 +654,7 @@ int main(int argc, char **argv)
     FILE *future = fopen(path, "r+b");
     assert(future != NULL);
     package_size = fread(package, 1, sizeof(package), future);
-    package[198] = 4;
+    package[198] = 5;
     rewind(future);
     assert(fwrite(package, 1, package_size, future) == package_size && fclose(future) == 0);
     hash(package, package_size, selection + 8);
@@ -402,6 +667,55 @@ int main(int argc, char **argv)
     group("firmware rollback/incompatible ABI retained and reported");
     assert(roundie_packages_remove("org.roundie.hello") == ESP_OK);
     assert(status.count == 0 && allocations == 0 && !roundie_packages_busy());
+    fixture(argv[1]);
+    assert(stage() == ESP_OK && install() == ESP_OK);
+    /* The block names the image: another ELF digest of the package runs. */
+    assert(roundie_packages_find("org.roundie.hello", &record) == ESP_OK);
+    strcpy(blocked_id, "org.roundie.hello");
+    memset(blocked_digest, 0x5a, sizeof(blocked_digest));
+    unsigned launches = submissions;
+    assert(roundie_packages_launch("org.roundie.hello") == ESP_OK && submissions == launches + 1);
+    assert(memcmp(executed_digest, record.metadata.elf_digest, 32) == 0);
+    unload();
+    launches = submissions;
+    memcpy(blocked_digest, record.metadata.elf_digest, sizeof(blocked_digest));
+    assert(roundie_packages_launch("org.roundie.hello") == ESP_ERR_INVALID_STATE);
+    assert(strcmp(status.error, "launch-blocked-package") == 0 && submissions == launches && allocations == 0);
+    version(2);
+    unblock_fails = true;
+    assert(stage() == ESP_OK && install() == ESP_FAIL && strcmp(status.error, "install-unblock") == 0);
+    active_version(2); /* committed, still blocked */
+    assert(roundie_packages_launch("org.roundie.hello") == ESP_ERR_INVALID_STATE && submissions == launches);
+    unblock_fails = false;
+    version(3);
+    assert(stage() == ESP_OK && install() == ESP_OK && blocked_id[0] == '\0');
+    active_version(3);
+    assert(roundie_packages_launch("org.roundie.hello") == ESP_OK && submissions == launches + 1);
+    unload();
+    group("blocked image: launch refused, another image runs, a new version unblocks it");
+    /* The user's explicit unblock, without reinstalling. */
+    assert(roundie_packages_find("org.roundie.hello", &record) == ESP_OK && !roundie_packages_record_blocked(&record));
+    strcpy(blocked_id, "org.roundie.hello");
+    memcpy(blocked_digest, record.metadata.elf_digest, sizeof(blocked_digest));
+    assert(roundie_packages_record_blocked(&record));
+    unblock_fails = true;
+    assert(roundie_packages_release("org.roundie.hello") == ESP_FAIL && strcmp(status.error, "unblock") == 0);
+    assert(roundie_packages_launch("org.roundie.hello") == ESP_ERR_INVALID_STATE);
+    unblock_fails = false;
+    assert(roundie_packages_release("../bad") == ESP_ERR_INVALID_STATE);
+    assert(roundie_packages_release("org.roundie.hello") == ESP_OK && status.error[0] == '\0');
+    assert(!roundie_packages_record_blocked(&record));
+    launches = submissions;
+    assert(roundie_packages_launch("org.roundie.hello") == ESP_OK && submissions == launches + 1);
+    unload();
+    group("explicit unblock releases the image without reinstalling");
+    strcpy(blocked_id, "org.roundie.hello");
+    unblock_fails = true;
+    assert(roundie_packages_remove("org.roundie.hello") == ESP_FAIL && strcmp(status.error, "remove-unblock") == 0);
+    assert(status.count == 0);
+    unblock_fails = false;
+    assert(roundie_packages_remove("org.roundie.hello") == ESP_OK && blocked_id[0] == '\0' && status.count == 0);
+    group("removal unblocks; a failed unblock is retried by removing again");
     fixture(argv[1]);
     for (unsigned i = 0; i < ROUNDIE_PACKAGES_MAX; i++) {
         char id[64];
@@ -421,25 +735,13 @@ int main(int argc, char **argv)
         assert(roundie_packages_remove(id) == ESP_OK);
     }
     group("bounded full registry/ninth application rejected");
+    /* The same production preflight runs inside package validation: an
+     * unsupported relocation is refused after resealing payload integrity.
+     * (ABI 4 import rejection is checked on the validator, test_abi4_loader.) */
     fixture(argv[1]);
-    /* Import rejection and relocation rejection exercise the same production
-     * preflight through package validation, after resealing payload integrity. */
-    const char *symbol = "rep_abi_v1";
-    uint8_t *import = NULL;
-    for (size_t i = ROUNDIE_PACKAGE_PREFIX; i + strlen(symbol) < package_size; i++) {
-        if (memcmp(package + i, symbol, strlen(symbol) + 1) == 0) {
-            import = package + i;
-            break;
-        }
-    }
-    assert(import != NULL);
-    import[0] = 'x';
-    hash(package + ROUNDIE_PACKAGE_PREFIX, package_size - ROUNDIE_PACKAGE_PREFIX, package + 24);
-    assert(stage() != ESP_OK && strstr(status.error, "import:") != NULL);
-    group("unsupported imports rejected inside package validation");
-    fixture(argv[1]);
+    size_t elf_offset = ROUNDIE_PACKAGE_PREFIX + requirements_size();
     /* ELF32 LE section table: replace an actual RELA type by unsupported 255. */
-    uint8_t *elf = package + ROUNDIE_PACKAGE_PREFIX;
+    uint8_t *elf = package + elf_offset;
     uint32_t sections;
     memcpy(&sections, elf + 32, 4);
     uint16_t section_count;
@@ -457,8 +759,12 @@ int main(int argc, char **argv)
         }
     }
     assert(changed);
-    hash(elf, package_size - ROUNDIE_PACKAGE_PREFIX, package + 24);
+    hash(elf, package_size - elf_offset, package + 24);
     assert(stage() != ESP_OK && strstr(status.error, "relocation") != NULL);
     group("unsupported relocations rejected inside package validation");
+#ifdef ROUNDIE_IO_READ
+    assert(argc == 6);
+    eof_cases(argv[4]);
+#endif
     printf("Production packages PASS: %u scenario groups; no native instructions executed on host\n", groups);
 }

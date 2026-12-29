@@ -22,7 +22,8 @@
  * of other memory, as long as the first write lands within the 64 KiB guard.
  * One SP drop beyond red zone plus guard (about 104 KiB, alloca/VLA) skips
  * the guard and is caught only by the monitor, possibly after writes. The
- * guard-access fault path (cache error panic) is not yet tested on a board.
+ * guard-access fault path (cache error panic) was tested on the 1.85B
+ * (docs/elf-runtime-hardening-m9-1.md section 3, "P0").
  *
  * Neither is memory isolation: the application still shares the address
  * space and can write anywhere through a pointer. */
@@ -32,6 +33,7 @@
 #include "esp_attr.h"
 #include "esp_cache.h"
 #include "esp_cpu.h"
+#include "esp_freertos_hooks.h"
 #include "esp_heap_caps.h"
 #include "esp_intr_alloc.h"
 #include "esp_log.h"
@@ -46,14 +48,15 @@
 #include "soc/interrupts.h"
 #include "soc/soc.h"
 #include "xtensa_context.h"
+#include "roundie_elf.h"
 #include "roundie_elf_crash.h"
 #include "sdkconfig.h"
 
 #define GUARD_BYTES ((uint32_t)CONFIG_MMU_PAGE_SIZE)
 #define STACK_BYTES 65536U
 #define RED_ZONE_BYTES 40960U
-#define EXECUTOR_CORE 1
-#define EXECUTOR_PRIORITY 1
+#define EXECUTOR_CORE ROUNDIE_ELF_EXECUTOR_CORE
+#define EXECUTOR_PRIORITY 2
 
 _Static_assert(GUARD_BYTES == 65536U, "the guard is one 64 KiB MMU page");
 _Static_assert(RED_ZONE_BYTES >= 32760U + 4096U, "red zone: largest ENTRY frame plus interrupt frame and slack");
@@ -65,6 +68,7 @@ static StaticTask_t executor_tcb; /* internal DRAM, as FreeRTOS requires */
 static uint8_t *block;            /* never freed once the guard is unmapped */
 static roundie_elf_crash_stack_t layout;
 static TaskHandle_t executor_task;
+static TaskFunction_t executor_entry;
 static intr_handle_t monitor_interrupt;
 static volatile bool self_test;
 static volatile uint32_t self_test_hits;
@@ -129,19 +133,53 @@ static bool prepare_block(void)
     return true;
 }
 
+/* The creator stores executor_task only after xTaskCreate returns, but the
+ * new task can already run on CPU1, and arming compares the current task with
+ * executor_task. Measured on the 1.85B with io_worker at priority 0: the arm
+ * ran first and the guard failed. So the task waits for the creator. */
+static void executor_start(void *argument)
+{
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    executor_entry(argument);
+}
+
 bool roundie_elf_stack_create(TaskFunction_t entry, TaskHandle_t *task)
 {
     if (!prepare_block() || layout.stack_high == 0U) {
         return false;
     }
-    executor_task = xTaskCreateStaticPinnedToCore(entry, "rep_executor", STACK_BYTES, NULL, EXECUTOR_PRIORITY,
+    executor_entry = entry;
+    executor_task = xTaskCreateStaticPinnedToCore(executor_start, "rep_executor", STACK_BYTES, NULL, EXECUTOR_PRIORITY,
                                                   (StackType_t *)(block + GUARD_BYTES), &executor_tcb,
                                                   EXECUTOR_CORE);
     *task = executor_task;
     ESP_LOGI(TAG, "guard=%08" PRIx32 " stack=%08" PRIx32 " limit=%08" PRIx32 " top=%08" PRIx32 " task=%p",
              layout.guard_low, layout.stack_low, layout.limit, layout.stack_high, (void *)executor_task);
-    return executor_task != NULL;
+    if (executor_task == NULL) {
+        return false;
+    }
+    xTaskNotifyGive(executor_task);
+    return true;
 }
+
+/* Ignored hits re-enabled at once within one tick; one more leaves the
+ * monitor off until the next tick (monitor_isr). The measured rate without the
+ * P0 livelock is at most about 42/s, under one per 10 ms tick (M9.1 section 7). */
+#if CONFIG_ROUNDIE_P0_MONITOR_HOLD
+/* Diagnostic build only: the monitor is off after its self-test and never
+ * re-enabled, so an overflow test exercises the red zone and guard page alone. */
+#define MONITOR_HOLD true
+#else
+#define MONITOR_HOLD false
+#endif
+#define MONITOR_HITS_PER_TICK 4U
+
+/* Set by monitor_isr when it left the monitor off; the CPU1 tick hook
+ * re-enables the monitor and clears it. */
+static volatile bool monitor_rearm_pending;
+static volatile uint32_t monitor_tick_hits;
+static volatile uint32_t monitor_off_since;
+static bool monitor_tick_hook_registered;
 
 static inline void monitor_disable(void)
 {
@@ -175,7 +213,18 @@ static uint32_t IRAM_ATTR interrupted_sp(void)
  * the interrupted task and its saved SP is below the limit; other hits are
  * counted, cleared and the monitor is re-enabled. A real overflow that the
  * check misses (SP back above the limit before a masked interrupt is taken)
- * stayed in the mapped red zone; one that goes further reaches the guard. */
+ * stayed in the mapped red zone; one that goes further reaches the guard.
+ *
+ * Measured on the 1.85B (P0, 0.3.189-e5b2s, trace-archive/e5b2/p0-stress189):
+ * the monitor also latches inside _xt_alloca_exc after `rotw -1`, on any task
+ * of the core. Re-enabling it here made a livelock: the interrupt is taken at
+ * the retried MOVSP, interrupt entry spills the windows, MOVSP raises the
+ * alloca exception again and the monitor fires again (about 3e5 hits/s, no
+ * progress, task watchdog). So at most MONITOR_HITS_PER_TICK ignored hits per
+ * tick re-enable the monitor at once, as before; a further one leaves it off
+ * until the CPU1 tick hook (monitor_tick) runs. That bounds the interrupts per
+ * tick and the livelock cannot persist. While the monitor is off, the red zone
+ * and the guard page are the protection (counted: HEALTH deferred, off_max_us). */
 static void IRAM_ATTR monitor_isr(void *unused)
 {
     (void)unused;
@@ -194,7 +243,31 @@ static void IRAM_ATTR monitor_isr(void *unused)
         }
     }
     roundie_elf_crash_monitor_spurious();
+    if (!MONITOR_HOLD && monitor_tick_hits < MONITOR_HITS_PER_TICK) {
+        monitor_tick_hits = monitor_tick_hits + 1U;
+        REG_SET_BIT(ASSIST_DEBUG_CORE_1_INTERRUPT_ENA_REG, ASSIST_DEBUG_CORE_1_SP_SPILL_MIN_ENA);
+        return;
+    }
+    roundie_elf_crash_monitor_deferred();
+    monitor_off_since = esp_cpu_get_cycle_count();
+    monitor_rearm_pending = true;
+}
+
+/* CPU1 tick hook (tick interrupt, CPU1): restores the per-tick budget and
+ * re-enables a monitor that monitor_isr left off. The monitor interrupt
+ * (level 3) can preempt this hook, but it cannot fire while the monitor is
+ * off, so it cannot race with the pending flag. */
+static void IRAM_ATTR monitor_tick(void)
+{
+    monitor_tick_hits = 0;
+    if (!monitor_rearm_pending || self_test || layout.armed == 0U || MONITOR_HOLD) {
+        return;
+    }
+    monitor_rearm_pending = false;
+    uint32_t off_cycles = esp_cpu_get_cycle_count() - monitor_off_since;
+    REG_WRITE(ASSIST_DEBUG_CORE_1_INTERRUPT_CLR_REG, ASSIST_DEBUG_CORE_1_SP_SPILL_MIN_CLR);
     REG_SET_BIT(ASSIST_DEBUG_CORE_1_INTERRUPT_ENA_REG, ASSIST_DEBUG_CORE_1_SP_SPILL_MIN_ENA);
+    roundie_elf_crash_monitor_rearmed(off_cycles / (uint32_t)CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ);
 }
 
 static void monitor_enable(uint32_t limit)
@@ -308,11 +381,24 @@ bool roundie_elf_stack_arm(void)
      * the 1.85B: 7..12 pass the self-test 20/20; <= 6 adds hits at the limit,
      * >= 13 misses short excursions, 0 detects nothing. */
     REG_WRITE(ASSIST_DEBUG_CORE_1_SP_UNSTABLE_REG, MONITOR_SP_UNSTABLE);
+    if (!monitor_tick_hook_registered) {
+        esp_err_t error = esp_register_freertos_tick_hook_for_cpu(monitor_tick, EXECUTOR_CORE);
+        if (error != ESP_OK) {
+            ESP_LOGE(TAG, "monitor tick hook: %s", esp_err_to_name(error));
+            return false;
+        }
+        monitor_tick_hook_registered = true;
+    }
+    monitor_rearm_pending = false;
     if (!self_test_monitor(layout.limit)) {
         return false;
     }
     layout.armed = 1;
     roundie_elf_crash_executor(&layout);
+    if (MONITOR_HOLD) {
+        monitor_disable();
+        ESP_LOGW(TAG, "P0 hold build: monitor off after the self-test; red zone and guard page only");
+    }
     return true;
 }
 
@@ -337,7 +423,8 @@ bool roundie_elf_stack_recheck(uint32_t *lost)
     if (REG_READ(ASSIST_DEBUG_CORE_1_SP_MAX_REG) != UINT32_MAX) {
         mask |= ROUNDIE_ELF_GUARD_LOST_SP_MAX;
     }
-    if ((REG_READ(ASSIST_DEBUG_CORE_1_INTERRUPT_ENA_REG) & ASSIST_DEBUG_CORE_1_SP_SPILL_MIN_ENA) == 0U) {
+    if ((REG_READ(ASSIST_DEBUG_CORE_1_INTERRUPT_ENA_REG) & ASSIST_DEBUG_CORE_1_SP_SPILL_MIN_ENA) == 0U &&
+        !monitor_rearm_pending) {
         mask |= ROUNDIE_ELF_GUARD_LOST_ENABLE;
     }
     if ((REG_READ(ASSIST_DEBUG_CORE_1_INTERRUPT_RLS_REG) & ASSIST_DEBUG_CORE_1_SP_SPILL_MIN_RLS) == 0U) {
@@ -351,10 +438,16 @@ bool roundie_elf_stack_recheck(uint32_t *lost)
     bool armed = (mask & (ROUNDIE_ELF_GUARD_LOST_MMU_GUARD | ROUNDIE_ELF_GUARD_LOST_MMU_STACK)) == 0U &&
         roundie_elf_stack_arm();
     if (!armed) {
-        monitor_disable();
         layout.armed = 0;
+        monitor_rearm_pending = false;
+        monitor_disable();
         roundie_elf_crash_executor(&layout);
         ESP_LOGE(TAG, "recheck failed: native applications stay disabled until restart");
     }
     return armed;
+}
+
+bool IRAM_ATTR roundie_elf_stack_executor_current(void)
+{
+    return executor_task != NULL && xTaskGetCurrentTaskHandleForCore(EXECUTOR_CORE) == executor_task;
 }

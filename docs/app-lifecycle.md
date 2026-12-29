@@ -1,5 +1,9 @@
 # Milestone 3B: event-driven native application lifecycle
 
+**Removed 2026-12-29:** the ABI 2 table, its headers and examples are gone; the
+lifecycle states and ownership rules now apply to ABI 4 applications. The rest of this file is kept as the record
+of what was built and measured.
+
 **Decision, 2026-11-02:** `CONFIG_ROUNDIE_APP_RUNTIME` now gates the Application
 Executor, package registry, launcher and their admission policy in
 `main/app_runtime.c`. `CONFIG_ROUNDIE_DEV_ELF` and `CONFIG_ROUNDIE_DEV_PACKAGES`
@@ -53,7 +57,7 @@ callbacks. USB, GUI, timer interrupts and other workers never call application
 code. No application tasks or workers are created. Static application state
 and SDK allocations persist between callbacks. No application starts at boot.
 
-The dedicated task keeps its existing priority 1 and watchdog policy. Since
+The dedicated task has priority 2 (V1 priorities, 61cfddc) and keeps its watchdog policy. Since
 M9.1 its stack is the guarded PSRAM stack of
 [elf-runtime-hardening-m9-1.md](elf-runtime-hardening-m9-1.md): 24 KiB usable
 above a 40 KiB red zone; the 8 KiB application stack budget is unchanged. An
@@ -61,7 +65,8 @@ application that descends into the red zone is aborted as
 `app_stack_overflow`. It waits at most 10 ms for system work; this is a scheduling granularity,
 not a latency guarantee. Task watchdog subscription covers native execution
 and teardown, and is removed while waiting. Every callback and entry is timed;
-exceeding the existing 100 ms soft budget sets a sticky diagnostic and warning.
+exceeding the soft budget (`CONFIG_ROUNDIE_REP4_CALLBACK_BUDGET_US`, default
+100 ms, the same value for every ABI) sets a sticky diagnostic and warning.
 A timeout does not mean instructions stopped. Non-returning native code is
 left to the configured watchdog/BootGuard; no task deletion or forced unload.
 
@@ -76,7 +81,8 @@ corrupts memory below the stack and appears as an unrelated panic
 
 Budget counters (M9, `roundie_elf_budget()`), kept per instance (reset on
 prepare) and per boot: callback durations in five buckets (< 1 ms, < 10 ms,
-< 80 ms, 80–100 ms near, > 100 ms over; exactly 100 ms is within the budget),
+< 80 % of the budget, near up to the budget, over it; with the default 100 ms:
+< 80 ms, 80–100 ms near, > 100 ms over; exactly the budget is within it),
 the longest callback, the longest post-to-dispatch latency, the mailbox peak,
 and events dropped (queue full, `ESP_ERR_NO_MEM` to the poster), coalesced,
 rejected (stale instance or not admitted) and discarded (queued, then cleared
@@ -386,18 +392,8 @@ against its existing physical procedure, not physically repeated unnecessarily.
 
 ## Repeatable bounded acceptance and remaining limits
 
-The following performs at most three cycles and the original ABI 1 execution;
-it checks the selected firmware/fallback identities before staging. It does
-not perform OTA, recovery restart, malformed native execution or endurance work.
-
-```sh
-python tools/roundie_runtime_acceptance.py --port "$PORT" \
-  --event examples/event_elf/build/event.app.elf \
-  --legacy /mnt/Dane/Development/roundie-backups/elf-3a-2026-10-19/fix-0.3.1/hello.app.elf \
-  --expected-elf 32e888585278c7590ffc47f50a9bdf0d153de531df5244ddf9ec74441174dbde \
-  --fallback-elf 64e17722a3d8665399ca049eb1277e423e6bd6c3775b3057c008b0f6510a4298 \
-  --cycles 3
-```
+The ABI 2 acceptance script (`tools/roundie_runtime_acceptance.py`) was removed
+with ABI 2 on 2026-12-29; its recorded results stand.
 
 No deliberate invalid-memory, infinite-loop or watchdog-triggering native
 application was executed. Fault-injection lifecycle failures, forgotten SDK

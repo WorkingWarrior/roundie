@@ -20,13 +20,22 @@ typedef struct {
     uint32_t data_bytes; /* includes worst-case upstream alignment padding */
     uint32_t entry;
     uint32_t relocations;
-    uint32_t imports;
     uint32_t abi_version;
+    uint32_t manifest_offset; /* file offset of the .rep.abi manifest */
+    uint32_t manifest_size;   /* its size in bytes */
 } roundie_elf_info_t;
 
-/* Import policy shared by every target's validator. */
-bool roundie_elf_import_allowed(const char *name);
-bool roundie_elf_import_matches(const char *name, uint32_t abi_version);
+/* One row per ABI the firmware runs (docs/device-services.md, section 3.8).
+ * Applications import nothing and obtain services from core->service_get
+ * (section 3.2). */
+typedef struct {
+    uint32_t abi;
+    const char *entry_symbol;
+} roundie_elf_abi_t;
+
+/* NULL when the firmware does not run that ABI. */
+const roundie_elf_abi_t *roundie_elf_abi(uint32_t abi_version);
+
 /* No allocation or execution. Input may be unaligned. Validation bounds every
  * byte the pinned upstream section loader/relocator may read or write. */
 bool roundie_elf_validate_xtensa(const void *bytes, size_t size, roundie_elf_info_t *out,

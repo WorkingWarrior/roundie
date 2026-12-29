@@ -1,16 +1,23 @@
-/* Sound: a button plays a short folk tune ("Wlazł kotek na płotek") through
- * rep_audio_v1, and stops it when pressed again. The app generates 16 kHz mono
- * PCM itself (integer sine table, 5 ms fades per note) and feeds the system's
- * stream from a 50 ms timer: each tick it writes what fits. When the tune is
- * written it closes the stream with drain, so the buffered end still plays.
- * Without working audio the button is disabled. No LVGL access. */
-#include "rep/rep_app_v3.h"
-#include "rep/rep_audio_v1.h"
+/* Sound (ABI 4): a button plays a short folk tune ("Wlaz\xc5\x82 kotek na
+ * p\xc5\x82otek") through audio_out, and stops it when pressed again. The app
+ * generates 16 kHz mono PCM itself (integer sine table, 5 ms fades per note)
+ * and feeds the session from a 50 ms timer: each tick it writes what fits.
+ * When the tune is written it finishes the session, so the buffered end still
+ * plays. Without audio the button is disabled. */
 #include <stdbool.h>
-REP3_APP_METADATA;
+#include <stddef.h>
+#include <stdint.h>
+#include "rep/rep4.h"
+#include "rep/rep4_audio_out.h"
+#include "rep/rep4_ui.h"
+
+REP4_MANIFEST(rep4_manifest, 0,
+              REP4_REQUIRE(REP_SVC_CORE, 1, 0, 0, 0),
+              REP4_REQUIRE(REP_SVC_UI, 1, 0, REP_UI_F_WIDGETS, 0),
+              REP4_USE(REP_SVC_AUDIO_OUT, 1, 0));
 
 #define SAMPLE_RATE 16000U
-#define TICK_MS 50U
+#define TICK_US 50000U
 #define AMPLITUDE 16000         /* half of full scale */
 #define FADE_SAMPLES 80U        /* 5 ms at 16 kHz */
 #define GAP_SAMPLES 320U        /* 20 ms of silence after each note */
@@ -55,44 +62,22 @@ static const int16_t sine[256] = {
     -3212, -2410, -1608, -804,
 };
 
-static const rep_api_v3_t *api;
-static const rep_audio_v1_t *audio;
-static uint32_t view;
+static const rep_core_v1_t *core;
+static const rep_ui_service_v1_t *ui;
+static const rep_audio_out_service_v1_t *audio; /* NULL without audio */
+static uint32_t instance;
+static rep_handle_t view;
+static rep_handle_t timer;
+static rep_handle_t session; /* open until its completion */
+static bool playing;         /* the tune is still being written */
 static uint32_t title_label;
 static uint32_t play_button;
-static uint32_t timer;
-static uint32_t stream;
 /* Tune position: the current note, the samples written of it (tone, then gap)
  * and the sine phase (a 32-bit fraction of one period). */
 static uint32_t note;
 static uint32_t note_sample;
 static uint32_t phase;
-static int16_t pcm[CHUNK_SAMPLES]; /* app data: rep_audio_v1 refuses stack pointers */
-static rep_ui_update_t update = {1, sizeof(update), 0, REP_UI_TEXT, 0, ""};
-static rep_ui_widget_t view_widget = {1, sizeof(rep_ui_widget_t), REP_UI_VIEW, 0, 0, 0, 360, 360, 0, ""};
-static rep_ui_widget_v2_t title_widget = {
-    {2, sizeof(rep_ui_widget_v2_t), REP_UI_LABEL, 0, 60, 96, 240, 60, 8, "Dźwięk"},
-    0, 0, 0, REP_UI_OPTION_FONT_LARGE};
-static rep_ui_widget_t play_widget = {1, sizeof(rep_ui_widget_t), REP_UI_BUTTON, 0, 110, 196, 140, 56, 4, "Graj"};
-
-static int32_t set(uint32_t instance, uint32_t widget, uint32_t property, uint32_t value)
-{
-    update.widget = widget;
-    update.property = property;
-    update.value = value;
-    return api->ui_update(instance, &update);
-}
-
-static int32_t set_text(uint32_t instance, uint32_t widget, const char *text)
-{
-    uint32_t length = 0;
-    while (text[length] != '\0' && length < REP_UI_TEXT_CAPACITY - 1U) {
-        update.text[length] = text[length];
-        length++;
-    }
-    update.text[length] = '\0';
-    return set(instance, widget, REP_UI_TEXT, length);
-}
+static int16_t pcm[CHUNK_SAMPLES];
 
 static uint32_t note_samples(uint32_t index)
 {
@@ -130,142 +115,165 @@ static uint32_t render(uint32_t count)
     return done;
 }
 
-static int32_t show_playing(uint32_t instance, bool playing)
+static void show_playing(bool shown)
 {
-    if (set_text(instance, play_button, playing ? "Stop" : "Graj") != 0 ||
-        set(instance, play_button, REP_UI_COLOR, playing ? STOP_COLOR : BUTTON_COLOR) != 0) {
-        return -21;
-    }
-    return 0;
+    const char *text = shown ? "Stop" : "Graj";
+    (void)ui->set_text(instance, play_button, text, 4);
+    (void)ui->set(instance, play_button, REP_UI_PROP_COLOR, shown ? STOP_COLOR : BUTTON_COLOR);
 }
 
-static int32_t finish(uint32_t instance, bool drain)
+static void stop_timer(void)
 {
-    if (stream != 0) {
-        audio->close(instance, stream, drain ? 1U : 0U);
-        stream = 0;
-    }
     if (timer != 0) {
-        api->timer_cancel(instance, timer);
+        (void)core->handle_close(instance, timer);
         timer = 0;
     }
-    return show_playing(instance, false);
 }
 
-/* Writes what fits now. At the tune's end, closes with drain. */
-static int32_t feed(uint32_t instance)
+/* Stops the sound at once (handle_close has no completion). */
+static void halt(void)
+{
+    stop_timer();
+    if (session != 0) {
+        (void)core->handle_close(instance, session);
+        session = 0;
+    }
+    playing = false;
+    show_playing(false);
+}
+
+/* Writes what fits now. At the tune's end, finishes: the buffer drains. */
+static void feed(void)
 {
     for (;;) {
-        int32_t space = audio->writable(instance, stream);
-        if (space < 0) {
-            return finish(instance, false); /* the system closed the stream */
+        rep_audio_out_state_t state;
+        state.struct_size = sizeof(state);
+        if (audio->state(instance, session, &state) != REP_OK) {
+            return; /* ended by the system: its completion follows */
         }
-        uint32_t samples = (uint32_t)space / sizeof(int16_t);
+        uint32_t samples = state.writable_bytes / sizeof(int16_t);
         if (samples > CHUNK_SAMPLES) {
             samples = CHUNK_SAMPLES;
         }
-        if (samples == 0U) {
-            return 0;
+        if (samples < REP_AUDIO_OUT_CHUNK_FRAMES) {
+            return;
         }
         uint32_t made = render(samples);
         if (made == 0U) {
-            return finish(instance, true);
+            (void)audio->finish(instance, session);
+            stop_timer();
+            playing = false;
+            show_playing(false);
+            return;
         }
-        if (audio->write(instance, stream, pcm, made * sizeof(int16_t)) != (int32_t)(made * sizeof(int16_t))) {
-            return -31; /* writable said it fits */
+        if (audio->write(instance, session, pcm, made * sizeof(int16_t)) != (int32_t)(made * sizeof(int16_t))) {
+            halt(); /* state said it fits */
+            return;
         }
     }
 }
 
-static int32_t play(uint32_t instance)
+static void play(void)
 {
+    halt(); /* a previous tune may still be draining */
     note = 0;
     note_sample = 0;
     phase = 0;
-    stream = audio->open(instance, SAMPLE_RATE, 1, 100);
-    if (stream == 0) {
-        return 0; /* busy: a system sound or another stream; stay idle */
+    if (audio->open(instance, SAMPLE_RATE, 1, 100, &session) != REP_OK) {
+        session = 0; /* busy: a system sound or another stream; stay idle */
+        return;
     }
-    timer = api->timer_start(instance, TICK_MS);
-    if (timer == 0) {
-        return finish(instance, false);
+    if (core->timer_start(instance, TICK_US, 0, &timer) != REP_OK) {
+        timer = 0;
+        halt();
+        return;
     }
-    int32_t result = show_playing(instance, true);
-    return result != 0 ? result : feed(instance);
+    playing = true;
+    show_playing(true);
+    feed();
 }
 
-static int32_t initialize(const rep_context_v3_t *context)
+static int32_t create(uint16_t type, int16_t x, int16_t y, int16_t width, int16_t height, uint32_t options,
+                      const char *text, uint32_t *widget)
 {
-    uint32_t instance = context->instance;
-    timer = 0;
-    stream = 0;
-    audio = rep_audio_v1(REP_AUDIO_V1);
-    if (audio != NULL && (audio->version != REP_AUDIO_V1 || audio->struct_size != sizeof(*audio))) {
-        audio = NULL;
+    rep_ui_spec_t spec = {0};
+    spec.struct_size = sizeof(spec);
+    spec.type = type;
+    spec.x = x;
+    spec.y = y;
+    spec.width = width;
+    spec.height = height;
+    spec.options = options;
+    while (text[spec.text_length] != '\0') {
+        spec.text[spec.text_length] = text[spec.text_length];
+        spec.text_length++;
     }
-    view = api->ui_create(instance, &view_widget);
-    if (view == 0) {
-        return -11;
+    return ui->create(instance, view, &spec, widget);
+}
+
+static int32_t start(const rep_context_v4_t *context)
+{
+    instance = context->instance;
+    const void *table = NULL;
+    if (core->service_get(instance, REP_SVC_UI, 1, 0, &table) != REP_OK) {
+        return REP_ERR_UNAVAILABLE;
     }
-    title_widget.base.parent = view;
-    play_widget.parent = view;
-    title_label = api->ui_create(instance, &title_widget.base);
-    play_button = api->ui_create(instance, &play_widget);
-    if (title_label == 0 || play_button == 0) {
-        return -12;
+    ui = table;
+    audio = core->service_get(instance, REP_SVC_AUDIO_OUT, 1, 0, &table) == REP_OK ? table : NULL;
+    int32_t result = ui->view_open(instance, 0, &view);
+    if (result == REP_OK) {
+        result = create(REP_UI_TYPE_LABEL, 60, 96, 240, 60, REP_UI_OPT_FONT_LARGE,
+                        audio != NULL ? "D\xc5\xba" "wi\xc4\x99" "k" : "Brak d\xc5\xba" "wi\xc4\x99" "ku",
+                        &title_label);
     }
-    if (set(instance, view, REP_UI_COLOR, 0x000000) != 0 ||
-        set(instance, title_label, REP_UI_COLOR, 0xffffff) != 0 ||
-        set(instance, play_button, REP_UI_COLOR, BUTTON_COLOR) != 0) {
-        return -13;
+    if (result == REP_OK) {
+        result = create(REP_UI_TYPE_BUTTON, 110, 196, 140, 56, 0, "Graj", &play_button);
     }
+    if (result != REP_OK) {
+        return result;
+    }
+    (void)ui->set(instance, 0, REP_UI_PROP_COLOR, 0x000000);
+    (void)ui->set(instance, title_label, REP_UI_PROP_COLOR, 0xffffff);
+    (void)ui->set(instance, play_button, REP_UI_PROP_COLOR, BUTTON_COLOR);
     if (audio == NULL) {
-        if (set_text(instance, title_label, "Brak dźwięku") != 0 ||
-            set(instance, play_button, REP_UI_ENABLED, 0) != 0) {
-            return -14;
+        (void)ui->set(instance, play_button, REP_UI_PROP_ENABLED, 0);
+    }
+    return REP_OK;
+}
+
+static int32_t on_event(const rep_context_v4_t *context, const rep_event_v4_t *event)
+{
+    instance = context->instance;
+    if (session != 0 && event->handle == session && event->kind == REP_EVENT_COMPLETED) {
+        halt(); /* drained, or revoked (suspend, a system sound) */
+    } else if (timer != 0 && event->handle == timer && playing) {
+        feed();
+    } else if (event->handle == view && event->kind == REP_UI_EVENT_INPUT && audio != NULL) {
+        rep_ui_input_event_t input;
+        uint8_t *out = (uint8_t *)&input;
+        for (uint32_t i = 0; i < sizeof(input); i++) {
+            out[i] = event->data[i];
+        }
+        if (input.kind == REP_UI_INPUT_ACTIVATED && input.widget == play_button) {
+            if (playing) {
+                halt();
+            } else {
+                play();
+            }
         }
     }
-    return 0;
+    return REP_OK;
 }
 
-static int32_t event(const rep_context_v3_t *context, const rep_event_v3_t *event)
-{
-    uint32_t instance = context->instance;
-    if (event->type == REP2_EVENT_TIMER && timer != 0 && event->value == timer && stream != 0) {
-        return feed(instance);
-    }
-    if (event->type == REP3_EVENT_BUTTON && event->value == play_button && audio != NULL) {
-        return stream != 0 ? finish(instance, false) : play(instance);
-    }
-    return 0;
-}
-
-/* The system closes the stream at stop; forget the handle. */
-static int32_t stop(const rep_context_v3_t *context)
-{
-    (void)context;
-    stream = 0;
-    timer = 0;
-    return 0;
-}
-
-static int32_t quiet(const rep_context_v3_t *context)
-{
-    (void)context;
-    return 0;
-}
-
-static const rep_descriptor_v3_t descriptor = {
-    3, sizeof(descriptor), initialize, quiet, event, quiet, quiet, stop, quiet,
-    REP3_CAP_UI | REP3_CAP_ROUND_UI | REP2_CAP_TIMER,
+static const rep_descriptor_v4_t descriptor = {
+    .abi = REP4_ABI,
+    .struct_size = sizeof(descriptor),
+    .start = start,
+    .on_event = on_event,
 };
 
-REP2_EXPORT const rep_descriptor_v3_t *rep_app_entry_v3(const rep_api_v3_t *table)
+const rep_descriptor_v4_t *rep_app_entry_v4(const rep_core_v1_t *table)
 {
-    api = rep_abi_v3(REP_ABI_V3);
-    if (api != table || api == NULL || api->abi_version != 3 || api->struct_size != sizeof(*api) ||
-        (api->capabilities & descriptor.required_capabilities) != descriptor.required_capabilities) {
-        return NULL;
-    }
+    core = table;
     return &descriptor;
 }

@@ -16,6 +16,8 @@
 int64_t roundie_clock_port_wall_us(void);
 /* Sets the system wall clock to whole UTC seconds (settimeofday). */
 bool roundie_clock_port_wall_set(int64_t seconds);
+/* Steps the system time by `delta_us` (a correction after light sleep). */
+bool roundie_clock_port_wall_adjust(int64_t delta_us);
 
 /* Boards without an external RTC (clock_retention.h). The retention timer
  * keeps counting through a software reset and restarts on power loss

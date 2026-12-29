@@ -1,0 +1,127 @@
+{
+ "span_s": 19.56,
+ "overflows": 60,
+ "marks": {
+  "calibrate": {
+   "count": 400,
+   "mean": 5.2,
+   "median": 5,
+   "p90": 5,
+   "p99": 9,
+   "max": 10
+  },
+  "callback": {
+   "count": 908,
+   "mean": 7.6,
+   "median": 6,
+   "p90": 7,
+   "p99": 11,
+   "max": 1328
+  },
+  "motion_lock": {
+   "count": 780,
+   "mean": 35.4,
+   "median": 40,
+   "p90": 44,
+   "p99": 53,
+   "max": 68
+  },
+  "motion_read": {
+   "count": 778,
+   "mean": 2478.7,
+   "median": 2438,
+   "p90": 2457,
+   "p99": 2860,
+   "max": 15732
+  },
+  "step": {
+   "count": 1849,
+   "mean": 60.5,
+   "median": 51,
+   "p90": 98,
+   "p99": 112,
+   "max": 1378
+  }
+ },
+ "wake": {
+  "motion / already ready": {
+   "count": 15,
+   "mean": 315.4,
+   "median": 323,
+   "p90": 362,
+   "p99": 378,
+   "max": 378
+  },
+  "motion / made ready": {
+   "count": 631,
+   "mean": 84.5,
+   "median": 66,
+   "p90": 71,
+   "p99": 342,
+   "max": 349
+  }
+ },
+ "ready": {
+  "io_worker": {
+   "count": 596,
+   "mean": 66.0,
+   "median": 59,
+   "p90": 63,
+   "p99": 263,
+   "max": 319
+  },
+  "irq:SysTick": {
+   "count": 1204,
+   "mean": 4989.6,
+   "median": 4994,
+   "p90": 5276,
+   "p99": 5278,
+   "max": 6655
+  },
+  "main": {
+   "count": 31,
+   "mean": 293.1,
+   "median": 319,
+   "p90": 338,
+   "p99": 342,
+   "max": 342
+  },
+  "system_worker": {
+   "count": 3,
+   "mean": 91.3,
+   "median": 75,
+   "p90": 126,
+   "p99": 126,
+   "max": 126
+  },
+  "trace_cal": {
+   "count": 1,
+   "mean": 98.0,
+   "median": 98,
+   "p90": 98,
+   "p99": 98,
+   "max": 98
+  }
+ },
+ "dispatch": {
+  "run_to_callback": {
+   "count": 788,
+   "mean": 89.1,
+   "median": 77,
+   "p90": 123,
+   "p99": 153,
+   "max": 263
+  },
+  "callback_to_step_end": {
+   "count": 788,
+   "mean": 23.9,
+   "median": 26,
+   "p90": 27,
+   "p99": 36,
+   "max": 52
+  }
+ },
+ "discarded": {
+  "ready": 13
+ }
+}

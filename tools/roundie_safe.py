@@ -13,23 +13,27 @@ from roundie_time import DeviceError, TransportError, open_serial, read_serial_r
 # Read-only diagnostic frames (HISTORY, CRASH, CRASH STORED, CAUSE): no STATUS fields.
 DIAGNOSTIC_FRAMES = ("history", "crash", "cause")
 
+# The firmware's RS1 response buffer (main/recovery_diagnostics.c, 1536
+# bytes); a full-width HEALTH reply is longer than 1024 bytes.
+MAX_REPLY = 1536
+
 
 def parse_reply(line, request_id):
     prefix = f"!RS1 {request_id} ".encode()
     if not line.startswith(prefix):
         return None
     try:
-        if not line.endswith(b"\n") or len(line) > 1024:
+        if not line.endswith(b"\n") or len(line) > MAX_REPLY:
             raise ValueError("length/framing")
         code_text, payload = line[len(prefix):].split(b" ", 1)
         code = int(code_text)
         status = json.loads(payload)
         if type(status) is dict and code == 0 and any(key in status for key in DIAGNOSTIC_FRAMES):
             return status
-        for key in ("safe", "retained", "persistence", "skip_gui", "trial", "test_build", "restart"):
+        for key in ("safe", "retained", "persistence", "skip_gui", "trial", "test_build", "restart", "app_blocked"):
             if type(status[key]) is not int or status[key] not in (0, 1):
                 raise ValueError(f"invalid {key}")
-        for key in ("failures", "fault_remaining"):
+        for key in ("failures", "fault_remaining", "app_faults"):
             if type(status[key]) is not int or not 0 <= status[key] <= 3:
                 raise ValueError(f"invalid {key}")
         if re.fullmatch(r"[A-Za-z0-9._-]{0,63}", status.get("fault_app", "")) is None:
@@ -54,7 +58,7 @@ def request(port, operation, timeout=8.0):
     request_id = secrets.token_hex(4)
     deadline = time.monotonic() + timeout
     write_command(port, f"!RS1 {request_id} {operation}")
-    line = read_serial_reply(port, f"!RS1 {request_id} ".encode(), deadline, 1024)
+    line = read_serial_reply(port, f"!RS1 {request_id} ".encode(), deadline, MAX_REPLY)
     return parse_reply(line, request_id)
 
 

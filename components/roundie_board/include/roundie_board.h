@@ -6,6 +6,7 @@
 #include "esp_codec_dev.h"
 #include "esp_err.h"
 #include "roundie_gauge.h"
+#include "roundie_motion.h"
 #include "roundie_rtc_time.h"
 
 /* Board support boundary (docs/board-support.md). Firmware outside
@@ -31,6 +32,18 @@
 #define ROUNDIE_BOARD_CAP_SPEAKER (1U << 1)       /* roundie_board_speaker_start() */
 #define ROUNDIE_BOARD_CAP_ROUND_DISPLAY (1U << 2) /* circular glass: the round UI needs it */
 #define ROUNDIE_BOARD_CAP_RTC (1U << 3)           /* battery-backed RTC behind roundie_board_rtc_*() */
+#define ROUNDIE_BOARD_CAP_EMISSIVE_DISPLAY (1U << 4) /* OLED: dark pixels draw less current */
+#define ROUNDIE_BOARD_CAP_MOTION (1U << 5)           /* IMU behind roundie_board_motion_*() */
+#define ROUNDIE_BOARD_CAP_MICROPHONE (1U << 6)       /* roundie_board_microphone_start() */
+
+/* What the board's battery reading can contain (ROUNDIE_BOARD_BATTERY_SENSES);
+ * whether a value is valid now is in each sample. */
+#define ROUNDIE_BOARD_BATTERY_VOLTAGE (1U << 0)
+#define ROUNDIE_BOARD_BATTERY_PERCENT (1U << 1)
+#define ROUNDIE_BOARD_BATTERY_CURRENT (1U << 2)
+#define ROUNDIE_BOARD_BATTERY_TEMPERATURE (1U << 3)
+#define ROUNDIE_BOARD_BATTERY_EXTERNAL_POWER (1U << 4) /* external_power_valid is set */
+#define ROUNDIE_BOARD_BATTERY_CHARGE_DONE (1U << 5)    /* charge_done_valid is set */
 
 #include "roundie_board_config.h"
 
@@ -64,7 +77,12 @@ typedef struct {
  *   soc_valid            soc_percent was read and is 0..100; under
  *                        UNCALIBRATED it is the chip's uncalibrated estimate
  *   charging             the chip reports the battery being charged now; not
- *                        set while idle or charge-complete */
+ *                        set while idle or charge-complete
+ *   external_power       USB power is present; valid only with
+ *                        external_power_valid, on boards that sense it
+ *                        (1.75C AXP2101 VBUS good; the 1.85B has no sense)
+ *   charge_done          the charger reports charge complete; valid only with
+ *                        charge_done_valid (1.75C AXP2101 charge state) */
 typedef struct {
     roundie_sensor_state_t state;
     esp_err_t error;
@@ -92,12 +110,17 @@ typedef struct {
     bool charging;
     bool discharging;
     bool sleeping;
+    bool external_power_valid;
+    bool external_power;
+    bool charge_done_valid;
+    bool charge_done;
 } roundie_battery_sample_t;
 
 typedef struct {
     esp_err_t touch;
     esp_err_t rtc;
     esp_err_t gauge;
+    esp_err_t motion;
     uint8_t lcd_variant;
 } roundie_board_status_t;
 
@@ -124,6 +147,19 @@ typedef struct {
 } roundie_board_speaker_t;
 esp_err_t roundie_board_speaker_start(roundie_board_t *board, uint32_t sample_rate,
                                       roundie_board_speaker_t *speaker);
+/* Microphone input, for the audio capture task. Started after the speaker:
+ * the input shares the speaker's I2S port (full duplex), so both directions
+ * run at one sample rate. An esp_codec_dev input device of 16-bit stereo
+ * frames; `microphones` of them carry a microphone (the first on the left).
+ * Started once; failed_step names the step that failed, or "ok". */
+typedef struct {
+    esp_codec_dev_handle_t device;
+    bool codec_ack;
+    uint8_t codec_id[2];   /* board-defined identity bytes, for diagnostics */
+    uint8_t microphones;
+    const char *failed_step;
+} roundie_board_microphone_t;
+esp_err_t roundie_board_microphone_start(roundie_board_t *board, roundie_board_microphone_t *microphone);
 /* Development: one codec control register, independent of playback. */
 esp_err_t roundie_board_speaker_read_register(roundie_board_t *board, uint8_t reg, uint8_t *value);
 
@@ -157,6 +193,15 @@ esp_err_t roundie_board_display_restore(roundie_board_t *board, bool *repaint);
 /* Normal start only. The 1.85B BOOT button is GPIO0, the ROM Download strap:
  * an input, never driven. False on boards without a button. */
 bool roundie_board_boot_pressed(roundie_board_t *board);
+/* E5b.1: `wake` runs in interrupt context (it must be ISR-safe) on each touch
+ * interrupt and each BOOT edge, so the GUI can wait for input instead of
+ * polling it. NULL disables it. Returns whether every input of the board
+ * interrupts: false (no working touch, or no BOOT interrupt) means the caller
+ * must keep polling touch and BOOT. GUI task only. */
+bool roundie_board_set_input_wake(roundie_board_t *board, void (*wake)(void));
+/* GUI task only: a touch interrupt awaits a read, or a press is being tracked
+ * (the controller is read until its release). */
+bool roundie_board_touch_active(roundie_board_t *board);
 
 /* Light-sleep wake on the board's user inputs (1.85B: touch INT and BOOT, both
  * low level). Only while the GUI task is parked and does not read touch.
@@ -177,6 +222,22 @@ esp_err_t roundie_board_rtc_set_trusted(roundie_board_t *board,
                                         const roundie_rtc_time_t *time);
 void roundie_board_battery_read(roundie_board_t *board,
                                 roundie_battery_sample_t *sample);
+
+/* Motion sensor (ROUNDIE_BOARD_CAP_MOTION), polled on the shared I2C master.
+ * Readings are in the screen's frame: +x right, +y towards the top of the
+ * displayed image, +z out of the screen. Off until started; stop disables
+ * the sensors. One caller (the motion sampler). Without the capability or
+ * the chip, start returns ESP_ERR_NOT_SUPPORTED. */
+/* False when the board has no working motion sensor. */
+bool roundie_board_motion_limits(roundie_board_t *board, roundie_motion_limits_t *out);
+esp_err_t roundie_board_motion_start(roundie_board_t *board, bool gyro, uint32_t period_us);
+esp_err_t roundie_board_motion_read(roundie_board_t *board, roundie_motion_reading_t *out);
+/* Development only (E5b.1), defined only with CONFIG_ROUNDIE_DEV_ELF: for
+ * duration_ms every QMI8658 transfer is sent to an address no device
+ * answers, a real bus NACK, to test that a failing sensor cannot starve the
+ * runtime. */
+void roundie_board_motion_inject_nack(uint32_t duration_ms);
+esp_err_t roundie_board_motion_stop(roundie_board_t *board);
 
 /* Gauge capacity configuration (1.85B BQ27220 CEDV profile 1; types in
  * roundie_gauge.h). Read only reads flags and Data Memory; it sends no

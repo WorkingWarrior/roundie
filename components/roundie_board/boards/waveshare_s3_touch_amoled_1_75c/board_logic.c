@@ -62,6 +62,19 @@ bool board_pmic_discharging(const uint8_t status[2])
     return ((status[1] >> 5) & 0x03U) == 0x02U;
 }
 
+/* 0x00 bit 5: VBUS good (device: 0x38 on USB, 0x18 after unplugging). */
+bool board_pmic_vbus_good(const uint8_t status[2])
+{
+    return (status[0] & 0x20U) != 0;
+}
+
+/* 0x01 bits 2..0: charge state, 4 = charge done (device: 0x2814 on USB with a
+ * full cell). */
+bool board_pmic_charge_done(const uint8_t status[2])
+{
+    return (status[1] & 0x07U) == 0x04U;
+}
+
 uint16_t board_pmic_battery_mv(const uint8_t voltage[2])
 {
     /* 13 bits, as XPowersLib's readRegisterH5L8(0x34, 0x35). */

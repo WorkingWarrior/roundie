@@ -17,6 +17,12 @@ bool roundie_power_gui_touch(int64_t now_us, bool pressed);
  * transfer has completed. Returns false while parked for light sleep; the
  * caller then skips LVGL and only feeds its watchdog. */
 bool roundie_power_gui_poll(int64_t now_us, bool dma_idle, bool keep_display);
+/* E5b.1, GUI task, after roundie_power_gui_poll() returned true: when it must
+ * run again without a wake (INT64_MAX: not before a wake). */
+int64_t roundie_power_gui_deadline(void);
+/* E5b.1, GUI task: the policy withholds a touch from LVGL until it is
+ * released or its window passes; the caller keeps reading touch meanwhile. */
+bool roundie_power_gui_touch_held(void);
 
 /* GUI task: quick settings actions. sleep returns whether the request was
  * accepted; admission (and unloading the home application) follows in the
@@ -24,8 +30,10 @@ bool roundie_power_gui_poll(int64_t now_us, bool dma_idle, bool keep_display);
 void roundie_power_gui_screen_off(void);
 bool roundie_power_gui_sleep(void);
 
-/* Existing system worker loop. */
-void roundie_power_worker_poll(int64_t now_us);
+/* Existing system worker loop. True while a command or a sleep is in
+ * progress: the worker polls again soon (E5b); otherwise a new request wakes
+ * it through roundie_power_shared.worker_wake. */
+bool roundie_power_worker_poll(int64_t now_us);
 #if CONFIG_ROUNDIE_POWER
 /* System worker: a diagnostics-owned inhibitor its holder renews. Releases
  * *handle (0 = none), then for seconds 1..600 acquires kinds, in one step
@@ -36,9 +44,23 @@ bool roundie_power_diagnostics_hold(uint32_t *handle, uint32_t kinds, uint32_t s
  * or command is pending. Returns whether the request was accepted (the
  * worker may still refuse it at admission). */
 bool roundie_power_request_timed_sleep(uint32_t limit_s);
+/* Once, by the system worker before its loop: how a sleep request or a menu
+ * command wakes it (E5b). */
+void roundie_power_set_worker_wake(void (*wake)(void));
+/* Once, by the GUI task before its loop: how the worker wakes it (E5b). */
+void roundie_power_set_gui_wake(void (*wake)(void));
 /* System worker: show a battery alert (roundie_gauge_alert_t; 0 removes it).
  * A non-zero alert also turns the screen on. */
 void roundie_power_battery_alert(uint8_t alert);
+/* Any task: turns a screen that is off back on, as the battery alert does
+ * (a system notification is about to be shown). */
+void roundie_power_wake_screen(void);
+/* esp_timer time of the last light sleep wake made for a deadline or alarm,
+ * 0 without one. */
+int64_t roundie_power_deadline_wake_us(void);
+/* The notification was raised `ms` after that wake (reported in RW1 status:
+ * the log line of that moment is lost while USB comes back). */
+void roundie_power_deadline_alerted(uint32_t ms);
 /* Completed light sleeps since boot. */
 uint32_t roundie_power_light_sleeps(void);
 /* Completed light sleeps since boot: their total time, wakes by the timer

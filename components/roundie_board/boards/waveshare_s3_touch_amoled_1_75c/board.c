@@ -20,6 +20,12 @@
 #include "esp_timer.h"
 #include "board_logic.h"
 #include "board_pins.h"
+#include "qmi8658.h"
+
+/* From the board audit (docs/hardware-audit-1.75c.md, IMU): on the image's
+ * bottom edge the chip read +1 g on x, on its left edge -1 g on y, screen up
+ * +1 g on z. So screen x = -chip y, screen y = chip x, screen z = chip z. */
+static const qmi8658_axes_t motion_axes = {{1, 0, 2}, {-1, 1, 1}};
 
 #define LCD_WIDTH ROUNDIE_BOARD_DISPLAY_WIDTH
 #define LCD_HEIGHT ROUNDIE_BOARD_DISPLAY_HEIGHT
@@ -68,10 +74,14 @@ struct roundie_board {
     bool spi_started;
     uint8_t brightness_percent;
     bool boot_button_ready;
+    bool boot_interrupt_ready; /* BOOT edges reach boot_interrupt() (E5b.1) */
     bool wake_armed;
+    /* Runs in interrupt context on touch and BOOT input (E5b.1). */
+    void (*volatile input_wake)(void);
     roundie_board_draw_done_t draw_done;
     void *draw_done_context;
     const audio_codec_ctrl_if_t *codec_control;
+    qmi8658_t motion;
 };
 
 static esp_err_t read_register(i2c_master_dev_handle_t device, uint8_t address,
@@ -164,6 +174,8 @@ static esp_err_t start_i2c(roundie_board_t *board, roundie_board_status_t *statu
     } else if (status->gauge == ESP_OK) {
         start_pmic(board);
     }
+    status->motion = qmi8658_attach(&board->motion, board->i2c_bus, BOARD_I2C_DEVICE_HZ, &motion_axes);
+    ESP_LOGI(TAG, "QMI8658 0x6B: %s", esp_err_to_name(status->motion));
     return ESP_OK;
 }
 
@@ -171,6 +183,45 @@ static void touch_interrupt(esp_lcd_touch_handle_t touch)
 {
     roundie_board_t *board = touch->config.user_data;
     board->touch_irq_pending = true;
+    void (*wake)(void) = board->input_wake;
+    if (wake != NULL) {
+        wake();
+    }
+}
+
+/* Each BOOT edge; the power policy debounces the level the GUI then reads. */
+static void boot_interrupt(void *context)
+{
+    roundie_board_t *board = context;
+    void (*wake)(void) = board->input_wake;
+    if (wake != NULL) {
+        wake();
+    }
+}
+
+static void start_boot_interrupt(roundie_board_t *board)
+{
+    /* The touch driver may have installed the service already. */
+    esp_err_t error = gpio_install_isr_service(0);
+    if (error == ESP_ERR_INVALID_STATE) {
+        error = ESP_OK;
+    }
+    if (error == ESP_OK) {
+        error = gpio_isr_handler_add(BOARD_BOOT_BUTTON, boot_interrupt, board);
+    }
+    if (error == ESP_OK) {
+        error = gpio_set_intr_type(BOARD_BOOT_BUTTON, GPIO_INTR_ANYEDGE);
+        if (error == ESP_OK) {
+            error = gpio_intr_enable(BOARD_BOOT_BUTTON);
+        }
+        if (error != ESP_OK) {
+            log_cleanup_error("BOOT interrupt handler", gpio_isr_handler_remove(BOARD_BOOT_BUTTON));
+        }
+    }
+    board->boot_interrupt_ready = error == ESP_OK;
+    if (error != ESP_OK) {
+        ESP_LOGE(TAG, "BOOT interrupt: %s (BOOT is polled)", esp_err_to_name(error));
+    }
 }
 
 static esp_err_t start_touch(roundie_board_t *board)
@@ -324,6 +375,7 @@ static esp_err_t start_board(roundie_board_t **out_board,
     status->touch = ESP_ERR_NOT_FOUND;
     status->rtc = ESP_ERR_NOT_FOUND; /* no RTC chip on this board */
     status->gauge = ESP_ERR_NOT_FOUND;
+    status->motion = ESP_ERR_NOT_FOUND;
 
     roundie_board_t *board = calloc(1, sizeof(*board));
     if (board == NULL) {
@@ -350,6 +402,8 @@ static esp_err_t start_board(roundie_board_t **out_board,
         board->boot_button_ready = button_error == ESP_OK;
         if (button_error != ESP_OK) {
             ESP_LOGE(TAG, "BOOT button input: %s", esp_err_to_name(button_error));
+        } else {
+            start_boot_interrupt(board);
         }
     }
 
@@ -380,6 +434,10 @@ void roundie_board_stop(roundie_board_t *board)
     if (board == NULL) {
         return;
     }
+    if (board->boot_interrupt_ready) {
+        log_cleanup_error("BOOT interrupt", gpio_intr_disable(BOARD_BOOT_BUTTON));
+        log_cleanup_error("BOOT interrupt handler", gpio_isr_handler_remove(BOARD_BOOT_BUTTON));
+    }
     if (board->panel != NULL) {
         /* Also releases the reset GPIO. */
         log_cleanup_error("LCD panel", esp_lcd_panel_del(board->panel));
@@ -396,6 +454,7 @@ void roundie_board_stop(roundie_board_t *board)
     if (board->touch_io != NULL) {
         log_cleanup_error("touch IO", esp_lcd_panel_io_del(board->touch_io));
     }
+    qmi8658_detach(&board->motion);
     if (board->pmic != NULL) {
         log_cleanup_error("PMIC I2C device", i2c_master_bus_rm_device(board->pmic));
     }
@@ -535,6 +594,25 @@ bool roundie_board_boot_pressed(roundie_board_t *board)
     return gpio_get_level(BOARD_BOOT_BUTTON) == 0;
 }
 
+bool roundie_board_set_input_wake(roundie_board_t *board, void (*wake)(void))
+{
+    if (board == NULL) {
+        return false;
+    }
+    board->input_wake = wake;
+    bool touch_ok = board->touch != NULL;
+    bool boot_ok = !board->boot_button_ready || board->boot_interrupt_ready;
+    return touch_ok && boot_ok;
+}
+
+bool roundie_board_touch_active(roundie_board_t *board)
+{
+    if (board == NULL || board->touch == NULL) {
+        return false;
+    }
+    return board->touch_irq_pending || board->touch_filter.pressed;
+}
+
 bool roundie_board_wake_source_active(roundie_board_t *board)
 {
     if (board == NULL) {
@@ -563,7 +641,11 @@ esp_err_t roundie_board_wake_arm(roundie_board_t *board)
         }
     }
     if (error == ESP_OK && board->boot_button_ready) {
-        error = gpio_wakeup_enable(BOARD_BOOT_BUTTON, GPIO_INTR_LOW_LEVEL);
+        /* As for touch: a held BOOT must not retrigger a level interrupt. */
+        error = gpio_intr_disable(BOARD_BOOT_BUTTON);
+        if (error == ESP_OK) {
+            error = gpio_wakeup_enable(BOARD_BOOT_BUTTON, GPIO_INTR_LOW_LEVEL);
+        }
     }
     if (error == ESP_OK) {
         error = esp_sleep_enable_gpio_wakeup();
@@ -584,7 +666,11 @@ void roundie_board_wake_disarm(roundie_board_t *board)
     if (board->boot_button_ready) {
         log_cleanup_error("BOOT wake", gpio_wakeup_disable(BOARD_BOOT_BUTTON));
         log_cleanup_error("BOOT interrupt type",
-                          gpio_set_intr_type(BOARD_BOOT_BUTTON, GPIO_INTR_DISABLE));
+                          gpio_set_intr_type(BOARD_BOOT_BUTTON,
+                                             board->boot_interrupt_ready ? GPIO_INTR_ANYEDGE : GPIO_INTR_DISABLE));
+        if (board->boot_interrupt_ready) {
+            log_cleanup_error("BOOT interrupt", gpio_intr_enable(BOARD_BOOT_BUTTON));
+        }
     }
     if (board->touch != NULL) {
         /* Sample before restoring: low means the controller is reporting a
@@ -702,6 +788,18 @@ esp_err_t roundie_board_speaker_start(roundie_board_t *board, uint32_t sample_ra
     return ESP_OK;
 }
 
+/* The 1.75C has an ES7210 too, but the board is BLOCKED (docs/board-support.md):
+ * no capture until its audio path is verified. */
+esp_err_t roundie_board_microphone_start(roundie_board_t *board, roundie_board_microphone_t *microphone)
+{
+    (void)board;
+    if (microphone == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    *microphone = (roundie_board_microphone_t){.failed_step = "not supported"};
+    return ESP_ERR_NOT_SUPPORTED;
+}
+
 esp_err_t roundie_board_speaker_read_register(roundie_board_t *board, uint8_t reg, uint8_t *value)
 {
     if (board == NULL || value == NULL) {
@@ -777,6 +875,8 @@ void roundie_board_battery_read(roundie_board_t *board,
         return;
     }
     sample->battery_flags = (uint16_t)((status[0] << 8) | status[1]);
+    sample->external_power_valid = true;
+    sample->external_power = board_pmic_vbus_good(status);
     sample->battery_present = board_pmic_battery_present(status);
     if (!sample->battery_present) {
         sample->state = ROUNDIE_SENSOR_BATTERY_ABSENT;
@@ -785,6 +885,8 @@ void roundie_board_battery_read(roundie_board_t *board,
     }
     sample->charging = board_pmic_charging(status);
     sample->discharging = board_pmic_discharging(status);
+    sample->charge_done_valid = true;
+    sample->charge_done = board_pmic_charge_done(status);
     sample->state = ROUNDIE_SENSOR_UNCALIBRATED;
     sample->error = ESP_OK;
 
@@ -827,4 +929,42 @@ esp_err_t roundie_board_gauge_capacity_set(roundie_board_t *board, uint16_t capa
     (void)capacity_mah;
     (void)full_mah;
     return roundie_board_gauge_capacity_read(board, capacity);
+}
+
+bool roundie_board_motion_limits(roundie_board_t *board, roundie_motion_limits_t *out)
+{
+    memset(out, 0, sizeof(*out));
+    if (board == NULL || !board->motion.present) {
+        return false;
+    }
+    out->gyro = true;
+    out->period_min_us = QMI8658_PERIOD_MIN_US;
+    out->period_max_us = QMI8658_PERIOD_MAX_US;
+    out->accel_range_mg = QMI8658_ACCEL_RANGE_MG;
+    out->gyro_range_dps = QMI8658_GYRO_RANGE_DPS;
+    return true;
+}
+
+esp_err_t roundie_board_motion_start(roundie_board_t *board, bool gyro, uint32_t period_us)
+{
+    if (board == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    return qmi8658_start(&board->motion, gyro, period_us);
+}
+
+esp_err_t roundie_board_motion_read(roundie_board_t *board, roundie_motion_reading_t *out)
+{
+    if (board == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    return qmi8658_read(&board->motion, out);
+}
+
+esp_err_t roundie_board_motion_stop(roundie_board_t *board)
+{
+    if (board == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    return qmi8658_stop(&board->motion);
 }

@@ -16,23 +16,24 @@ from roundie_time import DeviceError
 
 from xtensa_toolchain import TOOLCHAIN
 
-EXAMPLES = (("hello", "rep_app_entry", 1), ("event", "rep_app_entry_v2", 2), ("ui", "rep_app_entry_v3", 3),
-            ("round", "rep_app_entry_v3", 3), ("sound", "rep_app_entry_v3", 3),
-            ("stopwatch", "rep_app_entry_v3", 3), ("watch", "rep_app_entry_v3", 3))
+# (directory, source) of the ABI 4 examples.
+EXAMPLES = (("coin_elf", "coin"), ("timer_elf", "timer"), ("watch_elf", "watch"),
+            ("stopwatch_elf", "stopwatch"), ("sound_elf", "sound"), ("rep4_diag_elf", "diag"))
+ENTRY = "rep_app_entry_v4"
 
-# Each source is a valid ABI 3 application plus one forbidden construct.
+# Each source is a valid ABI 4 application plus one forbidden construct.
 APP = r'''
-#include "rep/rep_app_v3.h"
-REP3_APP_METADATA;
-static int32_t pass(const rep_context_v2_t *context) { (void)context; return 0; }
-static int32_t event(const rep_context_v2_t *context, const rep_event_v2_t *event)
+#include "rep/rep4.h"
+REP4_MANIFEST(rep4_manifest, 0, REP4_REQUIRE(REP_SVC_CORE, 1, 0, 0, 0));
+static int32_t pass(const rep_context_v4_t *context) { (void)context; return 0; }
+static int32_t event(const rep_context_v4_t *context, const rep_event_v4_t *event)
 { (void)context; (void)event; return 0; }
-REP2_EXPORT const rep_descriptor_v3_t *rep_app_entry_v3(const rep_api_v3_t *api)
+const rep_descriptor_v4_t *rep_app_entry_v4(const rep_core_v1_t *core)
 {
-    static const rep_descriptor_v3_t descriptor = {REP_ABI_V3, sizeof(descriptor),
-        pass, pass, event, pass, pass, pass, pass, REP3_CAP_UI};
+    static const rep_descriptor_v4_t descriptor = {REP4_ABI, sizeof(descriptor),
+        0, pass, event, 0, 0, 0, 0};
     EXTRA_USE;
-    return rep_abi_v3(REP_ABI_V3) == api ? &descriptor : 0;
+    return core != 0 ? &descriptor : 0;
 }
 '''
 
@@ -46,14 +47,9 @@ FORBIDDEN = {
     "ifunc": ("static void real(void) {}\nstatic void (*pick(void))(void) { return real; }\n"
               "void chosen(void) __attribute__((ifunc(\"pick\")));", "chosen()", [], "OS-ABI"),
     "execstack": ("", "(void)0", ["-Wl,-z,execstack"], "executable-stack"),
-    "wrong-abi": ("const void *rep_abi_v1(unsigned);", "(void)rep_abi_v1(1)", [], "import:rep_abi_v1"),
+    "old-abi-import": ("const void *rep_abi_v1(unsigned);", "(void)rep_abi_v1(1)", [], "import:rep_abi_v1"),
     "lazy": ("", "(void)0", ["-Wl,-z,lazy"], "OK"),
-    # ld.so would bind it to the desktop's service (the loader also checks bindings).
-    "service-name": ('#include "rep/rep_storage_v1.h"\n'
-                     "REP2_EXPORT const rep_storage_v1_t *rep_storage_v1(uint32_t v) { (void)v; return 0; }",
-                     "(void)rep_storage_v1(1)", [], "service-symbol-defined"),
 }
-
 
 def checker(directory, x86_64):
     output = directory / ("check-x86_64" if x86_64 else "check-xtensa")
@@ -79,10 +75,10 @@ class NativeElfTests(unittest.TestCase):
             directory = Path(temporary)
             x86_64 = checker(directory, True)
             xtensa = checker(directory, False)
-            for stem, entry, abi in EXAMPLES:
+            for folder, source in EXAMPLES:
                 for standard in ("c11", "c2x"):
-                    output = directory / f"{stem}-{standard}.app.so"
-                    roundie_native_app.build(ROOT / "examples" / f"{stem}_elf" / f"{stem}.c", output, entry,
+                    output = directory / f"{source}-{standard}.app.so"
+                    roundie_native_app.build(ROOT / "examples" / folder / f"{source}.c", output, ENTRY,
                                              compiler=f"cc -std={standard}")
                     self.assertEqual(verdict(x86_64, output), "OK", output.name)
                     self.assertEqual(verdict(xtensa, output), "class-endian-version", output.name)
@@ -93,35 +89,38 @@ class NativeElfTests(unittest.TestCase):
                 source = directory / f"{name}.c"
                 source.write_text(declarations + "\n" + APP.replace("EXTRA_USE", statement))
                 output = directory / f"{name}.so"
-                subprocess.run(["cc", *roundie_native_app.FLAGS, "-Wl,-e,rep_app_entry_v3",
-                                "-I" + str(ROOT / "include"), *flags, str(source), "-o", str(output)], check=True)
+                build_flags = [roundie_native_app.ABI4_KEEP if flag == "-Wl,--undefined=rep_abi_metadata" else flag
+                               for flag in roundie_native_app.FLAGS]
+                subprocess.run(["cc", *build_flags, *roundie_native_app.ABI4_FLAGS, f"-Wl,-e,{ENTRY}",
+                                "-I" + str(ROOT / "include"), *flags, str(source),
+                                *map(str, roundie_native_app.ABI4_SOURCES), "-o", str(output)], check=True)
                 self.assertEqual(verdict(x86_64, output), expected, name)
                 cases += [str(output), expected]
             hang = directory / "hang.app.so"
-            roundie_native_app.build(ROOT / "examples/fault_elf/fault.c", hang, "rep_app_entry_v2", ["FAULT_KIND=1"])
+            roundie_native_app.build(ROOT / "examples/fault_elf/fault.c", hang, ENTRY, ["FAULT_KIND=1"])
             self.assertEqual(verdict(x86_64, hang), "OK")
             if (TOOLCHAIN / "xtensa-esp32s3-elf-gcc").exists():
                 env = dict(os.environ, PATH=str(TOOLCHAIN) + os.pathsep + os.environ["PATH"])
-                build = directory / "xtensa-hello"
-                subprocess.run(["cmake", "-S", str(ROOT / "examples/hello_elf"), "-B", str(build)],
+                build = directory / "xtensa-coin"
+                subprocess.run(["cmake", "-S", str(ROOT / "examples/coin_elf"), "-B", str(build)],
                                env=env, check=True, capture_output=True)
                 subprocess.run(["cmake", "--build", str(build)], env=env, check=True, capture_output=True)
-                self.assertEqual(verdict(xtensa, build / "hello.app.elf"), "OK")
-                self.assertEqual(verdict(x86_64, build / "hello.app.elf"), "class-endian-version")
-                cases += [str(build / "hello.app.elf"), "class-endian-version"]
+                self.assertEqual(verdict(xtensa, build / "coin.app.elf"), "OK")
+                self.assertEqual(verdict(x86_64, build / "coin.app.elf"), "class-endian-version")
+                cases += [str(build / "coin.app.elf"), "class-endian-version"]
             # N3: RPK1 unchanged, only the target differs; each build accepts its own.
             package = directory / "sound.rpk"
             info = roundie_package.build(directory / "sound-c11.app.so", package, "org.roundie.sound", "Sound",
                                          "1.0.0", "linux-x64.rep1")
-            self.assertEqual((info["target"], info["abi"]), ("linux-x64.rep1", 3))
+            self.assertEqual((info["target"], info["abi"]), ("linux-x64.rep1", 4))
             with self.assertRaisesRegex(DeviceError, "package-incompatible"):
                 roundie_package.inspect(package)
             with self.assertRaisesRegex(DeviceError, "class-endian-version"):
                 roundie_package.build(directory / "sound-c11.app.so", directory / "esp.rpk", "org.roundie.sound",
                                       "Sound", "1.0.0")
             if (TOOLCHAIN / "xtensa-esp32s3-elf-gcc").exists():
-                esp = directory / "hello-esp.rpk"
-                roundie_package.build(build / "hello.app.elf", esp, "org.roundie.hello", "Hello", "1.0.0")
+                esp = directory / "coin-esp.rpk"
+                roundie_package.build(build / "coin.app.elf", esp, "org.roundie.coin", "Moneta", "1.0.0")
                 with self.assertRaisesRegex(DeviceError, "package-incompatible|class-endian-version"):
                     roundie_package.inspect(esp, "linux-x64.rep1")
             driver = directory / "driver"

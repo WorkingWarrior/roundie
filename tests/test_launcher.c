@@ -4,8 +4,10 @@
 #include <stdio.h>
 #include <string.h>
 #include "roundie_launcher.h"
+#include "roundie_elf_deadline.h"
 #include "roundie_elf.h"
 #include "roundie_app_ui.h"
+#include "roundie_elf_draw.h"
 #include "freertos/task.h"
 #include "lvgl.h"
 #include "gui_diagnostics.h"
@@ -107,6 +109,21 @@ esp_err_t roundie_packages_launch(const char *id)
 void roundie_elf_status(roundie_elf_status_t *out) { *out = runtime; }
 void roundie_ui_status(roundie_ui_status_t *out) { *out = ui; }
 bool roundie_elf_busy(void) { return runtime.state != ROUNDIE_ELF_UNLOADED || input_busy; }
+/* ABI 4 input feed of the application surface (render.c). */
+static unsigned input4_pointers;
+static unsigned input4_cancels;
+void roundie_elf_input4_pointer(bool pressed, int32_t x, int32_t y) { (void)pressed; (void)x; (void)y; input4_pointers++; }
+void roundie_elf_input4_cancel(void) { input4_cancels++; }
+bool roundie_elf_draw4_take(roundie_elf_draw_frame_t *out) { (void)out; return false; }
+void roundie_elf_draw4_done(const roundie_elf_draw_frame_t *frame, uint32_t copy_us) { (void)frame; (void)copy_us; }
+bool roundie_elf_deadline4_poll(roundie_deadline_record_t *out, bool *fired_now) { (void)out; *fired_now = false; return false; }
+void roundie_elf_deadline4_acknowledge(const roundie_deadline_record_t *record) { (void)record; }
+bool roundie_ui_render_canvas(uint32_t generation, uint32_t widget, const uint8_t *pixels, uint32_t stride,
+                              int32_t x, int32_t y, uint32_t width, uint32_t height)
+{
+    (void)generation; (void)widget; (void)pixels; (void)stride; (void)x; (void)y; (void)width; (void)height;
+    return false;
+}
 esp_err_t roundie_elf_control(uint32_t generation, roundie_elf_control_t operation)
 {
     assert(task == (void *)2 && generation == runtime.instance && operation == ROUNDIE_ELF_UNLOAD);
@@ -271,6 +288,36 @@ int main(int argc, char **argv)
         puts("launcher face boot: Home before admission, one scan, list on first open");
         return 0;
     }
+    if (argc > 1 && strcmp(argv[1], "spinner-clean") == 0) {
+        /* E5b.2: the Safe Mode switch cleans the launcher screen, deleting
+         * the spinner while the screen's load/unload handlers stay
+         * registered. A later screen change must not reach the freed
+         * spinner (LV_ASSERT_OBJ aborts on a stale object). */
+        poll(true, false);
+        packages.count = 1;
+        entry(0, "org.roundie.hello", 1, ROUNDIE_PACKAGE_OK);
+        assert(roundie_launcher_refresh() == ESP_OK);
+        poll(true, false);
+        select_id("org.roundie.hello");
+        poll(true, false);
+        assert(nav.state == ROUNDIE_NAV_LOADING);
+        lv_obj_t *root = lv_screen_active();
+        lv_obj_t *spinner = NULL;
+        for (uint32_t i = 0; i < lv_obj_get_child_count(root); i++) {
+            if (lv_obj_check_type(lv_obj_get_child(root, (int32_t)i), &lv_spinner_class)) {
+                spinner = lv_obj_get_child(root, (int32_t)i);
+            }
+        }
+        assert(spinner != NULL && !lv_obj_has_flag(spinner, LV_OBJ_FLAG_HIDDEN));
+        lv_obj_clean(root);
+        lv_obj_t *other = lv_obj_create(NULL);
+        lv_screen_load(other); /* SCREEN_UNLOADED on the cleaned launcher screen */
+        lv_screen_load(root);  /* SCREEN_LOADED */
+        lv_timer_handler();
+        lv_deinit();
+        puts("launcher spinner-clean: deleted spinner is never reached");
+        return 0;
+    }
     if (argc > 1) {
         lv_mem_monitor_t memory;
         lv_mem_monitor(&memory);
@@ -282,7 +329,7 @@ int main(int argc, char **argv)
         lv_free(pressure);
         assert(roundie_launcher_refresh() == ESP_OK);
         poll(true, false);
-        assert(nav.foreground && nav.gui_objects == 51);
+        assert(nav.foreground && nav.gui_objects == 52);
         lv_deinit();
         puts("launcher low-memory: safe refusal, boot independent");
         return 0;
@@ -292,7 +339,7 @@ int main(int argc, char **argv)
     poll(true, true);
     assert(scans == 0);
     poll(true, false);
-    assert(nav.state == ROUNDIE_NAV_LIST && nav.count == 0 && nav.gui_objects == 51);
+    assert(nav.state == ROUNDIE_NAV_LIST && nav.count == 0 && nav.gui_objects == 52);
     assert(roundie_launcher_select("org.roundie.hello", nav.revision, 2) != ESP_OK);
     packages.count = 1;
     entry(0, "org.roundie.hello", 1, ROUNDIE_PACKAGE_OK);
@@ -719,6 +766,15 @@ int main(int argc, char **argv)
     roundie_launcher_gui_pump(true);
     roundie_launcher_status(&nav);
     assert(!nav.foreground && lv_obj_has_flag(chrome, LV_OBJ_FLAG_HIDDEN));
+    /* E5b.2 (main.c GUI deadline): a change made after lv_timer_handler()
+     * resumes the refresh timer and lv_timer_get_time_until_next() reports
+     * it as due, while the handler's own return value is already stale. */
+    lv_obj_t *late = lv_label_create(lv_screen_active());
+    uint32_t idle_ms = lv_timer_handler();
+    idle_ms = lv_timer_handler();
+    assert(idle_ms > 0 && lv_timer_get_time_until_next() == idle_ms);
+    lv_label_set_text(late, "late");
+    assert(lv_timer_get_time_until_next() == 0);
     lv_deinit();
     puts("launcher: production state, real LVGL, ABI presentation, ownership, cleanup and home navigation gates passed");
     return 0;

@@ -128,3 +128,37 @@ void roundie_pcm_to_stereo(const int16_t *input, uint32_t frames, uint8_t channe
         stereo[2U * index + 1U] = (int16_t)right;
     }
 }
+
+void roundie_pcm_from_stereo(const int16_t *stereo, uint32_t frames, uint8_t channels, int16_t *output)
+{
+    for (uint32_t frame = 0; frame < frames; frame++) {
+        if (channels == 1U) {
+            output[frame] = stereo[2U * frame];
+        } else {
+            output[2U * frame] = stereo[2U * frame];
+            output[2U * frame + 1U] = stereo[2U * frame + 1U];
+        }
+    }
+}
+
+static uint16_t magnitude(int16_t sample)
+{
+    if (sample == INT16_MIN) {
+        return 32767U;
+    }
+    return (uint16_t)(sample < 0 ? -sample : sample);
+}
+
+void roundie_pcm_peak(const int16_t *pcm, uint32_t frames, uint8_t channels, uint16_t peak[2])
+{
+    peak[0] = 0;
+    peak[1] = 0;
+    for (uint32_t frame = 0; frame < frames; frame++) {
+        for (uint8_t channel = 0; channel < channels && channel < 2U; channel++) {
+            uint16_t value = magnitude(pcm[(uint32_t)frame * channels + channel]);
+            if (value > peak[channel]) {
+                peak[channel] = value;
+            }
+        }
+    }
+}

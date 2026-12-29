@@ -7,6 +7,7 @@
 
 #include "manager_private.h"
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -84,18 +85,30 @@ bool roundie_elf_executor_settled(int64_t now_us)
     return current.state == ROUNDIE_ELF_UNLOADED || atomic_load(&stepped_at_us) >= now_us;
 }
 
-static bool receive(request_t *request)
+void roundie_elf_wake(void)
+{
+    roundie_elf_executor_kick();
+}
+
+/* Waits up to wait_us (a roundie_elf_step() hint) for a request or a wake;
+ * 0 only yields, as the board's executor does after a full batch. */
+static bool receive(request_t *request, uint32_t wait_us)
 {
     struct timespec deadline;
     clock_gettime(CLOCK_REALTIME, &deadline);
-    deadline.tv_nsec += 10 * 1000 * 1000;
-    if (deadline.tv_nsec >= 1000 * 1000 * 1000) {
+    deadline.tv_nsec += wait_us == ROUNDIE_ELF_WAIT_NONE ? 0L : (long)wait_us * 1000L;
+    while (deadline.tv_nsec >= 1000 * 1000 * 1000) {
         deadline.tv_sec++;
         deadline.tv_nsec -= 1000 * 1000 * 1000;
     }
+    if (wait_us == 0) {
+        sched_yield();
+    }
     pthread_mutex_lock(&mutex);
-    while (!pending_valid && !kicked) {
-        if (pthread_cond_timedwait(&arrived, &mutex, &deadline) != 0) {
+    while (!pending_valid && !kicked && wait_us != 0) {
+        if (wait_us == ROUNDIE_ELF_WAIT_NONE) {
+            pthread_cond_wait(&arrived, &mutex); /* no deadline (E5b) */
+        } else if (pthread_cond_timedwait(&arrived, &mutex, &deadline) != 0) {
             break;
         }
     }
@@ -118,9 +131,12 @@ static void *execute(void *unused)
     install_fault_stack(); /* lives as long as this thread, which never ends */
     roundie_elf_bind_executor(roundie_thread_self());
     uint8_t *retained = NULL;
+    uint32_t wait_us = ROUNDIE_ELF_WAIT_NONE;
     for (;;) {
         request_t request;
-        if (receive(&request)) {
+        bool received = receive(&request, wait_us);
+        wait_us = ROUNDIE_ELF_WAIT_NONE;
+        if (received) {
             roundie_elf_execute(request.bytes, request.size);
             atomic_store(&busy_since_us, 0);
             retained = request.bytes;
@@ -130,7 +146,7 @@ static void *execute(void *unused)
         if (current.state != ROUNDIE_ELF_UNLOADED || current.control_submitted != current.control_completed) {
             int64_t now = roundie_time_us();
             atomic_store(&busy_since_us, now);
-            roundie_elf_step(now);
+            wait_us = roundie_elf_step(now);
             atomic_store(&busy_since_us, 0);
             atomic_store(&stepped_at_us, now);
         }
@@ -139,17 +155,17 @@ static void *execute(void *unused)
             free(retained);
             retained = NULL;
             atomic_store(&input_owned, false);
+            roundie_elf_worker_wake();
         }
     }
     return NULL;
 }
 
-static esp_err_t submit(uint8_t *bytes, size_t size, uint32_t abi_version)
+static esp_err_t submit(uint8_t *bytes, size_t size)
 {
     roundie_elf_info_t info;
     char error[ROUNDIE_ELF_ERROR_SIZE];
-    if (!roundie_elf_validate(bytes, size, &info, error) ||
-        (info.abi_version != abi_version && !(abi_version == 2 && info.abi_version == 3))) {
+    if (!roundie_elf_validate(bytes, size, &info, error)) {
         return ESP_ERR_INVALID_ARG;
     }
     bool expected = false;
@@ -183,12 +199,7 @@ static esp_err_t submit(uint8_t *bytes, size_t size, uint32_t abi_version)
     return ESP_OK;
 }
 
-esp_err_t roundie_elf_submit(uint8_t *bytes, size_t size)
-{
-    return submit(bytes, size, 1);
-}
-
 esp_err_t roundie_elf_start(uint8_t *bytes, size_t size)
 {
-    return submit(bytes, size, 2);
+    return submit(bytes, size);
 }

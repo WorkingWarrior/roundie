@@ -94,7 +94,7 @@ is a target; the following contract is implemented production behavior.
 | IDs | Random 32-bit request ID; random **nonzero** 32-bit transaction session. Exactly eight lowercase hex digits. They are not per-command numeric opcodes |
 | Bounds | Request line <1100 bytes excluding delimiter; RP1 reply ≤1900 bytes; RE1 ≤2048; RS1/RO1 ≤1024 |
 | Chunk maximum | 512 raw bytes encoded as 1024 hex characters; stop and wait |
-| Package maximum | 224-byte prefix plus 65536-byte ELF = 65760 bytes; minimum 276 bytes |
+| Package maximum | 224-byte prefix plus 65536-byte ELF = 65760 bytes (RPK1); RPK2 adds a requirement record of at most 544 bytes, 66304 bytes; minimum 276 bytes |
 | BEGIN | `BEGIN <session> <full size> <64 lowercase hex full-package SHA-256>`; admitted phase RECEIVING=1 |
 | DATA | `DATA <session> <exact next decimal offset> <hex bytes>`; require phase 1, same session/total and exact received count before next chunk |
 | END | `END <session>`; complete size, full digest, metadata, embedded digest and authoritative ELF checks; READY=4, **not installed** |
@@ -124,7 +124,10 @@ the inspected RPK1/RE1 compatibility contract, not invented live telemetry.
 Error replies use signed decimal `esp_err_t` and the actual PackageManager
 `error` string. Common codes are -1 FAIL, 257 NO_MEM, 258 INVALID_ARG,
 259 INVALID_STATE, 260 INVALID_SIZE, 261 NOT_FOUND, 262 NOT_SUPPORTED and
-263 TIMEOUT. Unknown codes retain their numeric value. Messages such as
+263 TIMEOUT. 259 is a precondition refusal and is not retried. 503 (not an
+`esp_err_t`) is the transient BUSY reply `{"format":1,"error":"busy"}` of a full
+io_worker queue: the request was not executed, and the Manager sends it again,
+at most 3 attempts 200 ms apart (docs/storage-io.md). Unknown codes retain their numeric value. Messages such as
 `package-admission`, `package-storage-reserve`, `transfer-state`,
 `transfer-offset-or-length`, `replace-requires-healthy-older-version`,
 `selection-commit` and `registry-admission` are preserved for diagnosis.
@@ -132,7 +135,7 @@ An error does not authorize bypassing admission or modifying firmware.
 
 ## RPK1 inspection and installation
 
-The browser reads a File only after checking its extension and 276–65760-byte
+The browser reads a File only after checking its extension and 276–66304-byte
 bound. It validates the exact 64-byte header, revision 1, 160-byte manifest,
 declared full/ELF sizes, reserved fields, canonical zero-padded UTF-8 fields,
 lowercase dotted ASCII ID, numeric 16-bit version, target `esp32s3.rep1`,

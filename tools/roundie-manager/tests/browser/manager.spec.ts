@@ -42,7 +42,7 @@ async function attachMock(page: Page, mode = 'normal'): Promise<void> {
           let response: object; let code = 0;
           if (protocol === 'RO1') { response = mode === 'incompatible' ? { version: 'other' } : { version: '0.3.8', running: 'ota_0', boot: 'ota_0', ota_state: 'VALID', phase: 'IDLE' }; }
           else if (protocol === 'RS1') { response = { version: '0.3.8', running: 'ota_0', safe: 0, trial: 0, failures: 0, persistence: 1, stage: 4, latch: 0 }; }
-          else if (protocol === 'RE1') { response = { loader: '1.3.5', state: 0, busy: 0, code: 0, data: 0 }; }
+          else if (protocol === 'RE1') { response = { loader: '2.1.0', state: 0, busy: 0, code: 0, data: 0 }; }
           else {
             const [command, arg1, arg2, arg3] = operation.split(' ');
             if (command === 'BEGIN') { phase = 1; session = arg1; total = Number(arg2); received = 0; }
@@ -81,7 +81,7 @@ async function attachMock(page: Page, mode = 'normal'): Promise<void> {
   }, { metadata: reference.metadata, mode });
 }
 async function choose(page: Page): Promise<void> {
-  await page.getByLabel('Choose RPK1 package').setInputFiles({ name: 'manager-check.rpk', mimeType: 'application/octet-stream', buffer: bytes });
+  await page.getByLabel('Choose RPK package').setInputFiles({ name: 'manager-check.rpk', mimeType: 'application/octet-stream', buffer: bytes });
   await expect(page.locator('#package-name')).toHaveText(reference.metadata.name);
 }
 async function connect(page: Page): Promise<void> {
@@ -177,7 +177,7 @@ for (const mode of ['disconnect-data', 'disconnect-commit']) {
 }
 test('invalid file reports validation failure without writes', async ({ page }) => {
   await attachMock(page); await page.goto('/');
-  await page.getByLabel('Choose RPK1 package').setInputFiles({ name: 'bad.rpk', mimeType: 'application/octet-stream', buffer: Buffer.alloc(300) });
+  await page.getByLabel('Choose RPK package').setInputFiles({ name: 'bad.rpk', mimeType: 'application/octet-stream', buffer: Buffer.alloc(300) });
   await expect(page.locator('#feedback')).toContainText('Invalid or unsupported');
   await expect(page.locator('#preview')).toBeHidden();
 });

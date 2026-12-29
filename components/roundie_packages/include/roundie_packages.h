@@ -50,10 +50,22 @@ esp_err_t roundie_packages_get(unsigned index, roundie_package_record_t *out);
 esp_err_t roundie_packages_find(const char *id, roundie_package_record_t *out);
 esp_err_t roundie_packages_launch(const char *id);
 esp_err_t roundie_packages_remove(const char *id);
+/* After an application fault the faulted image is blocked (docs/safe-mode.md,
+ * "Application faults"). blocked reports a record's image; release is the
+ * user's explicit request to run the package again without reinstalling. */
+bool roundie_packages_record_blocked(const roundie_package_record_t *record);
+esp_err_t roundie_packages_release(const char *id);
 /* App storage (docs/app-storage.md): "data" in the package directory, removed
  * with the package. read gives length 0 for no file; a corrupt file is
  * ESP_ERR_INVALID_CRC with length 0 and is left in place. write replaces the
  * file atomically (length 0 removes it); only for an installed package, with
  * no application loaded. */
+#define ROUNDIE_PACKAGES_DATA_CAPACITY 512U /* bytes of one stored app data blob */
 esp_err_t roundie_packages_data_read(const char *id, void *buffer, size_t capacity, size_t *length);
 esp_err_t roundie_packages_data_write(const char *id, const void *data, size_t length);
+/* The draw service's resource reader (roundie_elf_resource_reader_t,
+ * roundie_elf_draw.h; resource_read.c), registered at boot. */
+struct roundie_elf_resource;
+int32_t roundie_packages_resource_read(const char *path, uint32_t offset, uint32_t length, uint32_t index,
+                                       void *(*allocate)(size_t size), void (*release)(void *data),
+                                       struct roundie_elf_resource *out);

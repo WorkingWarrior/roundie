@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -19,6 +20,8 @@
 #include "psa/crypto.h"
 #include "app_runtime.h"
 #include "stall_probe.h"
+#include "roundie_bounded_io.h"
+#include "roundie_storage_io.h"
 #include "storage_diagnostics.h"
 
 #define BENCH_DIRECTORY "/storage/dev"
@@ -118,11 +121,11 @@ static esp_err_t prepare(const char *path, uint32_t bytes, bench_result_t *resul
         result->total - result->used < (size_t)bytes + BENCH_RESERVE) {
         return ESP_ERR_NO_MEM;
     }
-    if (mkdir(BENCH_DIRECTORY, 0700) != 0 && errno != EEXIST) {
+    if (roundie_io_mkdir(BENCH_DIRECTORY, 0700) != 0 && errno != EEXIST) {
         return ESP_FAIL;
     }
     int64_t started = esp_timer_get_time();
-    int descriptor = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    int descriptor = roundie_io_open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
     if (descriptor < 0) {
         return ESP_FAIL;
     }
@@ -130,19 +133,19 @@ static esp_err_t prepare(const char *path, uint32_t bytes, bench_result_t *resul
     uint32_t state = BENCH_SEED;
     for (uint32_t offset = 0; offset < bytes && error == ESP_OK; offset += BENCH_CHUNK) {
         fill_pattern(chunk, BENCH_CHUNK, &state);
-        if (write(descriptor, chunk, BENCH_CHUNK) != (ssize_t)BENCH_CHUNK) {
+        if (roundie_io_write(descriptor, chunk, BENCH_CHUNK) != (ssize_t)BENCH_CHUNK) {
             error = ESP_FAIL;
         }
         feed_watchdog(offset / BENCH_CHUNK);
     }
-    if (error == ESP_OK && fsync(descriptor) != 0) {
+    if (error == ESP_OK && roundie_io_fsync(descriptor) != 0) {
         error = ESP_FAIL;
     }
-    if (close(descriptor) != 0 && error == ESP_OK) {
+    if (roundie_io_close(descriptor) != 0 && error == ESP_OK) {
         error = ESP_FAIL;
     }
     if (error != ESP_OK) {
-        unlink(path);
+        roundie_io_unlink(path);
     }
     result->write_us = esp_timer_get_time() - started;
     return error;
@@ -154,13 +157,13 @@ static esp_err_t measure(const char *path, uint32_t bytes, bench_result_t *resul
         return ESP_ERR_INVALID_STATE;
     }
     int64_t started = esp_timer_get_time();
-    int descriptor = open(path, O_RDONLY);
+    int descriptor = roundie_io_open(path, O_RDONLY, 0);
     if (descriptor < 0) {
         return errno == ENOENT ? ESP_ERR_NOT_FOUND : ESP_FAIL;
     }
     struct stat info;
-    if (fstat(descriptor, &info) != 0 || info.st_size != (off_t)bytes) {
-        close(descriptor);
+    if (roundie_io_fstat(descriptor, &info) != 0 || info.st_size != (off_t)bytes) {
+        roundie_io_close(descriptor);
         return ESP_ERR_INVALID_SIZE;
     }
     psa_hash_operation_t hash = psa_hash_operation_init();
@@ -172,7 +175,7 @@ static esp_err_t measure(const char *path, uint32_t bytes, bench_result_t *resul
     result->sha_us += esp_timer_get_time() - sha_started;
     for (uint32_t offset = 0; offset < bytes && error == ESP_OK; offset += BENCH_CHUNK) {
         int64_t chunk_started = esp_timer_get_time();
-        ssize_t count = read(descriptor, chunk, BENCH_CHUNK);
+        ssize_t count = roundie_io_read(descriptor, chunk, BENCH_CHUNK);
         int64_t read_done = esp_timer_get_time();
         if (count != (ssize_t)BENCH_CHUNK) {
             error = ESP_FAIL;
@@ -198,7 +201,7 @@ static esp_err_t measure(const char *path, uint32_t bytes, bench_result_t *resul
     }
     result->sha_us += esp_timer_get_time() - sha_started;
     psa_hash_abort(&hash);
-    if (close(descriptor) != 0 && error == ESP_OK) {
+    if (roundie_io_close(descriptor) != 0 && error == ESP_OK) {
         error = ESP_FAIL;
     }
     result->total_us = esp_timer_get_time() - started;
@@ -307,14 +310,14 @@ static void x_execute(x_job_t *job)
 {
     int64_t started = esp_timer_get_time();
     int previous_core = -1;
-    int descriptor = open(job->path, job->write ? (O_WRONLY | O_CREAT | O_TRUNC) : O_RDONLY, 0600);
+    int descriptor = roundie_io_open(job->path, job->write ? (O_WRONLY | O_CREAT | O_TRUNC) : O_RDONLY, 0600);
     if (descriptor < 0) {
         job->error = errno == ENOENT ? ESP_ERR_NOT_FOUND : ESP_FAIL;
         return;
     }
     struct stat info;
-    if (!job->write && (fstat(descriptor, &info) != 0 || info.st_size != (off_t)job->bytes)) {
-        close(descriptor);
+    if (!job->write && (roundie_io_fstat(descriptor, &info) != 0 || info.st_size != (off_t)job->bytes)) {
+        roundie_io_close(descriptor);
         job->error = ESP_ERR_INVALID_SIZE;
         return;
     }
@@ -334,12 +337,12 @@ static void x_execute(x_job_t *job)
         if (job->write) {
             fill_pattern(job->buffer, job->chunk, &state);
             int64_t io_started = esp_timer_get_time();
-            if (write(descriptor, job->buffer, job->chunk) != (ssize_t)job->chunk) {
+            if (roundie_io_write(descriptor, job->buffer, job->chunk) != (ssize_t)job->chunk) {
                 job->error = ESP_FAIL;
             }
             job->io_us += esp_timer_get_time() - io_started;
         } else {
-            ssize_t count = read(descriptor, job->buffer, job->chunk);
+            ssize_t count = roundie_io_read(descriptor, job->buffer, job->chunk);
             int64_t read_done = esp_timer_get_time();
             job->io_us += read_done - chunk_started;
             if (count != (ssize_t)job->chunk || psa_hash_update(&hash, job->buffer, job->chunk) != PSA_SUCCESS) {
@@ -360,16 +363,16 @@ static void x_execute(x_job_t *job)
     }
     if (job->write && job->error == ESP_OK) {
         int64_t sync_started = esp_timer_get_time();
-        if (fsync(descriptor) != 0) {
+        if (roundie_io_fsync(descriptor) != 0) {
             job->error = ESP_FAIL;
         }
         job->io_us += esp_timer_get_time() - sync_started;
     }
-    if (close(descriptor) != 0 && job->error == ESP_OK) {
+    if (roundie_io_close(descriptor) != 0 && job->error == ESP_OK) {
         job->error = ESP_FAIL;
     }
     if (job->write && job->error != ESP_OK) {
-        unlink(job->path);
+        roundie_io_unlink(job->path);
     }
     if (!job->write) {
         uint8_t digest[32];
@@ -391,7 +394,9 @@ static void x_execute(x_job_t *job)
 static void x_helper(void *argument)
 {
     x_job_t *job = argument;
+    roundie_storage_guest_set();
     x_execute(job);
+    roundie_storage_guest_clear();
     if (job->low) {
         roundie_stall_disarm(&job->stall);
         heap_caps_free(job->buffer);
@@ -526,7 +531,7 @@ static void x_command(const char *operation, const char *id, int parsed)
             error = ESP_ERR_INVALID_STATE;
         } else if (job->write && (!usage || total < used || total - used < (size_t)job->bytes + BENCH_RESERVE)) {
             error = ESP_ERR_NO_MEM;
-        } else if (job->write && mkdir(BENCH_DIRECTORY, 0700) != 0 && errno != EEXIST) {
+        } else if (job->write && roundie_io_mkdir(BENCH_DIRECTORY, 0700) != 0 && errno != EEXIST) {
             error = ESP_FAIL;
         }
     }
@@ -556,10 +561,161 @@ static void x_command(const char *operation, const char *id, int parsed)
     x_reply(id, error, job);
 }
 
+/* FSBENCH SMALL <rounds>: the storage service's small-file write path
+ * (components/roundie_elf/storage4.c: open a temporary, write, fsync, close,
+ * rename over the file), then a read and an unlink, each step timed in this
+ * task. Finds which LittleFS call the occasional slow operation of the
+ * diagnostic application spends its time in, and whether that recurs at a
+ * fixed period. Measurement only (development images). */
+#define SMALL_STEPS 7U
+#define SMALL_SLOW_US 100000
+#define SMALL_SLOW_LIST 12U
+#define SMALL_BYTES 512U
+
+typedef struct {
+    uint32_t rounds;
+    int64_t max_us[SMALL_STEPS];
+    uint32_t max_round[SMALL_STEPS];
+    int64_t round_max_us;
+    uint32_t slow;
+    uint32_t slow_round[SMALL_SLOW_LIST];
+    uint8_t slow_step[SMALL_SLOW_LIST];
+} small_result_t;
+
+static void small_step(small_result_t *result, unsigned step, uint32_t round, int64_t started, int64_t *slowest,
+                       unsigned *slowest_step)
+{
+    int64_t took = esp_timer_get_time() - started;
+    if (took > result->max_us[step]) {
+        result->max_us[step] = took;
+        result->max_round[step] = round;
+    }
+    if (took > *slowest) {
+        *slowest = took;
+        *slowest_step = step;
+    }
+}
+
+static esp_err_t small_run(uint32_t rounds, small_result_t *result)
+{
+    static const char directory[] = BENCH_DIRECTORY "/small";
+    static const char temporary[] = BENCH_DIRECTORY "/small/f.bin.tmp";
+    static const char path[] = BENCH_DIRECTORY "/small/f.bin";
+    if (roundie_io_mkdir(BENCH_DIRECTORY, 0700) != 0 && errno != EEXIST) {
+        return ESP_FAIL;
+    }
+    if (roundie_io_mkdir(directory, 0700) != 0 && errno != EEXIST) {
+        return ESP_FAIL;
+    }
+    uint32_t state = BENCH_SEED;
+    for (uint32_t round = 0; round < rounds; round++) {
+        feed_watchdog(round);
+        fill_pattern(chunk, SMALL_BYTES, &state);
+        int64_t round_started = esp_timer_get_time();
+        int64_t slowest = 0;
+        unsigned slowest_step = 0;
+        int64_t started = esp_timer_get_time();
+        int file = roundie_io_open(temporary, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        small_step(result, 0, round, started, &slowest, &slowest_step);
+        if (file < 0) {
+            return ESP_FAIL;
+        }
+        started = esp_timer_get_time();
+        bool ok = roundie_io_write_exact(file, chunk, SMALL_BYTES);
+        small_step(result, 1, round, started, &slowest, &slowest_step);
+        started = esp_timer_get_time();
+        ok = roundie_io_fsync(file) == 0 && ok;
+        small_step(result, 2, round, started, &slowest, &slowest_step);
+        started = esp_timer_get_time();
+        ok = roundie_io_close(file) == 0 && ok;
+        small_step(result, 3, round, started, &slowest, &slowest_step);
+        started = esp_timer_get_time();
+        ok = ok && roundie_io_rename(temporary, path) == 0;
+        small_step(result, 4, round, started, &slowest, &slowest_step);
+        if (!ok) {
+            return ESP_FAIL;
+        }
+        started = esp_timer_get_time();
+        file = roundie_io_open(path, O_RDONLY, 0);
+        ok = file >= 0 && roundie_io_read_exact(file, chunk, SMALL_BYTES);
+        if (file >= 0) {
+            roundie_io_close(file);
+        }
+        small_step(result, 5, round, started, &slowest, &slowest_step);
+        started = esp_timer_get_time();
+        ok = ok && roundie_io_unlink(path) == 0;
+        small_step(result, 6, round, started, &slowest, &slowest_step);
+        if (!ok) {
+            return ESP_FAIL;
+        }
+        int64_t round_us = esp_timer_get_time() - round_started;
+        if (round_us > result->round_max_us) {
+            result->round_max_us = round_us;
+        }
+        if (round_us > SMALL_SLOW_US) {
+            if (result->slow < SMALL_SLOW_LIST) {
+                result->slow_round[result->slow] = round;
+                result->slow_step[result->slow] = (uint8_t)slowest_step;
+            }
+            result->slow++;
+        }
+        result->rounds = round + 1U;
+    }
+    roundie_io_rmdir(directory);
+    return ESP_OK;
+}
+
+static void small_command(const char *text, const char *id, int parsed)
+{
+    char *end = NULL;
+    unsigned long rounds = strtoul(text, &end, 10);
+    esp_err_t error = parsed;
+    if (error == ESP_OK && (end == text || *end != '\0' || rounds == 0 || rounds > 2000)) {
+        error = ESP_ERR_INVALID_ARG;
+    }
+    if (error == ESP_OK && (!roundie_app_runtime_allowed() || roundie_app_runtime_busy())) {
+        error = ESP_ERR_INVALID_STATE;
+    }
+    static small_result_t result;
+    memset(&result, 0, sizeof(result));
+    if (error == ESP_OK) {
+        error = small_run((uint32_t)rounds, &result);
+    }
+    static char response[600];
+    int length = snprintf(response, sizeof(response),
+        "\n!RP1 %s %d {\"format\":1,\"fsbench\":\"SMALL\",\"rounds\":%" PRIu32 ",\"round_max_us\":%" PRId64
+        ",\"slow\":%" PRIu32 ",\"steps\":[\"open\",\"write\",\"fsync\",\"close\",\"rename\",\"read\",\"unlink\"],\"max_us\":[",
+        id, (int)error, result.rounds, result.round_max_us, result.slow);
+    for (unsigned i = 0; i < SMALL_STEPS && length > 0 && (size_t)length < sizeof(response); i++) {
+        length += snprintf(response + length, sizeof(response) - (size_t)length, "%s%" PRId64, i == 0U ? "" : ",",
+                           result.max_us[i]);
+    }
+    for (unsigned i = 0; i < SMALL_STEPS && length > 0 && (size_t)length < sizeof(response); i++) {
+        length += snprintf(response + length, sizeof(response) - (size_t)length, "%s%" PRIu32,
+                           i == 0U ? "],\"max_round\":[" : ",", result.max_round[i]);
+    }
+    uint32_t listed = result.slow < SMALL_SLOW_LIST ? result.slow : SMALL_SLOW_LIST;
+    for (uint32_t i = 0; i < listed && length > 0 && (size_t)length < sizeof(response); i++) {
+        length += snprintf(response + length, sizeof(response) - (size_t)length, "%s[%" PRIu32 ",%u]",
+                           i == 0U ? "],\"slow_rounds\":[" : ",", result.slow_round[i], result.slow_step[i]);
+    }
+    if (length > 0 && (size_t)length < sizeof(response)) {
+        length += snprintf(response + length, sizeof(response) - (size_t)length, "%s]}\n",
+                           listed == 0U ? "],\"slow_rounds\":[" : "");
+    }
+    if (length > 0 && (size_t)length < sizeof(response)) {
+        usb_serial_jtag_write_bytes(response, (size_t)length, pdMS_TO_TICKS(100));
+    }
+}
+
 bool roundie_storage_bench_command(const char *operation, const char *id, int parsed)
 {
     if (strncmp(operation, "FSBENCH ", 8) != 0) {
         return false;
+    }
+    if (strncmp(operation + 8, "SMALL ", 6) == 0) {
+        small_command(operation + 14, id, parsed);
+        return true;
     }
     if (strcmp(operation + 8, "XRESULT") == 0) {
         x_result_command(id, parsed);
@@ -599,7 +755,7 @@ bool roundie_storage_bench_command(const char *operation, const char *id, int pa
             error = measure(path, result.bytes, &result);
         } else if (roundie_app_runtime_busy()) {
             error = ESP_ERR_INVALID_STATE;
-        } else if (unlink(path) != 0) {
+        } else if (roundie_io_unlink(path) != 0) {
             error = errno == ENOENT ? ESP_ERR_NOT_FOUND : ESP_FAIL;
         }
         if (kind != BENCH_READ) {

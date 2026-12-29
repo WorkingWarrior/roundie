@@ -3,17 +3,18 @@
 
 Extends the M8 runner (run_m8.py): same discovery, preflight, serial
 monitor, reset detection and restore. No touch, button, cable or manual
-reset is needed. Levels:
+reset is needed. No UI input is injected: the injected-input stress and its
+delivery criterion went away with the ABI 1-3 round demo. Levels:
 
-  smoke   a few lifecycle and UI rounds, recovery, a short idle with RTC edges
-  stress  --cycles REP lifecycle cycles, --ui-rounds round UI rounds, recovery
+  smoke   a few lifecycle cycles, recovery, a short idle with RTC edges
+  stress  --cycles REP lifecycle cycles, recovery
   soak    --hours of idle with the home application, periodic telemetry,
           RTC second-edge captures and lifecycle batches
 
-The runner never writes the RTC, Flash partitions, NVS or eFuses. It writes
-one ELF to the development staging file (/storage/dev) once per run, and the
-bad-package check writes one more. Installed packages are started through the
-launcher, so they cause no Flash writes.
+The runner never writes the RTC, Flash partitions, NVS or eFuses. Only the
+bad-package check writes ELFs to the development staging file (/storage/dev).
+Installed packages are started through the launcher, so they cause no Flash
+writes.
 
 Outputs in --out: report.json, report.md, telemetry.jsonl, serial.log.
 Stop it with SIGTERM or Ctrl-C; the partial report is kept.
@@ -30,15 +31,12 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import run_m8 as m8  # noqa: E402
 from run_m8 import (BLOCKED, ELF_IDLE, FAIL, HOME, PASS, Blocked, DeviceError,  # noqa: E402
-                    TransportError, fnv1a, leak_check, utc_now)
+                    TransportError, leak_check, utc_now)
 
 RUNNER_VERSION = 1
-PACKAGES = {"hello": "org.roundie.hello", "ui": "org.roundie.ui", "round": "org.roundie.round",
-            "watch": "org.roundie.watch", "stopwatch": "org.roundie.stopwatch"}
-LIFECYCLE = ("hello", "event", "ui", "round", "watch", "stopwatch")
-COLORS = ("Red", "Green", "Blue", "Amber")
-LEVEL_MIN = 0
-LEVEL_MAX = 100
+PACKAGES = {"coin": "org.roundie.coin", "watch": "org.roundie.watch",
+            "stopwatch": "org.roundie.stopwatch", "sound": "org.roundie.sound"}
+LIFECYCLE = tuple(PACKAGES)
 LIST_SETTLE_S = 2.0
 EDGE_LEAD_S = 0.15
 EDGE_LIMIT_S = 1.4
@@ -46,7 +44,7 @@ HOST_STEP_NS = 5_000_000
 HEALTH_KEYS = ("uptime_us", "internal_free", "internal_min", "internal_largest", "psram_free",
                "psram_min", "psram_largest", "alloc_failed", "alloc_failed_size", "alloc_failed_caps",
                "tasks", "stacks")
-ELF_KEYS = ("state", "instance", "completed", "events", "users", "ui_events", "rejected", "dropped",
+ELF_KEYS = ("state", "instance", "completed", "events", "ui_events", "rejected", "dropped",
             "over_budget", "error", "resources", "latency_max_us", "after", "load_us", "unload_us")
 UI_KEYS = ("generation", "widgets", "pending", "outstanding", "lvgl_bytes", "lvgl_peak", "injected",
            "delivered", "input_accepted", "input_dropped", "input_rejected", "failed", "error",
@@ -60,8 +58,7 @@ CRITERIA = (
     ("resets", "0 unexpected resets (uptime never drops outside a planned restart)"),
     ("faults", "0 serial panics, watchdog reports or asserts"),
     ("integrity", "0 REP/UI integrity problems: every cycle unloads cleanly, no application error, "
-                  "no executor rejection, drop or over-budget callback outside deliberate invalid input"),
-    ("delivery", "every spaced injected input is delivered; in bursts accepted = delivered + stale-rejected"),
+                  "no executor rejection, drop or over-budget callback"),
     ("allocation", "0 failed heap allocations (RS1 HEALTH alloc_failed does not grow)"),
     ("tasks", "task count shows no irreversible growth in the same device state"),
     ("memory", "no steady decline (leak_check) of free internal heap, largest block, PSRAM or LVGL bytes "
@@ -114,17 +111,6 @@ def task_stability(counts, warmup):
         verdict = "bounded"
     return {"verdict": verdict, "first": steady[0], "last": steady[-1], "minimum": min(steady),
             "maximum": max(steady), "samples": len(steady)}
-
-
-def burst_accounting(before_ui, after_ui, before_elf, after_elf, sent, refused):
-    """Slider bursts: a value superseded before delivery is rejected as stale by
-    design (bridge.c), so the invariant is accepted = delivered + rejected."""
-    accepted = after_ui["injected"] - before_ui["injected"]
-    delivered = after_elf["ui_events"] - before_elf["ui_events"]
-    stale = after_elf["rejected"] - before_elf["rejected"]
-    return {"sent": sent, "refused_by_command": refused, "accepted": accepted, "delivered": delivered,
-            "stale_rejected": stale, "dropped_at_input": after_ui["input_dropped"] - before_ui["input_dropped"],
-            "lost": accepted - delivered - stale}
 
 
 def find_edge(probe, now, limit_s):
@@ -219,10 +205,6 @@ def rtc_analysis(edges):
     return result
 
 
-# The soak level injects no UI input; its delivery check belongs to the stress level.
-NOT_APPLICABLE = {"soak": ("delivery",)}
-
-
 def boot_ids(uptimes):
     """Number boots from 0: a drop in uptime starts a new boot; a missing uptime stays in the current one."""
     ids, boot, last = [], 0, None
@@ -241,12 +223,7 @@ def evaluate(analysis, monitoring, phases):
     problems = [p for phase in phases for p in phase["details"].get("problems", [])]
     results["resets"] = FAIL if monitoring["unexpected_resets"] else PASS
     results["faults"] = FAIL if monitoring["faults"] else PASS
-    results["integrity"] = FAIL if any(not p.startswith("delivery:") for p in problems) else PASS
-    delivery = analysis.get("delivery")
-    if not delivery or not delivery["checked"]:
-        results["delivery"] = "UNTESTED"
-    else:
-        results["delivery"] = FAIL if delivery["lost"] or delivery["undelivered_spaced"] else PASS
+    results["integrity"] = FAIL if problems else PASS
     allocation = analysis.get("alloc_failed_growth")
     results["allocation"] = "UNTESTED" if allocation is None else (FAIL if allocation else PASS)
     tasks = [t["verdict"] for t in analysis.get("tasks", {}).values()]
@@ -267,16 +244,12 @@ class EnduranceRunner(m8.Runner):
         super().__init__(args, device, monitor, out, sleep, now)
         self.t0 = now()
         self.deadline = self.t0 + args.max_hours * 3600
-        self.staged = None
         self.stop_reason = None
         self.samples = []
         self.budget_supported = True
         self.edges = []
-        self.latency = {"start_ms": {}, "close_ms": {}, "event_ms": [], "ui_input_ms": []}
-        self.delivery = {"checked": False, "spaced_sent": 0, "spaced_delivered": 0, "undelivered_spaced": 0,
-                         "invalid_sent": 0, "invalid_delivered": 0, "lost": 0, "bursts": []}
-        self.counts = {"lifecycle_cycles": 0, "app_runs": 0, "ui_rounds": 0, "injected_inputs": 0,
-                       "events_sent": 0, "rtc_captures": 0}
+        self.latency = {"start_ms": {}, "close_ms": {}}
+        self.counts = {"lifecycle_cycles": 0, "app_runs": 0, "rtc_captures": 0}
         self.report.update(runner=f"endurance {RUNNER_VERSION} (run_m8 {m8.RUNNER_VERSION})",
                            level=args.level, criteria=[{"name": n, "rule": r} for n, r in CRITERIA],
                            host_time_sync={"start": m8.clock.host_sync_state()}, counts=self.counts)
@@ -394,13 +367,6 @@ class EnduranceRunner(m8.Runner):
                 return nav
         raise DeviceError("launcher did not settle on its list")
 
-    def ensure_event_staged(self):
-        info = self.inspect("event")
-        if self.staged != info["sha256"]:
-            self.stage("event")
-            self.staged = info["sha256"]
-        return info["sha256"]
-
     def launch(self, name):
         """Start one application from a settled list and close it again.
         Returns (sample, problems)."""
@@ -408,57 +374,26 @@ class EnduranceRunner(m8.Runner):
         before = self.call("elf")
         problems = []
         sample = {"app": name}
-        if name == "event":
-            digest = self.ensure_event_staged()  # outside the timing: a Flash write when first staged
         started = self.now()
-        if name == "event":
-            status = self.device.session(lambda port: m8.elf.start(port, digest))
-            self.loaded = status["instance"]
-            sample["start_ms"] = round((self.now() - started) * 1000, 1)
-            users = self.call("elf")["users"]
-            sent = self.now()
-            self.call("elf", f"EVENT {self.loaded} 4321")
-            self.counts["events_sent"] += 1
-            after_event = self.wait_for("user event", lambda: self.call("elf"),
-                                        lambda s: s["users"] >= users + 1, 4, 0.02)
-            self.latency["event_ms"].append(round((self.now() - sent) * 1000, 1))
-            if after_event["value"] != 4321:
-                problems.append(f"event: value {after_event['value']} delivered, 4321 sent")
-            instance = self.loaded
-            closing = self.now()
-            unloaded = self.stop()
-            sample["close_ms"] = round((self.now() - closing) * 1000, 1)
-        else:
-            self.call("launcher", f"SELECT {nav['revision']} {PACKAGES[name]}")
-            if name == "hello":
-                result = self.wait_for("hello result", lambda: self.call("launcher", "NAV"),
-                                       lambda n: n["state"] in ("RESULT", "ERROR"), 10, 0.05)
-                sample["start_ms"] = round((self.now() - started) * 1000, 1)
-                runtime = self.call("elf")
-                instance = runtime["instance"]
-                if runtime["app_result"] != 42 or not runtime["executed"]:
-                    problems.append(f"hello: result {runtime['app_result']} executed {runtime['executed']}")
-                closing = self.now()
-                self.call("launcher", f"BACK {result['request']}")
-            else:
-                active = self.wait_for(f"{name} active", lambda: self.call("launcher", "NAV"),
-                                       lambda n: n["state"] in ("ACTIVE", "RESULT", "ERROR") and
-                                       n["selected"] == PACKAGES[name], 10, 0.05)
-                if active["state"] != "ACTIVE":
-                    raise DeviceError(f"{name} did not start: launcher {active['state']}")
-                instance = self.call("elf")["instance"]
-                self.wait_for(f"{name} widgets", lambda: self.call("ui"),
-                              lambda s: s["generation"] == instance and s["widgets"] > 0 and s["pending"] == 0,
-                              6, 0.05)
-                sample["start_ms"] = round((self.now() - started) * 1000, 1)
-                closing = self.now()
-                self.call("launcher", f"EXIT {active['generation']}")
-            # Ending a non-home application relaunches home at once, so the
-            # runtime may be busy again; completion of our instance is the signal.
-            unloaded = self.wait_for(f"{name} closed", lambda: self.call("elf"),
-                                     lambda s: s["completed"] >= instance and
-                                     (s["instance"] != instance or s["state"] == ELF_IDLE), 10, 0.05)
-            sample["close_ms"] = round((self.now() - closing) * 1000, 1)
+        self.call("launcher", f"SELECT {nav['revision']} {PACKAGES[name]}")
+        active = self.wait_for(f"{name} active", lambda: self.call("launcher", "NAV"),
+                               lambda n: n["state"] in ("ACTIVE", "RESULT", "ERROR") and
+                               n["selected"] == PACKAGES[name], 10, 0.05)
+        if active["state"] != "ACTIVE":
+            raise DeviceError(f"{name} did not start: launcher {active['state']}")
+        instance = self.call("elf")["instance"]
+        self.wait_for(f"{name} widgets", lambda: self.call("ui"),
+                      lambda s: s["generation"] == instance and s["widgets"] > 0 and s["pending"] == 0,
+                      6, 0.05)
+        sample["start_ms"] = round((self.now() - started) * 1000, 1)
+        closing = self.now()
+        self.call("launcher", f"EXIT {active['generation']}")
+        # Ending a non-home application relaunches home at once, so the
+        # runtime may be busy again; completion of our instance is the signal.
+        unloaded = self.wait_for(f"{name} closed", lambda: self.call("elf"),
+                                 lambda s: s["completed"] >= instance and
+                                 (s["instance"] != instance or s["state"] == ELF_IDLE), 10, 0.05)
+        sample["close_ms"] = round((self.now() - closing) * 1000, 1)
         ui_after = self.call("ui")
         ours = unloaded["instance"] == instance
         if ui_after["generation"] in (0, unloaded["instance"]) and ours and \
@@ -513,162 +448,42 @@ class EnduranceRunner(m8.Runner):
         samples, problems = self.lifecycle(self.args.cycles, "lifecycle")
         details = {"cycles_requested": self.args.cycles, "cycles_run": len({s["cycle"] for s in samples}),
                    "apps": list(LIFECYCLE), "samples": samples, "problems": problems,
-                   "origin": "launcher SELECT/EXIT/BACK (INJECTED) and RE1 for the event example"}
+                   "origin": "launcher SELECT/EXIT/BACK (INJECTED)"}
         if self.stop_reason:
             details["stopped"] = self.stop_reason
-        return (FAIL if problems else PASS), details
-
-    def ui_input(self, g, operation, accept, what):
-        before = (self.call("ui"), self.call("elf"))
-        sent = self.now()
-        self.call("ui", operation)
-        self.counts["injected_inputs"] += 1
-        self.delivery["spaced_sent"] += 1
-        result = self.wait_for(what, lambda: (self.call("ui"), self.call("elf")),
-                               lambda pair: pair[1]["ui_events"] >= before[1]["ui_events"] + 1 and
-                               accept(pair[0], pair[1]), 4, 0.02)
-        self.latency["ui_input_ms"].append(round((self.now() - sent) * 1000, 1))
-        self.delivery["spaced_delivered"] += result[1]["ui_events"] - before[1]["ui_events"]
-        return result
-
-    def invalid_input(self, operation):
-        """Must be refused and never reach the application."""
-        before = (self.call("ui"), self.call("elf"))
-        refused = False
-        try:
-            self.call("ui", operation)
-        except DeviceError:
-            refused = True
-        self.sleep(0.3)
-        after = (self.call("ui"), self.call("elf"))
-        self.delivery["invalid_sent"] += 1
-        delivered = after[1]["ui_events"] - before[1]["ui_events"]
-        self.delivery["invalid_delivered"] += delivered
-        return {"operation": operation, "refused_by_command": refused,
-                "input_rejected": after[0]["input_rejected"] - before[0]["input_rejected"], "delivered": delivered}
-
-    def s_ui_stress(self):
-        nav = self.to_list()
-        self.call("launcher", f"SELECT {nav['revision']} {PACKAGES['round']}")
-        self.wait_for("round active", lambda: self.call("launcher", "NAV"),
-                      lambda n: n["state"] == "ACTIVE" and n["selected"] == PACKAGES["round"], 10, 0.05)
-        g = self.call("elf")["instance"]
-        created, h = self.round_handles(g)
-        self.delivery["checked"] = True
-        problems, rounds = [], []
-        level_text = lambda value: (lambda u, e: u["text_hash"] == fnv1a(f"Level: {value}"))  # noqa: E731
-        no_error = lambda u, e: e["error"] == ""  # noqa: E731
-        elf_start = self.call("elf")
-        for index in range(self.args.ui_rounds):
-            if self.limited():
-                break
-            rejected_start = self.call("elf")["rejected"]
-            sent_before = self.delivery["spaced_sent"]
-            delivered_before = self.delivery["spaced_delivered"]
-            for item in (3, 0, index % len(COLORS)):
-                self.ui_input(g, f"VALUE {g} {h['list']} {item}", no_error, f"list {COLORS[item]}")
-            for level in (LEVEL_MIN, LEVEL_MAX, 7 + (index * 13) % 90):
-                self.ui_input(g, f"VALUE {g} {h['slider']} {level}", level_text(level), f"slider {level}")
-            self.ui_input(g, f"PRESS {g} {h['edge']}", lambda u, e: u["pending"] == 0, "dialog shown")
-            self.ui_input(g, f"VALUE {g} {h['dialog']} 1", level_text(40), "dialog confirm")
-            self.ui_input(g, f"VALUE {g} {h['slider']} 55", level_text(55), "slider 55")
-            self.ui_input(g, f"PRESS {g} {h['edge']}", lambda u, e: u["pending"] == 0, "dialog shown")
-            self.ui_input(g, f"VALUE {g} {h['dialog']} 2", level_text(55), "dialog cancel")
-            invalid = [self.invalid_input(op) for op in (f"VALUE {g} {h['slider']} {LEVEL_MAX + 1}",
-                                                         f"VALUE {g} {h['slider']} {LEVEL_MIN - 1}",
-                                                         f"VALUE {g} {h['list']} {len(COLORS)}",
-                                                         f"VALUE {g} {h['dialog']} 3")]
-            for entry in invalid:
-                if entry["delivered"]:
-                    problems.append(f"round {index}: invalid input {entry['operation']!r} was delivered")
-            # Burst: values back to back, no wait in between.
-            ui0, elf0 = self.call("ui"), self.call("elf")
-            values = [11 + (index + k * 17) % 80 for k in range(self.args.burst)]
-            refused = 0
-            for value in values:
-                try:
-                    self.call("ui", f"VALUE {g} {h['slider']} {value}")
-                except DeviceError:
-                    refused += 1
-            self.counts["injected_inputs"] += len(values)
-            ui1, elf1 = self.wait_for("burst settled", lambda: (self.call("ui"), self.call("elf")),
-                                      lambda pair: pair[1]["ui_events"] + pair[1]["rejected"] -
-                                      elf0["ui_events"] - elf0["rejected"] >= pair[0]["injected"] - ui0["injected"]
-                                      and pair[0]["text_hash"] == fnv1a(f"Level: {values[-1]}"), 6, 0.05)
-            burst = burst_accounting(ui0, ui1, elf0, elf1, len(values), refused)
-            self.delivery["bursts"].append(burst)
-            self.delivery["lost"] += burst["lost"]
-            if burst["lost"]:
-                problems.append(f"delivery: round {index}: {burst['lost']} accepted burst input(s) lost")
-            spaced_sent = self.delivery["spaced_sent"] - sent_before
-            spaced_delivered = self.delivery["spaced_delivered"] - delivered_before
-            if spaced_delivered != spaced_sent:
-                self.delivery["undelivered_spaced"] += spaced_sent - spaced_delivered
-                problems.append(f"delivery: round {index}: {spaced_sent} spaced inputs, {spaced_delivered} delivered")
-            if elf0["rejected"] != rejected_start:
-                problems.append(f"round {index}: executor rejected {elf0['rejected'] - rejected_start} "
-                                "spaced or invalid input(s)")
-            if elf1["error"]:
-                problems.append(f"round {index}: application error {elf1['error']!r}")
-            rounds.append({"round": index, "spaced_sent": spaced_sent, "spaced_delivered": spaced_delivered,
-                           "invalid": invalid, "burst": burst,
-                           "input_latency_max_us": ui1["input_latency_max_us"]})
-            self.counts["ui_rounds"] += 1
-            self.write_report()
-        elf_end = self.call("elf")
-        nav = self.call("launcher", "NAV")
-        self.call("launcher", f"EXIT {nav['generation']}")
-        self.wait_for("round closed", lambda: self.call("elf"),
-                      lambda s: s["completed"] >= g and (s["instance"] != g or s["state"] == ELF_IDLE), 10, 0.05)
-        ui_after = self.call("ui")
-        if ui_after["generation"] in (0, g) and (ui_after["widgets"] or ui_after["outstanding"]):
-            problems.append("round: widgets left after unload")
-        if elf_end["error"]:
-            problems.append(f"round: application error {elf_end['error']!r}")
-        if elf_end["dropped"] != elf_start["dropped"] or elf_end["over_budget"] != elf_start["over_budget"]:
-            problems.append("round: executor dropped events or a callback ran over budget")
-        self.to_list()
-        self.snapshot("after ui stress", "list")
-        details = {"generation": g, "handles": h, "created": created["widgets"], "rounds": rounds,
-                   "problems": problems, "origin": "INJECTED through RE1 UI; not CST816S touch",
-                   "lvgl_bytes_after": ui_after["lvgl_bytes"]}
         return (FAIL if problems else PASS), details
 
     def s_recovery(self):
         details, problems = {}, []
         self.to_list()
         status, bad = self.s_bad_package()
-        self.staged = None  # bad_package staged other files
         details["bad_package"] = {"status": status, "details": bad}
         if status != PASS:
             problems.append("bad package was not refused cleanly or the good application did not run after it")
         # Invalid lifecycle input: a stale instance must be refused.
         self.to_list()
-        digest = self.ensure_event_staged()
-        started = self.device.session(lambda port: m8.elf.start(port, digest))
-        self.loaded = started["instance"]
-        users = self.call("elf")["users"]
-        stale = {}
-        for operation in (f"EVENT {self.loaded + 1000} 7", f"STOP {self.loaded + 1000}"):
-            try:
-                self.call("elf", operation)
-                stale[operation.split()[0]] = "accepted"
-            except DeviceError:
-                stale[operation.split()[0]] = "refused"
-        if self.call("elf")["users"] != users or "accepted" in stale.values():
-            problems.append(f"stale-instance commands were not refused: {stale}")
-        details["stale_instance"] = stale
+
+        def run_watch():
+            nav = self.to_list()
+            self.call("launcher", f"SELECT {nav['revision']} {PACKAGES['watch']}")
+            return self.wait_for("watch active", lambda: self.call("launcher", "NAV"),
+                                 lambda n: n["state"] == "ACTIVE" and n["selected"] == PACKAGES["watch"], 10, 0.05)
+
+        run_watch()
+        instance = self.call("elf")["instance"]
+        try:
+            self.call("elf", f"STOP {instance + 1000}")
+            details["stale_instance"] = "accepted"
+            problems.append("a stale-instance command was not refused")
+        except DeviceError:
+            details["stale_instance"] = "refused"
         # App restart: the same application, five times back to back.
         restarts = []
         for _ in range(5):
-            self.stop()
-            # The launcher relaunches home after any application ends, also
-            # one started through RE1, so return to a settled list first.
-            self.to_list()
-            again = self.device.session(lambda port: m8.elf.start(port, digest))
-            self.loaded = again["instance"]
-            restarts.append(again["instance"])
-        unloaded = self.stop()
+            run_watch()
+            restarts.append(self.call("elf")["instance"])
+        self.to_list()
+        unloaded = self.call("elf")
         if unloaded["error"] or unloaded["resources"][3]:
             problems.append("restarted application left an error or resources")
         details["app_restarts"] = restarts
@@ -779,8 +594,8 @@ class EnduranceRunner(m8.Runner):
             details["stopped"] = self.stop_reason
         return (FAIL if details["problems"] else PASS), details
 
-    LEVELS = {"smoke": ("baseline", "lifecycle", "ui_stress", "recovery", "soak"),
-              "stress": ("baseline", "lifecycle", "ui_stress", "recovery"),
+    LEVELS = {"smoke": ("baseline", "lifecycle", "recovery", "soak"),
+              "stress": ("baseline", "lifecycle", "recovery"),
               "soak": ("baseline", "soak")}
 
     def run_scenario(self, name):
@@ -800,20 +615,12 @@ class EnduranceRunner(m8.Runner):
     def analyze(self):
         analysis = {"counts": self.counts}
         latency = {"start_ms": {k: percentiles(v) for k, v in self.latency["start_ms"].items()},
-                   "close_ms": {k: percentiles(v) for k, v in self.latency["close_ms"].items()},
-                   "event_ms": percentiles(self.latency["event_ms"]),
-                   "ui_input_ms": percentiles(self.latency["ui_input_ms"])}
+                   "close_ms": {k: percentiles(v) for k, v in self.latency["close_ms"].items()}}
         lifecycle = [s for step in self.report["steps"] if step["name"] == "lifecycle"
                      for s in step["details"].get("samples", [])]
         latency["device_load_us"] = percentiles([s["load_us"] for s in lifecycle if s.get("load_us")])
         latency["device_unload_us"] = percentiles([s["unload_us"] for s in lifecycle if s.get("unload_us")])
-        latency["device_input_max_us"] = max([s["ui"]["input_latency_max_us"] or 0 for s in self.samples],
-                                             default=None)
         analysis["latency"] = latency
-        analysis["delivery"] = dict(self.delivery, bursts=len(self.delivery["bursts"]),
-                                    burst_totals={k: sum(b[k] for b in self.delivery["bursts"])
-                                                  for k in ("sent", "accepted", "delivered", "stale_rejected",
-                                                            "dropped_at_input", "lost")})
         with_health = [s for s in self.samples if s["health"] is not None]
         if with_health:
             failed = [s["health"]["alloc_failed"] for s in with_health]
@@ -883,7 +690,6 @@ def markdown(report):
                   json.dumps({"memory": analysis.get("memory"), "tasks": analysis.get("tasks"),
                               "stacks_min": analysis.get("stacks_min"),
                               "alloc_failed_growth": analysis.get("alloc_failed_growth")}, indent=1), "```",
-                  "", "## Delivery", "", "```", json.dumps(analysis.get("delivery"), indent=1), "```",
                   "", "## RTC", "", "```", json.dumps(analysis.get("rtc"), indent=1), "```"]
     monitoring = report["monitoring"]
     lines += ["", f"- Unexpected resets: {len(monitoring['unexpected_resets'])}",
@@ -916,9 +722,7 @@ def parse_args(argv):
     parser.add_argument("--board", choices=m8.BOARDS)
     parser.add_argument("--out")
     parser.add_argument("--apps", default=str(m8.ROOT / "build-ci/m8-apps"))
-    parser.add_argument("--cycles", type=int, default=None, help="lifecycle cycles of all six apps")
-    parser.add_argument("--ui-rounds", type=int, default=None)
-    parser.add_argument("--burst", type=int, default=8, help="slider values per burst")
+    parser.add_argument("--cycles", type=int, default=None, help="lifecycle cycles of all four apps")
     parser.add_argument("--hours", type=float, default=None, help="soak duration")
     parser.add_argument("--interval", type=float, default=None, help="soak telemetry interval (s)")
     parser.add_argument("--rtc-every", type=float, default=None, help="RTC edge capture interval (s); 0: off")
@@ -930,14 +734,14 @@ def parse_args(argv):
     parser.add_argument("--max-log-mb", type=float, default=200.0)
     parser.add_argument("--reconnect-timeout", type=float, default=30.0)
     args = parser.parse_args(argv)
-    # cycles, ui rounds, soak hours, telemetry interval, RTC edge interval
-    defaults = {"smoke": (2, 2, 0.05, 20.0, 30.0), "stress": (100, 30, 0.0, 60.0, 0.0),
-                "soak": (0, 0, 10.0, 60.0, 300.0)}[args.level]
-    for index, key in enumerate(("cycles", "ui_rounds", "hours", "interval", "rtc_every")):
+    # cycles, soak hours, telemetry interval, RTC edge interval
+    defaults = {"smoke": (2, 0.05, 20.0, 30.0), "stress": (100, 0.0, 60.0, 0.0),
+                "soak": (0, 10.0, 60.0, 300.0)}[args.level]
+    for index, key in enumerate(("cycles", "hours", "interval", "rtc_every")):
         if getattr(args, key) is None:
             setattr(args, key, defaults[index])
-    if not 0 <= args.cycles <= 1000 or not 0 <= args.ui_rounds <= 500 or not 1 <= args.burst <= 32:
-        parser.error("--cycles 0..1000, --ui-rounds 0..500, --burst 1..32")
+    if not 0 <= args.cycles <= 1000:
+        parser.error("--cycles 0..1000")
     if not 0 <= args.hours <= 24 or not 0 < args.max_hours <= 26 or args.interval < 5:
         parser.error("--hours 0..24, --max-hours 0..26, --interval at least 5 s")
     if (args.rtc_every and args.rtc_every < 10) or (args.batch_every and args.batch_every < 60):
@@ -1008,9 +812,6 @@ def finish(runner):
     report["host_time_sync"]["end"] = m8.clock.host_sync_state()
     report["analysis"] = runner.analyze()
     report["criteria_results"] = evaluate(report["analysis"], report["monitoring"], report["steps"])
-    for name in NOT_APPLICABLE.get(report["level"], ()):
-        if report["criteria_results"][name] == "UNTESTED":
-            report["criteria_results"][name] = "NOT APPLICABLE"
     report["outcome"] = outcome(report)
     return report["outcome"]
 

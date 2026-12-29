@@ -1,0 +1,328 @@
+# Internal heap audit (P1, ABI 4 freeze blocker)
+
+Status (2026-12-29): **M9 minimum met on 1.85B `rep` in the REP4 suite**
+(76,540 B, section 8), after proposals 3 and 1 (48 KiB pool). Before that,
+the audit's finding was: the M9 requirement
+(at least 64 KiB of internal free heap under every workload,
+[m9-stabilization.md](m9-stabilization.md) section 1) is violated on the 1.85B
+`rep` profile. The budget is unchanged. Recovery needs the decisions in
+section 7. Decision of 2026-12-17 ([roadmap.md](roadmap.md)): P1 and a blocker
+for freezing ABI 4.
+
+## 1. Evidence
+
+| Source | What | Where |
+|---|---|---|
+| M9 rebuild, b0745ae, 0.3.57-hist | linker map, symbols | rebuilt from `git archive`, same IDF commit |
+| CI build, 1.85B `rep` and `rep-nodev` (2026-12-17) | `esp_idf_size` | `build-ci/` |
+| 0.3.212-eabif (current source) | symbols | `idf.py -DROUNDIE_PROFILE=rep` |
+| 0.3.209-heapaudit (`ROUNDIE_HEAP_AUDIT=y`) | every new internal low with its time; regions at 90 s; full rep4 diagnostics, 64 PASS, 0 FAIL | `trace-archive/eabif/heapaudit/` |
+| 0.3.210-heaptask (also `HEAP_TASK_TRACKING`) | allocations per task (partial, see section 6) | `trace-archive/eabif/heaptask/` |
+
+All runs were on board 28:84:85:87:98:7C. The metric is
+`heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)`, the
+same one as M9 (`recovery_diagnostics.c`). The audit build adds one task, and
+its stack is in PSRAM. It uses about 0.4 KiB of internal heap for the TCB and
+the timer.
+
+## 2. Is the M9 number comparable? (verified)
+
+- The metric and the profile are the same: `rep`, 1.85B, minimum-ever since
+  boot.
+- The workload is different. M9 used the M8 smoke run. Today's figure is the
+  rep4 diagnostic suite.
+- The difference does not matter here. 91 % of today's deficit is already
+  allocated 1.45 s after boot, before any workload runs (section 4). The boot
+  floor alone (45,320 B) is below 64 KiB.
+
+| | M9 (0.3.57) | Now (0.3.209 / 0.3.212) | Change |
+|---|---|---|---|
+| Static DIRAM (`esp_idf_size`) | 208,686 | 266,850 (CI `rep`) / 267,682 (audit) | +58,164 / +58,996 |
+| of which `.bss` | 131,024 | 180,168 | +49,144 |
+| of which `.data` | 19,163 | 22,839 | +3,676 |
+| of which IRAM text | 58,499 | 63,843 | +5,344 |
+| Internal free when `app_main` starts | not measured | 168,891 | |
+| Internal free after boot | 155,455 | 77,351 | −78,104 |
+| Minimum-ever internal free | 122,240 | 39,908 (diagnostic run) | −82,332 |
+
+Derived, not measured: the heap gets the DIRAM left after the static
+sections. So M9 had about 227 KiB at `app_main` (168,891 + 58,164), and its
+run-time allocations were about 105 KiB (227 − 122). Today's are 129 KiB
+(168.9 − 39.9). The loss is about **58 KiB static plus 24 KiB dynamic**.
+
+## 3. Static growth since M9, per archive (verified, linker maps)
+
+| Archive | M9 | Now | Change | Cause (main symbols) |
+|---|---|---|---|---|
+| libmain | 40,087 | 63,066 | +22,979 | diagnostic buffers (below), gauge telemetry 3,076, storage import and status 7,712 + 6,232 + 6,232 |
+| libroundie_elf | 2,060 | 18,518 | +16,458 | ABI 4 `core4` 6,848, `log_ring` 5,388, manifest/services 996 |
+| watchface | 0 | 4,040 | +4,040 | new component |
+| esp_system | | | +3,262 | IPC stack 1,536 ×2 (decision 2026-12-17), crash context |
+| launcher | | | +3,028 | status/model/before/after 1,504 ×3, 1,120 |
+| audio | | | +2,230 | 1,024-byte PCM/stereo buffers |
+| spi_flash | | | +1,980 | IDF |
+| roundie_storage | 0 | 1,211 | +1,211 | new |
+| packages, board, esp_timer, boot_guard | | | +2,928 | |
+
+Symbols of 1 KiB or more today: 41 symbols, 160,598 B. The largest is the
+LVGL built-in pool `work_mem_int` at 65,536 B (`CONFIG_LV_MEM_SIZE_KILOBYTES=64`,
+unchanged since M9). About 30 KiB are development diagnostic buffers: reply,
+response and navigation buffers in `gui_`, `package_`, `recovery_` and
+`audio_diagnostics`, `mic_dump` 4,096, `storage_bench` `chunk` 4,096,
+`stall_probe`, `face`. The CI `rep-nodev` build, without the development
+services, has 29,332 B less DIRAM than `rep` (237,518 against 266,850).
+
+## 4. When the minimum is reached (verified, 0.3.209, 4 normal boots, same steps and values)
+
+| Time after boot | Step (log line just before) | Internal free | Largest block |
+|---|---|---|---|
+| 0.05 s | `app_main` starts | 168,891 | 73,728 |
+| 0.57 → 0.61 s | system worker, io_worker, USB Serial/JTAG driver | 165,103 → 132,779 (−32.3 K) | 59,392 |
+| 1.09 s | ST77916 panel | 130,603 | 57,344 |
+| 1.35 → 1.43 s | I²S full duplex, speaker, ES7210 microphones, gauge | 124,239 → 107,231 (−23.4 K) | 34,816 |
+| 1.45 s | LVGL PARTIAL, 2 × 14,400 B internal DMA buffers | 77,351 (−29.9 K) | 31,744 |
+| 13.5 s | registry and package status | 75,927 | 31,744 |
+| 102–108 s | diagnostics: storage-prepare | **39,908** minimum, 71,939 free | 31,744 |
+
+- **Persistent:** 91,540 B allocated during boot (168,891 − 77,351), held for
+  the whole run.
+- **Transient:** at most 5.4 KiB below the post-boot floor in the full
+  diagnostic run (the storage-prepare step; io_worker peaks 1,340 B,
+  section 6). Normal operation stays within 2 KiB of the floor.
+- **Fragmentation:** after boot the largest block is 31,744 B of 77,351 B
+  free (41 %). Nothing in the measured paths needs more than 14,400 B
+  contiguous. Fragmentation is not today's cause, but it limits any future
+  single allocation above 31 KiB.
+
+One boot of the five was a Safe Mode boot during the suite's intended
+fault-injection steps. It starts without LittleFS, audio or the
+workers' services, and its floor was 102,867 B. It is not a measurement of
+normal operation.
+
+## 5. Cost per subsystem (internal RAM)
+
+| Subsystem | Static | Boot allocations | Total | Constraint |
+|---|---|---|---|---|
+| LVGL pool | 65,536 | | 65,536 | GUI task only; no ISR, no Flash-disabled path |
+| LVGL draw buffers | | ~29.9 K | ~29.9 K | DMA-capable (SPI LCD); see 7.3 |
+| Audio (I²S DMA 12 × 992, tasks, buffers) | ~2.2 K | ~23.4 K | ~25.6 K | DMA and ISR: internal |
+| System worker + io_worker stacks, USB rings | | ~32.3 K | ~32.3 K | they do Flash writes (OTA, LittleFS): stacks must stay internal; USB rings are filled by the ISR |
+| Development diagnostics (`rep` only) | ~29.3 K | | ~29.3 K | none: no DMA, no ISR |
+| ABI 4 runtime (`core4`, `log_ring`, manifest) | ~13.2 K | | ~13.2 K | check: `log_ring` may be written from the log hook in any context |
+| USB storage import state | ~20.2 K | | ~20.2 K | used only in storage mode |
+| Launcher, watch face | ~7.1 K | | ~7.1 K | GUI task |
+
+Stack marks after the full diagnostic run (free bytes):
+- system_worker 6,044 of 12,288;
+- io_worker 5,180 of 12,288;
+- main 2,188 of 8,192;
+- esp_timer 3,436 of 3,584;
+- motion 1,128 of 2,560;
+- rep_executor 62,096 of 65,536 (PSRAM).
+
+## 6. Tooling finding (verified): task tracking trips the interrupt watchdog
+
+0.3.210-heaptask panicked 90 s after boot with
+`Interrupt wdt timeout on CPU0`. The backtrace (addr2line, the build's ELF):
+
+1. `system_worker_wait` calls `esp_vfs_select`, which calls
+   `unregister_select` (IDF `usb_serial_jtag_vfs.c:450`).
+2. That function calls `free()` inside `portENTER_CRITICAL`.
+3. `free()` goes to `heap_caps_update_per_task_info_free`, which takes the
+   task-tracking mutex (`heap_task_info.c:407`).
+4. At that moment the audit dump held that mutex while printing.
+
+The boot guard entered Safe Mode (`core`). Before any action, the crash record
+and the cause were saved in `trace-archive/eabif/heaptask/`. Recovery was
+CLEAR, then REBOOT, then OTA to 0.3.212-eabif, which is VALID and in normal
+mode.
+
+The first SELECT of ota_0 was sent before CLEAR, against the order in
+[safe-mode.md](safe-mode.md), and left ota_0 INVALID. The OTA overwrote that
+slot. No data partition was touched.
+
+What this means:
+- Production and CI firmware are not affected: `HEAP_TASK_TRACKING` is off.
+- The per-task dump is cut off after `main`. It shows that `main` holds about
+  109 KiB of internal memory (88,832 + 20,216), most of it stacks and buffers
+  that `main` created for other tasks (blocks of 34,816, 14,848, 12,800, 4,352
+  and 12 × 992).
+- The Kconfig help of `ROUNDIE_HEAP_AUDIT` records the hazard.
+
+## 7. Recovery proposals (each needs its check first)
+
+Target: post-boot floor at least 64 KiB plus the measured 5.4 KiB transient
+plus a margin. That means recovering about **30 KiB** on `rep`.
+
+1. **LVGL pool 64 KiB.** First measure its peak use (`lv_mem_monitor`
+   `max_used`) over the launcher, the watch faces and the app UI. Then either:
+   - shrink it to the peak plus a margin; or
+   - move it to PSRAM (`LV_MEM_ADR`, or allocate it at boot).
+   Either option needs a render benchmark on the device (the 3E/O2 display
+   tests). Expected gain: 16 to 64 KiB. This is the largest lever.
+   **Applied: 48 KiB internal** (the PSRAM pool failed its test, section 8).
+2. **Development diagnostic buffers, about 29 KiB, `rep` only.** Allocate them
+   when the diagnostic command runs, or put them in PSRAM
+   (`SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY` plus `EXT_RAM_BSS_ATTR`, a build
+   configuration change). Each one needs a check that no ISR,
+   Flash-disabled path or DMA uses it. Production `rep-nodev` already lacks
+   them.
+3. **USB storage import state, about 20 KiB.** Allocate it only when storage
+   mode is entered. In that mode the GUI shows only the storage screen.
+   **Applied (5296bed).** The importer state and its status copies are
+   allocated from internal RAM when storage mode starts and never freed;
+   if that fails, the drive is not started and the screen says so.
+   Verified: six firmware variants build with 0 warnings; the 1.85B `rep`
+   map has no import `.bss` left (DIRAM 266,866 → 246,690 B static);
+   host tests 352 pass, 0 fail; free internal heap after boot 77,119 →
+   97,279 B (0.3.218, one boot). Device smoke 2026-12-29, 0.3.218: storage
+   mode entered over RS1, the volume mounted on Linux, a package copied to
+   `Inbox`, eject, `INSTALL` on the status port, result `installed`, return
+   to normal mode VALID with no application faults.
+4. **Worker stacks.** Apply the M9 rule (peak plus 25 % of the size).
+   - system_worker 12,288 → 9,316 (about 2.9 KiB).
+   - io_worker 12,288 → 10,180 (about 2.1 KiB).
+   - These marks come from one diagnostic run. The OTA, package and storage
+     paths need their own marks first.
+   - The stacks stay internal (Flash writes).
+5. **Not proposed:**
+   - lowering the 64 KiB budget;
+   - moving audio DMA, the USB rings or the Flash-writing stacks to PSRAM;
+   - weakening the crash or log buffers;
+   - changing `SPIRAM_MALLOC_RESERVE_INTERNAL` (32 KiB). That pool counts as
+     internal free and keeps DMA allocations possible. Shrinking it moves no
+     memory.
+
+Pending experiments before any change:
+- LVGL peak use and the render cost from PSRAM. Accept if the frame time is
+  within the display gates of [display-performance.md](display-performance.md).
+- Stack marks on the OTA, package install and storage paths.
+- `log_ring` writer contexts, from the source and a test with the log hook
+  under load.
+
+## 8. LVGL pool: peak use and a PSRAM placement experiment (2026-12-28)
+
+User decision of 2026-12-28: measure first, then decide. Board 98:7C, no
+debugger, USB power. Evidence: `trace-archive/heap-p1/lvmem/` and
+`trace-archive/heap-p1/lvpool/` (local, not in Git).
+
+**Peak use (verified, 0.3.213-lvmem, c77d65e with `ROUNDIE_HEAP_AUDIT`).**
+Workload: the three watch faces selected twice, the seven installed
+applications opened through the launcher twice (INJECTED selection, not
+touch proof), and the full REP4 runner (64/64 PASS, its fault cases
+included).
+- TLSF pool usable size 61,540–63,652 B of `LV_MEM_SIZE` 65,536.
+- Peak `max_used` **34,092 B** (during the REP4 runner's app UI steps);
+  31,444 B below `LV_MEM_SIZE`. Largest free block at that moment 32,392 B,
+  fragmentation at most 16 %.
+- At boot the pool peaks at about 25 KB; the watch faces and launcher add
+  about 6 KB.
+- Limit of this evidence: the workload above, not every UI the platform
+  allows; an application UI with many objects can use more.
+
+**PSRAM placement experiment (verified, not committed).** The pool allocated
+from PSRAM at `lv_init` (`LV_MEM_POOL_ALLOC` = `heap_caps_malloc(...,
+MALLOC_CAP_SPIRAM)` through `LV_MEM_POOL_INCLUDE`; image 0.3.216-lvpsram,
+otherwise the same tree and options as 0.3.213-lvmem).
+- Static DIRAM 266,866 → 201,330 B (−65,536).
+- Internal heap after boot 77,119 → 142,655 B; minimum after the workload
+  39,892 → 105,428 B.
+- GUI full-frame benchmark on the home face (`roundie_display.py bench
+  200`, 5 runs per image, same session): handler mean 57.4–62.2 ms (PSRAM)
+  against 57.7–62.1 ms (internal), period mean 60.3–70.0 ms against
+  60.2–70.0 ms. No difference visible at this resolution; the runs are
+  bimodal (about 60 and 70 ms) in both images.
+- The launcher and face workload ran without error (14 app openings, 6
+  face selections); no panic.
+
+**Not measured (pending experiment).** GUI behaviour while Flash is being
+written. A cache-disabled window blocks PSRAM access; a GUI path that runs
+from IRAM (`main/lvgl_iram.lf`) and touches pool memory then waits too.
+The attempt to run the benchmark during a package upload failed: the serial
+port is exclusive, so the two host tools cannot run at once. Method needed:
+a firmware-side GUI stall measurement (maximum `lv_timer_handler` time)
+during a package install, both images. Acceptance criterion: no GUI stall
+beyond what the internal-pool image shows in the same test.
+
+**Flash-write GUI test: method and acceptance criterion (fixed 2026-12-28,
+before any data).** Runner `tools/hardware_validation/run_gui_flash_stall.py`.
+The firmware's own full-frame benchmark (`RP1 BENCH`) runs on the device
+while the host writes Flash; the host reads the result after the write, so
+the serial port is never shared.
+- Images: 0.3.213-lvmem (pool internal) and 0.3.216-lvpsram (pool in PSRAM),
+  same tree and options otherwise; alternated, two passes each.
+- Per pass, three repetitions of: idle `BENCH 300`; `BENCH 1000` during an
+  OTA upload of the running image to the other slot (erase and write of the
+  whole slot, no activation); `BENCH 300` during a package upload and
+  install (LittleFS writes), the package removed afterwards.
+- Accept the PSRAM pool only if all of these hold:
+  1. every benchmark completes all frames with 0 display errors, and the
+     device log shows no panic, watchdog or reset in either image;
+  2. during OTA and package writes, the PSRAM image's maximum frame period
+     is at most 1.10 × the internal image's maximum in the same case;
+  3. during those writes, the PSRAM image's mean frame period is at most
+     1.10 × the internal image's mean in the same case;
+  4. the OTA upload and the package install succeed in both images.
+- If any check fails, the pool stays internal and the data goes back to the
+  user.
+
+**Options (decision open).**
+- Pool in PSRAM: +64 KiB internal, covers the 30 KiB target alone;
+  depends on the Flash-write test above.
+- Pool 64 → 48 KiB internal: +16 KiB, peak margin 14 KB (about 40 %);
+  needs another 14 KiB from proposals 2–4.
+
+**Result (2026-12-29): FAIL, the pool stays internal.** Run with
+0.3.218-lvmem and 0.3.219-lvpsram (the images named above had been lost
+with the scratch directory; rebuilt from `eabi` 5296bed, the PSRAM one
+with 2ac96d2 applied, same options, heap audit on in both). Method and
+criterion unchanged; the OTA case uploads the other image's binary.
+Evidence: `trace-archive/heap-p1/flash-stall/report.json` (gitignored).
+A first start was stopped after one pass because the runner left the
+finished OTA session in READY, which refused the next upload and the
+package install; the runner now aborts that session after each OTA case
+(`flash-stall-abort1`, not evaluated).
+
+| Case | Internal max / mean (µs) | PSRAM max / mean (µs) | Max ratio | Mean ratio |
+|------|--------------------------|-----------------------|-----------|------------|
+| idle | 73,500 / 64,809 | 73,750 / 67,264 | 1.003 | 1.038 |
+| OTA write | 707,459 / 93,047 | 834,020 / 92,769 | **1.179** | 0.997 |
+| package install | 91,470 / 65,330 | 92,233 / 68,486 | 1.008 | 1.048 |
+
+Checks 1, 3 and 4 hold (all frames, 0 display errors, no panic, watchdog
+or unplanned reset; every upload and install succeeded). Check 2 fails in
+the OTA case. The OTA maxima vary widely between repetitions (internal
+527–707 ms, PSRAM 545–834 ms), so a single frame decides the ratio; under
+the recorded criterion that is still a failure, and the PSRAM pool is not
+merged. Branch `lvgl-psram-pool` keeps the implementation.
+
+**Pool 48 KiB internal: applied (2026-12-29).** `CONFIG_LV_MEM_SIZE_KILOBYTES=48`
+in `sdkconfig.defaults` (all boards and profiles; the desktop `lv_conf.h`
+follows), guarded by `tests/test_lvgl_pool.py`: one setting, usable pool at
+least 1.25 × the measured peak after the TLSF overhead (a 40 KiB pool fails
+it), desktop equal to firmware.
+- Need, measured first (0.3.218, `eabi` 5296bed, heap audit, full REP4
+  suite 64/64 PASS): minimum internal free **60,028 B** under the workload,
+  5,508 B below 65,536; the boot alone reached 63,920 B.
+  `trace-archive/heap-p1/importlazy/`.
+- Builds: six firmware variants, 0 warnings; 1.85B `rep` static DIRAM
+  246,690 → 230,306 B. Host group 355 pass, 0 fail, 1 skip.
+- Device smoke (0.3.221-lv48, same tree plus this change, heap audit, full
+  REP4 suite 64/64 PASS, its fault boots included;
+  `trace-archive/heap-p1/lv48/`): minimum internal free **76,540 B**
+  (≥ 65,536, 11,004 B margin) in the suite's boot, 80,176–80,304 B in the
+  other normal boots; LVGL pool usable 45,128–45,340 B, peak `max_used`
+  **34,068 B** (75 %), smallest largest-free-block 16,024 B, fragmentation
+  at most 21 %; no allocation failure or assert in the log.
+- Not covered: the watch-face and launcher part of the section 8 workload
+  (its peak was in the REP4 runner) and application UIs heavier than the
+  test applications. LVGL asserts on a failed allocation
+  (`LV_USE_ASSERT_MALLOC`), so an exhausted pool stops the firmware rather
+  than corrupting it.
+- Observation, not investigated: in every boot the minimum-ever metric is
+  about 32 KiB below the free heap already when `app_main` starts (t ≈
+  0.05 s: minimum 157,004, free 189,035), before any Roundie code runs.
+  The M9 figures carry the same offset (M9: 155,455 free after boot, minimum
+  122,240), so the comparison stands; its source (an IDF start-up
+  allocation is the working hypothesis) would show how much of the margin is
+  real.

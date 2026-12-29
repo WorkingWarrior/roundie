@@ -7,6 +7,18 @@
 #include "lvgl.h"
 #include "roundie_app_ui.h"
 #include "roundie_watchface.h"
+#include "roundie_elf_input.h"
+#include "roundie_elf_draw.h"
+#include "roundie_elf_deadline.h"
+#include <stdatomic.h>
+#include <stdlib.h>
+#ifdef ESP_PLATFORM
+#include "esp_async_memcpy.h"
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#endif
 
 static roundie_thread_t gui_task;
 static lv_obj_t *screen;
@@ -19,10 +31,15 @@ static lv_obj_t *bottom;    /* bottom-edge swipe zone on the top layer, home onl
 static lv_obj_t *exit_pill; /* swipe feedback, then "Zamykanie..." */
 static lv_obj_t *top;       /* top-edge swipe zone on the top layer, home only */
 static lv_obj_t *quick;     /* quick settings panel on the top layer */
+static lv_obj_t *surface;   /* the running application's view: ABI 4 input */
+static lv_obj_t *view;      /* ABI 4 draw: the presented frames, on surface */
+static uint8_t *view_pixels; /* view's RGB565 buffer (PSRAM: over the internal threshold) */
 static lv_obj_t *quick_battery;
 static lv_obj_t *quick_brightness;
 static const roundie_launcher_quick_t *quick_actions;
 static lv_obj_t *spinner;
+static bool spinner_wanted;
+static bool spinner_running;
 static lv_obj_t *result_value;
 static lv_obj_t *result_detail;
 static lv_obj_t *back_button;
@@ -83,6 +100,55 @@ static bool swipe_armed;
 #define LIST_END_SPACE 120 /* lets the last item scroll up from the bottom edge */
 #define FADE_START 110     /* distance of an item's centre from the screen centre */
 #define SCREEN_RADIUS ROUNDIE_UI_CENTER
+
+/* E5b.1: the spinner animates only while it is shown on the active screen.
+ * Hidden, or behind the watch face, its animation would keep LVGL's timer
+ * due every refresh period on a static display. */
+static void spinner_update(void)
+{
+    if (spinner == NULL) {
+        return;
+    }
+    bool run = spinner_wanted && lv_screen_active() == screen;
+    if (run && !spinner_running) {
+        lv_spinner_set_anim_duration(spinner, lv_spinner_get_anim_duration(spinner));
+    } else if (!run && spinner_running) {
+        lv_anim_delete(spinner, NULL);
+    }
+    spinner_running = run;
+}
+
+static void spinner_show(bool shown)
+{
+    if (spinner == NULL) {
+        spinner_wanted = false;
+        return;
+    }
+    if (shown) {
+        lv_obj_remove_flag(spinner, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_add_flag(spinner, LV_OBJ_FLAG_HIDDEN);
+    }
+    spinner_wanted = shown;
+    spinner_update();
+}
+
+static void spinner_screen_event(lv_event_t *event)
+{
+    (void)event;
+    spinner_update();
+}
+
+/* E5b.2: a clean of the launcher screen (the runtime Safe Mode switch,
+ * main.c) deletes the spinner but keeps the screen's SCREEN_LOADED and
+ * SCREEN_UNLOADED handlers above; they must not reach the freed spinner. */
+static void spinner_deleted(lv_event_t *event)
+{
+    (void)event;
+    spinner = NULL;
+    spinner_wanted = false;
+    spinner_running = false;
+}
 
 static uint32_t elapsed_us(int64_t later, int64_t earlier)
 {
@@ -291,6 +357,301 @@ static void edge_swiped(lv_event_t *event)
     }
 }
 
+/* The view of a running application (docs/device-services.md section 12.4).
+ * The edge strips lie on the top layer, so a system gesture never reaches it;
+ * a gesture LVGL takes away (PRESS_LOST) ends with CANCEL. */
+static void surface_touched(lv_event_t *event)
+{
+    lv_event_code_t code = lv_event_get_code(event);
+    lv_indev_t *indev = lv_indev_active();
+    if (code == LV_EVENT_PRESS_LOST) {
+        roundie_elf_input4_cancel();
+        return;
+    }
+    if (indev == NULL || (code != LV_EVENT_PRESSED && code != LV_EVENT_PRESSING && code != LV_EVENT_RELEASED)) {
+        return;
+    }
+    lv_point_t point;
+    lv_indev_get_point(indev, &point);
+    roundie_elf_input4_pointer(code != LV_EVENT_RELEASED, point.x, point.y);
+}
+
+#define VIEW_STRIDE (ROUNDIE_UI_WIDTH * 2)
+
+static bool (*_Atomic view_wake_from_isr)(void); /* roundie_launcher_set_gui_wake_from_isr() */
+
+void roundie_launcher_set_gui_wake_from_isr(bool (*wake)(void))
+{
+    atomic_store(&view_wake_from_isr, wake);
+}
+
+#ifdef ESP_PLATFORM
+/* ABI 4 draw: a submitted band of whole rows is copied into the view by GDMA
+ * (PSRAM to PSRAM), so the GUI task does not run the copy itself. The frame
+ * stays the system's (hold and no FRAME_DONE) until the copy completes; the
+ * GUI then invalidates the rectangle and reports it. LVGL may redraw the view
+ * while the copy runs: that refresh can show part of the new frame, and the
+ * invalidation after it shows the whole. Other rectangles use memcpy. */
+#define VIEW_ALIGNMENT 64U  /* view buffer: a multiple of the GDMA burst and cache line */
+#define VIEW_DMA_BURST 16U  /* a row (720 B) is a multiple: PSRAM RX needs aligned bursts */
+#define VIEW_DMA_WAIT_TICKS 100U
+static const char *VIEW_TAG = "launcher";
+static async_memcpy_handle_t view_copier;
+static bool view_copier_failed;
+static bool view_copying;           /* GUI: a GDMA copy of view_frame was started */
+static atomic_bool view_copied;     /* GDMA interrupt: that copy completed */
+static roundie_elf_draw_frame_t view_frame;
+static int64_t view_copy_started;
+/* GUI time spent presenting frames (copy or GDMA start), logged per view. */
+static uint32_t view_presents;
+static uint32_t view_dma_presents;
+static uint32_t view_block_max_us;
+static uint64_t view_block_sum_us;
+static int view_checked; /* first GDMA copy of a view compared with its source: 0 not yet, 1 equal, -1 differs */
+
+static void view_block(int64_t started)
+{
+    uint32_t spent = elapsed_us(roundie_time_us(), started);
+    view_presents++;
+    view_block_sum_us += spent;
+    if (spent > view_block_max_us) {
+        view_block_max_us = spent;
+    }
+}
+
+static bool view_copy_complete(async_memcpy_handle_t copier, async_memcpy_event_t *event, void *context)
+{
+    (void)copier;
+    (void)event;
+    (void)context;
+    atomic_store(&view_copied, true);
+    bool (*wake)(void) = atomic_load(&view_wake_from_isr);
+    return wake != NULL && wake();
+}
+
+static bool view_copy_start(const roundie_elf_draw_frame_t *frame, int64_t started)
+{
+    if (frame->x != 0 || frame->width != ROUNDIE_UI_WIDTH || frame->stride != VIEW_STRIDE ||
+        atomic_load(&view_wake_from_isr) == NULL) {
+        return false;
+    }
+    size_t offset = (size_t)frame->y * VIEW_STRIDE;
+    size_t length = (size_t)frame->height * VIEW_STRIDE;
+    const uint8_t *source = frame->pixels + offset;
+    if (((uintptr_t)source % VIEW_DMA_BURST) != 0 || (length % VIEW_DMA_BURST) != 0) {
+        return false;
+    }
+    if (view_copier == NULL && !view_copier_failed) {
+        async_memcpy_config_t config = ASYNC_MEMCPY_DEFAULT_CONFIG();
+        config.backlog = 1;
+        config.dma_burst_size = VIEW_DMA_BURST;
+        esp_err_t error = esp_async_memcpy_install_gdma_ahb(&config, &view_copier);
+        if (error != ESP_OK) {
+            view_copier = NULL;
+            view_copier_failed = true;
+            ESP_LOGE(VIEW_TAG, "view copy GDMA install: %s; memcpy instead", esp_err_to_name(error));
+        }
+    }
+    if (view_copier == NULL) {
+        return false;
+    }
+    view_frame = *frame;
+    view_copy_started = started;
+    atomic_store(&view_copied, false);
+    view_copying = true;
+    esp_err_t error = esp_async_memcpy(view_copier, view_pixels + offset, (void *)source, length, view_copy_complete,
+                                       NULL);
+    if (error != ESP_OK) {
+        view_copying = false;
+        ESP_LOGE(VIEW_TAG, "view copy GDMA start: %s; memcpy instead", esp_err_to_name(error));
+        return false;
+    }
+    return true;
+}
+
+/* GUI: after view_copied; the view still exists. */
+static void view_copy_finish(void)
+{
+    view_copying = false;
+    if (view_checked == 0 && view_pixels != NULL && atomic_load(&view_copied)) {
+        /* Once per view: the copy as the CPU reads it (cache coherence check). */
+        size_t offset = (size_t)view_frame.y * VIEW_STRIDE;
+        size_t length = (size_t)view_frame.height * VIEW_STRIDE;
+        view_checked = memcmp(view_pixels + offset, view_frame.pixels + offset, length) == 0 ? 1 : -1;
+        if (view_checked < 0) {
+            ESP_LOGE(VIEW_TAG, "view copy GDMA: the view differs from the frame");
+        }
+    }
+    if (view != NULL) {
+        lv_area_t area = {view_frame.x, view_frame.y, view_frame.x + view_frame.width - 1,
+                          view_frame.y + view_frame.height - 1};
+        lv_obj_invalidate_area(view, &area);
+    }
+    roundie_elf_draw4_done(&view_frame, elapsed_us(roundie_time_us(), view_copy_started));
+}
+#endif
+
+/* The system notification of a fired deadline (section 12.11): above the
+ * application and every system control, until the user acknowledges it. */
+static lv_obj_t *alarm_panel;
+static lv_obj_t *alarm_text;
+static roundie_deadline_record_t alarm_record;
+static lv_obj_t *label(lv_obj_t *parent, int width, int x, int y);
+
+static void alarm_hide(void)
+{
+    if (alarm_panel != NULL) {
+        lv_obj_delete(alarm_panel);
+        alarm_panel = NULL;
+        alarm_text = NULL;
+    }
+}
+
+static void alarm_clicked(lv_event_t *event)
+{
+    (void)event;
+    roundie_elf_deadline4_acknowledge(&alarm_record);
+    lv_obj_add_flag(alarm_panel, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void alarm_pump(void)
+{
+    static roundie_deadline_record_t due;
+    bool fired_now = false;
+    if (!roundie_elf_deadline4_poll(&due, &fired_now)) {
+        alarm_hide();
+        return;
+    }
+    if (alarm_panel == NULL) {
+        alarm_panel = lv_obj_create(lv_layer_top());
+        if (alarm_panel == NULL) {
+            return;
+        }
+        lv_obj_remove_style_all(alarm_panel);
+        lv_obj_set_size(alarm_panel, ROUNDIE_UI_WIDTH, ROUNDIE_UI_HEIGHT);
+        lv_obj_set_style_bg_color(alarm_panel, lv_color_black(), 0);
+        lv_obj_set_style_bg_opa(alarm_panel, LV_OPA_COVER, 0);
+        lv_obj_add_flag(alarm_panel, LV_OBJ_FLAG_CLICKABLE);
+        alarm_text = label(alarm_panel, 280, 40, 110);
+        lv_obj_t *button = lv_button_create(alarm_panel);
+        if (alarm_text == NULL || button == NULL) {
+            alarm_hide();
+            return;
+        }
+        lv_obj_set_style_text_align(alarm_text, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_set_size(button, 140, 60);
+        lv_obj_align(button, LV_ALIGN_BOTTOM_MID, 0, -60);
+        lv_obj_t *caption = lv_label_create(button);
+        if (caption != NULL) {
+            lv_label_set_text(caption, "OK");
+            lv_obj_center(caption);
+        }
+        lv_obj_add_event_cb(button, alarm_clicked, LV_EVENT_CLICKED, NULL);
+    }
+    if (lv_obj_has_flag(alarm_panel, LV_OBJ_FLAG_HIDDEN) || memcmp(&alarm_record, &due, sizeof(due)) != 0 ||
+        lv_label_get_text(alarm_text)[0] == '\0' || fired_now) {
+        alarm_record = due;
+        lv_label_set_text_fmt(alarm_text, "Termin minął\n%s\n%.*s", due.package, (int)due.key_length, due.key);
+        lv_obj_remove_flag(alarm_panel, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_move_foreground(alarm_panel);
+    }
+}
+
+static void view_delete(void)
+{
+#ifdef ESP_PLATFORM
+    if (view_copying) {
+        /* GDMA writes view_pixels and reads the frame: neither goes before it ends. */
+        for (uint32_t waited = 0; waited < VIEW_DMA_WAIT_TICKS && !atomic_load(&view_copied); waited++) {
+            vTaskDelay(1);
+        }
+        if (!atomic_load(&view_copied)) {
+            ESP_LOGE(VIEW_TAG, "view copy GDMA did not complete; view buffer kept");
+            view_pixels = NULL; /* never freed under the DMA */
+        }
+        view_copy_finish();
+    }
+    if (view_presents != 0) {
+        ESP_LOGI(VIEW_TAG, "view presents=%" PRIu32 " gdma=%" PRIu32 " checked=%d gui_us_avg=%" PRIu32
+                 " gui_us_max=%" PRIu32, view_presents, view_dma_presents, view_checked,
+                 (uint32_t)(view_block_sum_us / view_presents), view_block_max_us);
+    }
+    view_checked = 0;
+    view_presents = 0;
+    view_dma_presents = 0;
+    view_block_max_us = 0;
+    view_block_sum_us = 0;
+#endif
+    if (view != NULL) {
+        lv_obj_delete(view);
+        view = NULL;
+    }
+    free(view_pixels);
+    view_pixels = NULL;
+}
+
+/* ABI 4 draw: copies the submitted rectangle into the view. The view keeps
+ * the rest, so a partial submit updates only its rectangle. */
+static void view_present(void)
+{
+#ifdef ESP_PLATFORM
+    if (view_copying) {
+        if (!atomic_load(&view_copied)) {
+            return;
+        }
+        view_copy_finish();
+    }
+#endif
+    roundie_elf_draw_frame_t frame;
+    if (!roundie_elf_draw4_take(&frame)) {
+        return;
+    }
+    int64_t started = roundie_time_us();
+    if (frame.widget != 0) {
+        /* A canvas in an ABI 4 ui CANVAS widget; dropped if that is gone. */
+        (void)roundie_ui_render_canvas(frame.instance, frame.widget, frame.pixels, frame.stride, frame.x, frame.y,
+                                       frame.width, frame.height);
+        roundie_elf_draw4_done(&frame, elapsed_us(roundie_time_us(), started));
+        return;
+    }
+    if (view == NULL) {
+#ifdef ESP_PLATFORM
+        view_pixels = heap_caps_aligned_calloc(VIEW_ALIGNMENT, ROUNDIE_UI_HEIGHT, VIEW_STRIDE,
+                                               MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+#else
+        view_pixels = calloc(ROUNDIE_UI_HEIGHT, VIEW_STRIDE);
+#endif
+        view = view_pixels != NULL ? lv_canvas_create(surface) : NULL;
+        if (view == NULL) {
+            view_delete();
+        } else {
+            lv_canvas_set_buffer(view, view_pixels, ROUNDIE_UI_WIDTH, ROUNDIE_UI_HEIGHT, LV_COLOR_FORMAT_RGB565);
+            lv_obj_set_pos(view, 0, 0);
+            lv_obj_remove_flag(view, LV_OBJ_FLAG_CLICKABLE);
+        }
+    }
+    if (view != NULL && frame.x + frame.width <= ROUNDIE_UI_WIDTH && frame.y + frame.height <= ROUNDIE_UI_HEIGHT) {
+#ifdef ESP_PLATFORM
+        if (view_copy_start(&frame, started)) {
+            view_dma_presents++;
+            view_block(started);
+            return;
+        }
+#endif
+        for (uint32_t row = 0; row < frame.height; row++) {
+            uint32_t y = (uint32_t)frame.y + row;
+            memcpy(view_pixels + y * VIEW_STRIDE + (uint32_t)frame.x * 2U,
+                   frame.pixels + y * frame.stride + (uint32_t)frame.x * 2U, (size_t)frame.width * 2U);
+        }
+        lv_area_t area = {frame.x, frame.y, frame.x + frame.width - 1, frame.y + frame.height - 1};
+        lv_obj_invalidate_area(view, &area);
+#ifdef ESP_PLATFORM
+        view_block(started);
+#endif
+    }
+    roundie_elf_draw4_done(&frame, elapsed_us(roundie_time_us(), started));
+}
+
 static void refresh_clicked(lv_event_t *event)
 {
     (void)event;
@@ -393,6 +754,15 @@ static bool create(void)
     message = label(screen, 250, 55, 64);
     list = lv_obj_create(screen);
     spinner = lv_spinner_create(screen);
+    if (spinner != NULL) {
+        lv_anim_delete(spinner, NULL); /* started when shown: spinner_update() */
+        spinner_wanted = false;
+        spinner_running = false;
+        lv_obj_add_flag(spinner, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_event_cb(screen, spinner_screen_event, LV_EVENT_SCREEN_LOADED, NULL);
+        lv_obj_add_event_cb(screen, spinner_screen_event, LV_EVENT_SCREEN_UNLOADED, NULL);
+        lv_obj_add_event_cb(spinner, spinner_deleted, LV_EVENT_DELETE, NULL);
+    }
     edge = lv_obj_create(lv_layer_top());
     bottom = lv_obj_create(lv_layer_top());
     exit_pill = lv_obj_create(lv_layer_top());
@@ -401,7 +771,8 @@ static bool create(void)
     result_value = label(screen, 250, 55, 150);
     result_detail = label(screen, 270, 45, 205);
     back_button = lv_button_create(screen);
-    if (title == NULL || message == NULL || list == NULL || edge == NULL || bottom == NULL || top == NULL || quick == NULL || exit_pill == NULL || spinner == NULL ||
+    surface = lv_obj_create(screen);
+    if (surface == NULL || title == NULL || message == NULL || list == NULL || edge == NULL || bottom == NULL || top == NULL || quick == NULL || exit_pill == NULL || spinner == NULL ||
         result_value == NULL || result_detail == NULL || back_button == NULL) {
         return false;
     }
@@ -480,6 +851,7 @@ static bool create(void)
     if (exit_text == NULL || back_text == NULL ||
         lv_obj_add_event_cb(list, list_scrolled, LV_EVENT_SCROLL, NULL) == NULL ||
         lv_obj_add_event_cb(back_button, back_clicked, LV_EVENT_CLICKED, NULL) == NULL ||
+        lv_obj_add_event_cb(surface, surface_touched, LV_EVENT_ALL, NULL) == NULL ||
         lv_obj_add_event_cb(edge, edge_swiped, LV_EVENT_ALL, (void *)(uintptr_t)SWIPE_LEFT_EDGE) == NULL ||
         lv_obj_add_event_cb(bottom, edge_swiped, LV_EVENT_ALL, (void *)(uintptr_t)SWIPE_BOTTOM_EDGE) == NULL ||
         lv_obj_add_event_cb(top, edge_swiped, LV_EVENT_ALL, (void *)(uintptr_t)SWIPE_TOP_EDGE) == NULL ||
@@ -492,6 +864,13 @@ static bool create(void)
     lv_label_set_text(back_text, "Wstecz");
     lv_obj_center(back_text);
     lv_obj_add_flag(back_button, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_remove_style_all(surface);
+    lv_obj_set_pos(surface, 0, 0);
+    lv_obj_set_size(surface, ROUNDIE_UI_WIDTH, ROUNDIE_UI_HEIGHT);
+    lv_obj_remove_flag(surface, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(surface, LV_OBJ_FLAG_GESTURE_BUBBLE);
+    lv_obj_add_flag(surface, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(surface, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(result_value, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(result_detail, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(edge, LV_OBJ_FLAG_HIDDEN);
@@ -560,8 +939,22 @@ static uint32_t count_objects(lv_obj_t *object)
     return count;
 }
 
+int64_t roundie_launcher_gui_deadline(void)
+{
+    if (gui_task == ROUNDIE_THREAD_NONE || roundie_thread_self() != gui_task || disabled) {
+        return INT64_MAX;
+    }
+    if (quick_actions == NULL || quick == NULL || lv_obj_has_flag(quick, LV_OBJ_FLAG_HIDDEN)) {
+        return INT64_MAX;
+    }
+    return quick_battery_read_us + QUICK_BATTERY_PERIOD_US;
+}
+
 void roundie_launcher_gui_pump(bool safe)
 {
+    if (!safe) {
+        alarm_pump();
+    }
     if (gui_task == ROUNDIE_THREAD_NONE || roundie_thread_self() != gui_task) {
         return;
     }
@@ -609,6 +1002,8 @@ void roundie_launcher_gui_pump(bool safe)
             lv_obj_delete(screen);
             screen = NULL;
         }
+        spinner_wanted = false;
+        spinner_running = false;
         creation_failed = true;
         failed_revision = model.revision;
         roundie_launcher_gui_failed();
@@ -688,7 +1083,7 @@ void roundie_launcher_gui_pump(bool safe)
             lv_obj_add_flag(message, LV_OBJ_FLAG_HIDDEN);
             lv_obj_set_pos(retry, SCREEN_RADIUS - 70, LIST_FIRST_ROW + (int32_t)model.count * ROW_STEP + 6);
             lv_obj_remove_flag(list, LV_OBJ_FLAG_HIDDEN);
-            lv_obj_add_flag(spinner, LV_OBJ_FLAG_HIDDEN);
+            spinner_show(false);
             if (painted_list_revision != model.revision) {
                 painted_list_revision = model.revision;
                 lv_obj_scroll_to_y(list, 0, LV_ANIM_OFF);
@@ -700,9 +1095,9 @@ void roundie_launcher_gui_pump(bool safe)
             lv_obj_remove_flag(message, LV_OBJ_FLAG_HIDDEN);
             lv_obj_add_flag(list, LV_OBJ_FLAG_HIDDEN);
             if (result) {
-                lv_obj_add_flag(spinner, LV_OBJ_FLAG_HIDDEN);
+                spinner_show(false);
             } else {
-                lv_obj_remove_flag(spinner, LV_OBJ_FLAG_HIDDEN);
+                spinner_show(true);
             }
         }
         swipe_armed = false;
@@ -739,6 +1134,14 @@ void roundie_launcher_gui_pump(bool safe)
             lv_obj_remove_flag(edge, LV_OBJ_FLAG_HIDDEN);
             lv_label_set_text(pill_text, LV_SYMBOL_HOME " Zegarek");
         }
+        bool viewing = model.state == ROUNDIE_NAV_ACTIVE && model.generation != 0 && !model.home_active;
+        if (!viewing && !lv_obj_has_flag(surface, LV_OBJ_FLAG_HIDDEN)) {
+            roundie_elf_input4_cancel();
+            lv_obj_add_flag(surface, LV_OBJ_FLAG_HIDDEN);
+            view_delete();
+        } else if (viewing) {
+            lv_obj_remove_flag(surface, LV_OBJ_FLAG_HIDDEN);
+        }
         if ((!running || idle) && !face) {
             lv_screen_load(screen);
         }
@@ -756,6 +1159,9 @@ void roundie_launcher_gui_pump(bool safe)
         int64_t applied_at = roundie_time_us();
         roundie_launcher_painted(model.state, model.request, model.generation, applied_at,
             elapsed_us(applied_at, model.changed_us));
+    }
+    if (surface != NULL && !lv_obj_has_flag(surface, LV_OBJ_FLAG_HIDDEN)) {
+        view_present();
     }
     /* After the paint: on entering Home it loads the face screen; on leaving
      * it the launcher screen is already loaded and the face is hidden. */

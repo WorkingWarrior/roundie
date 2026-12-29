@@ -57,12 +57,22 @@ typedef struct {
     int64_t last_sleep_us;
     int64_t slept_total_us;   /* completed light sleeps, since boot */
     uint32_t timer_wakes;     /* completed sleeps woken by the timer alone */
+    uint32_t deadline_wakes;  /* of those, the timer set for a deadline or alarm */
+    int64_t last_deadline_wake_us; /* esp_timer time of the last, 0: none */
+    uint32_t deadline_alert_ms;    /* from that wake to its notification, 0: none yet */
+    int32_t clock_correction_ms;   /* last step of the system time after a sleep */
     uint32_t other_wakes;     /* completed sleeps woken by anything else */
     int64_t awake_total_us;   /* awake gaps between consecutive sleeps */
     uint32_t awake_gaps;
     int64_t last_wake_us;     /* 0 before the first completed sleep */
     roundie_pm_t pm;                     /* M8-B state model and its diagnostics */
     roundie_power_inhibitors_t inhibitors;
+    /* Set once by the worker's owner: wakes the worker after a request (E5b).
+     * Read under lock, called after unlock; NULL until set. */
+    void (*worker_wake)(void);
+    /* The same for the GUI task: after the worker changed what the GUI acts on
+     * (phase, screen request, message, battery alert). */
+    void (*gui_wake)(void);
 } roundie_power_shared_t;
 
 extern roundie_power_shared_t roundie_power_shared;

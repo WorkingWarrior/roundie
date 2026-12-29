@@ -1,5 +1,9 @@
 # Milestone 3C — system-owned application UI
 
+**Removed 2026-12-29:** the ABI 3 table went away; the widget bridge described here
+stays and serves the ABI 4 `ui` service (types in `roundie_ui_widgets.h`). The rest of this file is kept as the record
+of what was built and measured.
+
 **Stage 5, 2026-11-03:** the [Round UI extension](round-ui.md) adds round widgets,
 value events and shadow reads behind `REP3_CAP_ROUND_UI`. The table, version-1
 requests and limits below are unchanged, except that a copied command is now

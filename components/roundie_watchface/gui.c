@@ -599,6 +599,20 @@ void roundie_watchface_gui_pump(bool home)
     sync_report();
 }
 
+int64_t roundie_watchface_gui_deadline(int64_t now_us)
+{
+    if (platform == NULL || abandoned || screen == NULL) {
+        return INT64_MAX;
+    }
+    if (resume_due || (home_shown && !host.parked && pending_due)) {
+        return now_us;
+    }
+    if (home_shown && !host.parked && visible && roundie_face_host_active(&host)) {
+        return next_check;
+    }
+    return INT64_MAX;
+}
+
 void roundie_watchface_gui_park(void)
 {
     if (platform == NULL || abandoned || roundie_thread_self() != gui_task) {

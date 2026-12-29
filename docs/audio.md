@@ -1,5 +1,9 @@
 # Audio output — plan and results
 
+**Removed 2026-12-29:** the `rep_audio_v1` application API went away with ABI 3. ABI 4
+applications use the audio services ([device-services.md](device-services.md)). The rest of this file is kept as the record
+of what was built and measured.
+
 **Status, 2026-11-04: A0–A3 implemented with host, target and device results
 recorded below; A4 and the remaining sound-quality, sample-rate and sleep
 checks are PENDING.** The user chose the speaker only
@@ -7,6 +11,13 @@ checks are PENDING.** The user chose the speaker only
 (`rep_audio_v1`). Audio is named in the specification only as a system worker
 (§5.2) and in the hardware list (§3); this page is the design record. Labels
 follow AGENTS.md: **fact**, **proposal**, **assumption**, **experiment**.
+
+**Update, 2026-12-10:** microphone input now exists on the 1.85B (capture
+engine `components/roundie_audio/capture.c`, ABI 4 service `audio_in`). Its
+design record, measurements and pending items are in
+[device-services.md §12.7–12.8](device-services.md); the RA1 diagnostic
+commands `MIC`, `MICRESULT`, `MICW` and `MICDUMP` (`tools/roundie_audio.py
+mic`, `micresult`) record through the capture path for bring-up.
 
 ## Hardware facts (Rev1.1 schematic, hash `d4333dcc…9b6d`, drawing only)
 

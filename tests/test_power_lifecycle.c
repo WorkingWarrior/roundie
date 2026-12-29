@@ -179,6 +179,7 @@ static void inhibitors(void)
 {
     roundie_power_inhibitors_t table;
     roundie_power_inhibit_init(&table);
+    assert(roundie_power_inhibit_next_expiry(&table) == INT64_MAX);
     roundie_power_inhibit_handle_t handle = 0;
     assert(roundie_power_inhibit_acquire(&table, ROUNDIE_POWER_OWNER_NONE, ROUNDIE_POWER_INHIBIT_CPU_AWAKE, 0,
                                          MS, &handle) == ROUNDIE_POWER_INHIBIT_INVALID && handle == 0U);
@@ -205,9 +206,12 @@ static void inhibitors(void)
     assert(roundie_power_inhibit_held(&table, &owners) == 2U);
     assert(owners == ((1U << ROUNDIE_POWER_OWNER_OTA) | (1U << ROUNDIE_POWER_OWNER_GUI)));
 
-    /* Timeout: the display inhibitor leaked and expires; OTA stays. */
+    /* Timeout: the display inhibitor leaked and expires; OTA stays. The GUI
+     * sleeps until the earliest deadline (E5b.1). */
+    assert(roundie_power_inhibit_next_expiry(&table) == 60 * MS);
     assert(roundie_power_inhibit_expire(&table, 59 * MS) == 0U);
     assert(roundie_power_inhibit_expire(&table, 60 * MS) == 1U);
+    assert(roundie_power_inhibit_next_expiry(&table) == 1010 * MS);
     assert(table.expired == 1U && roundie_power_inhibit_active(&table) == ROUNDIE_POWER_INHIBIT_CPU_AWAKE);
     /* Its handle is stale now and cannot release a later holder of the slot. */
     roundie_power_inhibit_handle_t reused = 0;

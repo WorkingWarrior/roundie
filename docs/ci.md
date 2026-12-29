@@ -246,8 +246,10 @@ contains:
   a file with capabilities. KWin then runs without real-time scheduling,
   which a headless test does not need;
 - gdb, Node.js and npm;
-- the Xtensa toolchain and the four ESP-IDF directories the host tests read,
-  copied from the pinned IDF image. This is not a working IDF.
+- pyserial (the serial hub test) and `lib32-glibc` from multilib (the i386
+  target of the ABI layout check);
+- the Xtensa and RISC-V toolchains and the four ESP-IDF directories the host
+  tests read, copied from the pinned IDF image. This is not a working IDF.
 
 **Isolation**: `tools/ci/container.sh` runs every test command:
 

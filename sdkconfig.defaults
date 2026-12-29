@@ -5,12 +5,26 @@ CONFIG_PARTITION_TABLE_SINGLE_APP=y
 CONFIG_PARTITION_TABLE_OFFSET=0x8000
 # app_main owns the small LVGL loop and its rendering call stack.
 CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
+# Both IPC tasks (ipc0, ipc1): default 1280 left 428 B free in the 20.6 h
+# soak of 2026-12-16, below the 512 B stack criterion; +256 B per the user's
+# decision of 2026-12-17 (docs/progress.md).
+CONFIG_ESP_IPC_TASK_STACK_SIZE=1536
+# LVGL's built-in pool, internal RAM (.bss). Measured peak 34,092 B (TLSF
+# max_used, docs/internal-heap-audit.md section 8); 48 KiB keeps 25 % above
+# it after the TLSF overhead and returns 16 KiB to the internal heap (P1,
+# M9 64 KiB minimum). The PSRAM pool failed the Flash-write GUI test.
+# tests/test_lvgl_pool.py checks the margin.
+CONFIG_LV_MEM_SIZE_KILOBYTES=48
 # Subscribe the GUI/main task in code. Panic/reboot if it cannot progress
 # through a blocking panel-I/O call or the LVGL loop for 10 seconds.
 CONFIG_ESP_TASK_WDT_EN=y
 CONFIG_ESP_TASK_WDT_INIT=y
 CONFIG_ESP_TASK_WDT_PANIC=y
 CONFIG_ESP_TASK_WDT_TIMEOUT_S=10
+# Panic handler in IRAM (E5b.2/P0): an executor overflow into the unmapped
+# guard page raises a cache error; with the handler in Flash IDF takes a
+# nested exception and the guard-page attribution is lost (device test).
+CONFIG_ESP_PANIC_HANDLER_IRAM=y
 # Explicitly enabled development interface; disable before production.
 CONFIG_ESP_CONSOLE_SECONDARY_USB_SERIAL_JTAG=y
 CONFIG_ROUNDIE_DEV_TIME_SYNC=y

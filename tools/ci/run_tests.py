@@ -40,10 +40,6 @@ TESTS = ROOT / "tests"
 DESKTOP = "test_desktop.DesktopRunTests."
 
 VIRTUAL_TIME = [
-    "test_events_lifecycle_in_virtual_time",
-    "test_ui_bridge_input_in_virtual_time",
-    "test_round_widgets_in_virtual_time",
-    "test_stopwatch_timing_in_virtual_time",
     "test_watch_follows_the_emulated_rtc",
     "test_sound_in_virtual_time",
     "test_storage_survives_close_and_restart",
@@ -67,6 +63,8 @@ NATIVE = {
     "test_native_cycles_release_everything": "real",
     "test_native_apps_are_opt_in": "real",
     "test_incompatible_and_interposing_packages_are_rejected": "real",
+    "test_rep4_diagnostics_pass_and_reclaim": "real",
+    "test_rep4_diagnostics_clear_files_left_by_a_stopped_run": "real",
     "test_application_fault_is_named_and_the_next_session_starts_on_the_list": "virtual",
     "test_gdb_breaks_in_application_source": "real",
 }
@@ -97,10 +95,6 @@ GRAPHICS = [
 # plus the lab's storage and audio faults and the model's own TSan test.
 TSAN = [
     "test_launcher_flow_on_both_panels",
-    "test_events_lifecycle_in_virtual_time",
-    "test_ui_bridge_input_in_virtual_time",
-    "test_round_widgets_in_virtual_time",
-    "test_stopwatch_timing_in_virtual_time",
     "test_watch_follows_the_emulated_rtc",
     "test_sound_in_virtual_time",
     "test_sound_closed_while_playing_releases_the_stream",
@@ -110,13 +104,13 @@ TSAN = [
 ]
 
 HOST_MODULES = [
-    "test_app_ui", "test_board_1_75c", "test_bq27220", "test_boot_guard", "test_boot_history", "test_ci_gate", "test_display_completion", "test_elf",
-    "test_endurance",
-    "test_lcd_clock", "test_packages", "test_power", "test_rep_deployment", "test_roundie_budget", "test_roundie_clock", "test_roundie_crash",
+    "test_abi4_layout", "test_abi4_loader", "test_rep4_new", "test_rep4_units", "test_app_ui", "test_board_1_75c", "test_bq27220", "test_boot_guard", "test_boot_history", "test_ci_gate", "test_dispatch_gate", "test_display_completion", "test_elf",
+    "test_endurance", "test_hw_lock",
+    "test_lcd_clock", "test_lvgl_pool", "test_packages", "test_power", "test_rep_deployment", "test_roundie_budget", "test_roundie_clock", "test_roundie_crash",
     "test_roundie_display", "test_roundie_elf", "test_roundie_gauge", "test_roundie_launcher", "test_roundie_ota",
-    "test_roundie_safe", "test_roundie_time", "test_e0_board", "test_run_e0", "test_run_e0_followup",
-    "test_run_e0_stall", "test_run_m8", "test_stack_overflow_model", "test_storage_layout",
-    "test_storage_mode", "test_tone", "test_watchface",
+    "test_roundie_safe", "test_serial_hub", "test_roundie_time", "test_e0_board", "test_run_e0", "test_run_e0_followup",
+    "test_run_e0_stall", "test_run_m8", "test_run_rep4_diag", "test_stack_overflow_model", "test_storage_layout",
+    "test_storage_io", "test_storage_mode", "test_tone", "test_watchface",
 ]
 
 # name: (title, [(pattern, timing)], environment, primary)

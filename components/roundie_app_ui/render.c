@@ -1,5 +1,6 @@
 #include "ui_private.h"
 #include <string.h>
+#include "esp_heap_caps.h"
 #include "lvgl.h"
 #include "roundie_fonts.h"
 
@@ -15,6 +16,9 @@ static struct {
     lv_obj_t *button_labels[2];
     lv_obj_t *needles[3];       /* CLOCK_HANDS: hour, minute, second */
     lv_obj_t *ring;             /* CLOCK_HANDS with SECOND_RING: the arc */
+    uint8_t *pixels;            /* CANVAS: RGB565 rows of width * 2 bytes (PSRAM) */
+    uint32_t width;             /* CANVAS */
+    uint32_t height;
     char text[REP_UI_TEXT_CAPACITY]; /* DIALOG: fields split by NUL */
 } objects[REP_UI_WIDGET_LIMIT];
 
@@ -414,6 +418,24 @@ static bool create_round(unsigned index, const rep_ui_widget_v2_t *widget)
             return false;
         }
         object = objects[index].object;
+    } else if (base->type == ROUNDIE_UI_CANVAS) {
+        /* Black until the first frame; freed with the view (render_destroy). */
+        size_t bytes = (size_t)base->width * (size_t)base->height * 2U;
+        objects[index].pixels = heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (objects[index].pixels == NULL) {
+            return false;
+        }
+        memset(objects[index].pixels, 0, bytes);
+        objects[index].width = (uint32_t)base->width;
+        objects[index].height = (uint32_t)base->height;
+        object = lv_canvas_create(root);
+        objects[index].object = object;
+        if (object == NULL) {
+            return false;
+        }
+        lv_canvas_set_buffer(object, objects[index].pixels, base->width, base->height, LV_COLOR_FORMAT_RGB565);
+        lv_obj_set_pos(object, base->x, base->y);
+        lv_obj_remove_flag(object, LV_OBJ_FLAG_CLICKABLE);
     } else {
         /* DIALOG: an opaque full-panel backdrop absorbs touches below it. */
         object = lv_obj_create(root);
@@ -503,6 +525,32 @@ bool roundie_ui_render_show(bool visible)
     return true;
 }
 
+bool roundie_ui_render_canvas(uint32_t generation, uint32_t widget, const uint8_t *pixels, uint32_t stride,
+                              int32_t x, int32_t y, uint32_t width, uint32_t height)
+{
+    for (unsigned i = 0; i < REP_UI_WIDGET_LIMIT; i++) {
+        if (objects[i].handle != widget || objects[i].generation != generation ||
+            objects[i].type != ROUNDIE_UI_CANVAS || objects[i].object == NULL || objects[i].pixels == NULL) {
+            continue;
+        }
+        if (x < 0 || y < 0 || (uint32_t)x > objects[i].width || (uint32_t)y > objects[i].height ||
+            width == 0 || height == 0 || width > objects[i].width - (uint32_t)x ||
+            height > objects[i].height - (uint32_t)y) {
+            return false;
+        }
+        uint32_t row_bytes = objects[i].width * 2U;
+        for (uint32_t row = 0; row < height; row++) {
+            uint32_t line = (uint32_t)y + row;
+            memcpy(objects[i].pixels + line * row_bytes + (uint32_t)x * 2U,
+                   pixels + line * stride + (uint32_t)x * 2U, (size_t)width * 2U);
+        }
+        lv_area_t area = {x, y, x + (int32_t)width - 1, y + (int32_t)height - 1};
+        lv_obj_invalidate_area(objects[i].object, &area);
+        return true;
+    }
+    return false;
+}
+
 void roundie_ui_render_destroy(void)
 {
     roundie_ui_render_show(false);
@@ -510,6 +558,10 @@ void roundie_ui_render_destroy(void)
         lv_obj_delete(root);
     }
     root = NULL;
+    /* After the canvases' objects: LVGL no longer refers to their pixels. */
+    for (unsigned i = 0; i < REP_UI_WIDGET_LIMIT; i++) {
+        heap_caps_free(objects[i].pixels);
+    }
     system_screen = NULL;
     memset(objects, 0, sizeof(objects));
     retained_bytes = 0;

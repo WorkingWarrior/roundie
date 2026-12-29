@@ -108,6 +108,18 @@ uint32_t roundie_power_inhibit_expire(roundie_power_inhibitors_t *table, int64_t
     return count;
 }
 
+int64_t roundie_power_inhibit_next_expiry(const roundie_power_inhibitors_t *table)
+{
+    int64_t earliest = INT64_MAX;
+    for (uint32_t index = 0; index < ROUNDIE_POWER_INHIBIT_SLOTS; index++) {
+        const roundie_power_inhibit_slot_t *slot = &table->slots[index];
+        if (slot->held && slot->deadline_us < earliest) {
+            earliest = slot->deadline_us;
+        }
+    }
+    return earliest;
+}
+
 uint32_t roundie_power_inhibit_active(const roundie_power_inhibitors_t *table)
 {
     uint32_t kinds = 0;

@@ -17,6 +17,7 @@
 #include "storage_bench.h"
 #include "memory_probe.h"
 #include "stall_probe.h"
+#include "psa/crypto.h"
 
 static esp_err_t transfer_command(const roundie_ota_command_t *command)
 {
@@ -66,6 +67,54 @@ static bool navigation_number(const char **text, uint32_t *value)
     }
     *value = number;
     *text = cursor;
+    return true;
+}
+
+/* "DATAHASH <id>" (P1 fix 4): length and SHA-256 of an installed package's
+ * app data blob, as roundie_packages_data_read() returns it (the payload, not
+ * the RPD1 file). Lets a device test compare state across a relaunch instead of
+ * judging the screen. Read only; runs on io_worker like every RP1 line. */
+static bool data_hash_command(const char *operation, const char *reply_id, esp_err_t parsed)
+{
+    if (strncmp(operation, "DATAHASH ", 9) != 0) {
+        return false;
+    }
+    const char *id = operation + 9;
+    static uint8_t blob[ROUNDIE_PACKAGES_DATA_CAPACITY];
+    size_t length = 0;
+    uint8_t digest[32] = {0};
+    size_t digest_length = 0;
+    roundie_package_record_t record;
+    esp_err_t error = parsed;
+    if (error == ESP_OK) {
+        error = roundie_packages_scan();
+    }
+    if (error == ESP_OK) {
+        error = roundie_packages_find(id, &record);
+    }
+    if (error == ESP_OK) {
+        error = roundie_packages_data_read(id, blob, sizeof(blob), &length);
+    }
+    if (error == ESP_OK &&
+        (psa_hash_compute(PSA_ALG_SHA_256, blob, length, digest, sizeof(digest), &digest_length) != PSA_SUCCESS ||
+         digest_length != sizeof(digest))) {
+        error = ESP_FAIL;
+    }
+    if (error != ESP_OK) {
+        length = 0;
+        memset(digest, 0, sizeof(digest));
+    }
+    char hex[65];
+    for (size_t i = 0; i < sizeof(digest); i++) {
+        snprintf(hex + 2 * i, 3, "%02x", digest[i]);
+    }
+    char response[192];
+    int count = snprintf(response, sizeof(response),
+        "\n!RP1 %s %d {\"format\":1,\"datahash\":%zu,\"sha256\":\"%s\"}\n",
+        reply_id, (int)error, length, hex);
+    if (count > 0 && (size_t)count < sizeof(response)) {
+        usb_serial_jtag_write_bytes(response, (size_t)count, pdMS_TO_TICKS(100));
+    }
     return true;
 }
 
@@ -167,20 +216,24 @@ void roundie_package_command(char *line, bool discard)
         if (roundie_race_probe_command(operation, command.id, parsed)) {
             return;
         }
+        if (data_hash_command(operation, command.id, parsed)) {
+            return;
+        }
     }
     bool list = strcmp(operation, "LIST") == 0;
     bool info = strncmp(operation, "INFO ", 5) == 0;
     bool launch = strncmp(operation, "LAUNCH ", 7) == 0;
     bool remove = strncmp(operation, "REMOVE ", 7) == 0;
+    bool unblock = strncmp(operation, "UNBLOCK ", 8) == 0;
     esp_err_t error;
     roundie_package_record_t record = {0};
-    if (list || info || launch || remove) {
+    if (list || info || launch || remove || unblock) {
         char frame[21];
         memcpy(frame, line, 14);
         memcpy(frame + 14, "STATUS", 7);
         error = roundie_transfer_parse(frame, discard, "!RP1 ", "INSTALL", &command);
         if (error == ESP_OK) {
-            const char *id = operation + (info ? 5 : 7);
+            const char *id = operation + (info ? 5 : (unblock ? 8 : 7));
             if (list || info) {
                 error = roundie_packages_scan();
                 if (error == ESP_OK && info) {
@@ -188,6 +241,8 @@ void roundie_package_command(char *line, bool discard)
                 }
             } else if (launch) {
                 error = roundie_packages_launch(id);
+            } else if (unblock) {
+                error = roundie_packages_release(id);
             } else {
                 error = roundie_packages_remove(id);
             }
@@ -223,6 +278,7 @@ void roundie_package_command(char *line, bool discard)
         status.upload_us, status.validation_us, status.commit_us, status.enumeration_us,
         status.lookup_us, status.launch_us, status.removal_us, status.error);
     unsigned records = error == ESP_OK ? (list ? status.count : (info ? 1 : 0)) : 0;
+    unsigned blocked = 0; /* bit i: apps[i]'s image is blocked after a fault */
     for (unsigned i = 0; i < records; i++) {
         if (list) {
             roundie_packages_get(i, &record);
@@ -234,6 +290,9 @@ void roundie_package_command(char *line, bool discard)
             "%s[\"%s\",\"%u.%u.%u\",%u,%u]", i == 0 ? "" : ",", record.metadata.id,
             record.metadata.version[0], record.metadata.version[1], record.metadata.version[2],
             record.metadata.abi, (unsigned)record.health);
+        if (roundie_packages_record_blocked(&record)) {
+            blocked |= 1U << i;
+        }
         if (added < 0) {
             return;
         }
@@ -249,7 +308,7 @@ void roundie_package_command(char *line, bool discard)
         return;
     }
     int added = snprintf(response + count, sizeof(response) - (size_t)count,
-        "],\"name\":\"%s\",\"sha256\":\"%s\",\"elf_size\":%" PRIu32 "}\n", name, digest,
+        "],\"blocked\":%u,\"name\":\"%s\",\"sha256\":\"%s\",\"elf_size\":%" PRIu32 "}\n", blocked, name, digest,
         info && error == ESP_OK ? record.metadata.elf_size : 0);
     if (added > 0 && (size_t)(count + added) < sizeof(response)) {
         usb_serial_jtag_write_bytes(response, (size_t)(count + added), pdMS_TO_TICKS(100));

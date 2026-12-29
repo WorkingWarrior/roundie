@@ -9,6 +9,10 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "psa/crypto.h"
+#include "roundie_bounded_io.h"
+#include "roundie_elf.h"
+#include "roundie_elf_draw.h"
+#include "roundie_elf_deadline.h"
 
 #ifndef PACKAGES_DIRECTORY
 #define PACKAGES_DIRECTORY "/storage/packages"
@@ -50,34 +54,20 @@ static bool path_for(char out[PATH_SIZE], const char *id, const char *name)
     return length > 0 && (size_t)length < PATH_SIZE;
 }
 
-static bool read_exact(int file, void *out, size_t size)
-{
-    uint8_t *bytes = out;
-    while (size > 0) {
-        ssize_t count = read(file, bytes, size);
-        if (count <= 0) {
-            return false;
-        }
-        size -= (size_t)count;
-        bytes += count;
-    }
-    return true;
-}
-
 static bool read_selection(const char *id, uint8_t selection[SELECTION_SIZE])
 {
     char path[PATH_SIZE];
     if (!path_for(path, id, "active")) {
         return false;
     }
-    int file = open(path, O_RDONLY);
+    int file = roundie_io_open(path, O_RDONLY, 0);
     if (file < 0) {
         return false;
     }
     struct stat info;
-    bool valid = fstat(file, &info) == 0 && S_ISREG(info.st_mode) &&
-        info.st_size == SELECTION_SIZE && read_exact(file, selection, SELECTION_SIZE);
-    int closed = close(file);
+    bool valid = roundie_io_fstat(file, &info) == 0 && S_ISREG(info.st_mode) &&
+        info.st_size == SELECTION_SIZE && roundie_io_read_exact(file, selection, SELECTION_SIZE);
+    int closed = roundie_io_close(file);
     return valid && closed == 0 && memcmp(selection, "RPA1", 4) == 0 &&
         selection[4] <= 1 && selection[5] == 0 && selection[6] == 0 && selection[7] == 0;
 }
@@ -87,14 +77,14 @@ static bool read_selection(const char *id, uint8_t selection[SELECTION_SIZE])
 static bool inspect_file(const char *path, const uint8_t digest[32],
                          roundie_package_metadata_t *metadata)
 {
-    int file = open(path, O_RDONLY);
+    int file = roundie_io_open(path, O_RDONLY, 0);
     if (file < 0) {
         return false;
     }
     uint8_t prefix[ROUNDIE_PACKAGE_PREFIX];
     struct stat info;
-    bool valid = fstat(file, &info) == 0 && S_ISREG(info.st_mode) && info.st_size >= 0 &&
-        info.st_size <= ROUNDIE_PACKAGE_MAX && read_exact(file, prefix, sizeof(prefix)) &&
+    bool valid = roundie_io_fstat(file, &info) == 0 && S_ISREG(info.st_mode) && info.st_size >= 0 &&
+        info.st_size <= ROUNDIE_PACKAGE_MAX && roundie_io_read_exact(file, prefix, sizeof(prefix)) &&
         roundie_package_decode(prefix, sizeof(prefix), (size_t)info.st_size, metadata, status.error);
     psa_hash_operation_t hash = psa_hash_operation_init();
     if (valid) {
@@ -105,7 +95,7 @@ static bool inspect_file(const char *path, const uint8_t digest[32],
     size_t remaining = valid ? (size_t)info.st_size - sizeof(prefix) : 0;
     while (valid && remaining > 0) {
         size_t size = remaining > sizeof(block) ? sizeof(block) : remaining;
-        valid = read_exact(file, block, size) && psa_hash_update(&hash, block, size) == PSA_SUCCESS;
+        valid = roundie_io_read_exact(file, block, size) && psa_hash_update(&hash, block, size) == PSA_SUCCESS;
         remaining -= size;
     }
     uint8_t actual[32];
@@ -115,12 +105,65 @@ static bool inspect_file(const char *path, const uint8_t digest[32],
             length == 32 && memcmp(actual, digest, 32) == 0;
     }
     psa_hash_abort(&hash);
-    int closed = close(file);
+    int closed = roundie_io_close(file);
     return valid && closed == 0;
+}
+
+/* RPK2: whether this firmware provides what the .rep.abi copy requires
+ * (section 3.5). The registry reports a package it would refuse to launch as
+ * INCOMPATIBLE, as for an unsupported ABI or target. */
+static bool requirements_supported(const char *path, const roundie_package_metadata_t *metadata)
+{
+    if (metadata->format != 2) {
+        return true;
+    }
+    if (metadata->requirements_size > ROUNDIE_PACKAGE_REQUIREMENTS_MAX) {
+        return false;
+    }
+    int file = roundie_io_open(path, O_RDONLY, 0);
+    if (file < 0) {
+        return false;
+    }
+    static uint8_t requirements[ROUNDIE_PACKAGE_REQUIREMENTS_MAX];
+    bool read = roundie_io_lseek(file, ROUNDIE_PACKAGE_PREFIX, SEEK_SET) == ROUNDIE_PACKAGE_PREFIX &&
+        roundie_io_read_exact(file, requirements, metadata->requirements_size);
+    int closed = roundie_io_close(file);
+    if (!read || closed != 0) {
+        return false;
+    }
+    char error[ROUNDIE_ELF_ERROR_SIZE];
+    return roundie_elf_manifest_supported(requirements, metadata->requirements_size, error);
 }
 
 /* Validation returns a separately owned ELF buffer. It never retains package
  * bytes or passes a pointer into an envelope to the executor. */
+/* RPK2 resources: the section header and every table entry are well formed
+ * (each resource's digest and pixels are checked when it is loaded). */
+static bool resources_valid(const char *path, const roundie_package_metadata_t *metadata)
+{
+    if (metadata->resources_size == 0) {
+        return true;
+    }
+    int file = roundie_io_open(path, O_RDONLY, 0);
+    if (file < 0) {
+        return false;
+    }
+    uint8_t header[ROUNDIE_RESOURCES_HEADER];
+    uint8_t entry[ROUNDIE_RESOURCE_ENTRY];
+    uint16_t count = 0;
+    bool valid = roundie_io_lseek(file, (off_t)metadata->resources_offset, SEEK_SET) ==
+            (off_t)metadata->resources_offset &&
+        roundie_io_read_exact(file, header, sizeof(header)) &&
+        roundie_resources_header(header, metadata->resources_size, &count);
+    for (uint16_t i = 0; valid && i < count; i++) {
+        roundie_resource_entry_t decoded;
+        valid = roundie_io_read_exact(file, entry, sizeof(entry)) &&
+            roundie_resources_entry(entry, metadata->resources_size, count, &decoded);
+    }
+    int closed = roundie_io_close(file);
+    return valid && closed == 0;
+}
+
 static uint8_t *validate_file(const char *path, const uint8_t digest[32],
                               roundie_package_metadata_t *metadata)
 {
@@ -131,18 +174,23 @@ static uint8_t *validate_file(const char *path, const uint8_t digest[32],
         goto done;
     }
     if (!roundie_package_compatible(metadata)) {
-        failed(ESP_ERR_NOT_SUPPORTED, "package-incompatible");
+        failed(ESP_ERR_NOT_SUPPORTED, roundie_package_refusal(metadata));
         goto done;
     }
-    int file = open(path, O_RDONLY);
+    int file = roundie_io_open(path, O_RDONLY, 0);
     if (file < 0) {
         failed(ESP_FAIL, "package-open");
         goto done;
     }
     elf = roundie_packages_allocate(metadata->elf_size);
-    bool valid = elf != NULL && lseek(file, ROUNDIE_PACKAGE_PREFIX, SEEK_SET) == ROUNDIE_PACKAGE_PREFIX &&
-        read_exact(file, elf, metadata->elf_size);
-    int closed = close(file);
+    /* RPK2: the .rep.abi copy sits between the manifest and the ELF. Only
+     * this task validates packages, so one static buffer is enough. */
+    static uint8_t requirements[ROUNDIE_PACKAGE_REQUIREMENTS_MAX];
+    bool valid = elf != NULL && roundie_io_lseek(file, ROUNDIE_PACKAGE_PREFIX, SEEK_SET) == ROUNDIE_PACKAGE_PREFIX &&
+        (metadata->requirements_size == 0 ||
+         roundie_io_read_exact(file, requirements, metadata->requirements_size)) &&
+        roundie_io_read_exact(file, elf, metadata->elf_size);
+    int closed = roundie_io_close(file);
     uint8_t actual[32];
     size_t length = 0;
     roundie_elf_info_t info;
@@ -157,6 +205,16 @@ static uint8_t *validate_file(const char *path, const uint8_t digest[32],
         valid = false;
     } else if (info.abi_version != metadata->abi) {
         failed(ESP_ERR_INVALID_ARG, "package-ELF-ABI");
+        valid = false;
+    } else if (!roundie_package_requirements_match(metadata, requirements, elf, &info)) {
+        failed(ESP_ERR_INVALID_ARG, "package-requirements");
+        valid = false;
+    } else if (metadata->format == 2 &&
+               !roundie_elf_manifest_supported(requirements, metadata->requirements_size, status.error)) {
+        /* Section 3.5: refused at installation and at every launch alike. */
+        valid = false;
+    } else if (!resources_valid(path, metadata)) {
+        failed(ESP_ERR_INVALID_ARG, "package-resources");
         valid = false;
     }
     if (!valid) {
@@ -180,9 +238,9 @@ void roundie_packages_status(roundie_packages_status_t *out)
 
 static esp_err_t cancel(void)
 {
-    int closed = transfer >= 0 ? close(transfer) : 0;
+    int closed = transfer >= 0 ? roundie_io_close(transfer) : 0;
     transfer = -1;
-    int removed = unlink(TRANSFER);
+    int removed = roundie_io_unlink(TRANSFER);
     bool okay = closed == 0 && (removed == 0 || errno == ENOENT);
     status.phase = ROUNDIE_PACKAGES_IDLE;
     status.session = 0;
@@ -212,14 +270,14 @@ esp_err_t roundie_packages_begin(uint32_t session, size_t size, const uint8_t di
     if (!roundie_packages_capacity(&free_bytes) || free_bytes < ROUNDIE_PACKAGES_RESERVE + size + 16384) {
         return failed(ESP_ERR_NO_MEM, "package-storage-reserve");
     }
-    if (mkdir(PACKAGES_DIRECTORY, 0700) != 0 && errno != EEXIST) {
+    if (roundie_io_mkdir(PACKAGES_DIRECTORY, 0700) != 0 && errno != EEXIST) {
         return failed(ESP_FAIL, "package-directory");
     }
     /* Explicit BEGIN retires only the one known interrupted transfer. */
-    if (unlink(TRANSFER) != 0 && errno != ENOENT) {
+    if (roundie_io_unlink(TRANSFER) != 0 && errno != ENOENT) {
         return failed(ESP_FAIL, "temporary-cleanup");
     }
-    transfer = open(TRANSFER, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    transfer = roundie_io_open(TRANSFER, O_WRONLY | O_CREAT | O_EXCL, 0600);
     if (transfer < 0) {
         return failed(ESP_FAIL, "transfer-open");
     }
@@ -242,7 +300,7 @@ esp_err_t roundie_packages_write(uint32_t session, size_t offset, const void *da
     if (offset != status.received || size == 0 || size > 512 || size > status.total - status.received) {
         return failed(ESP_ERR_INVALID_SIZE, "transfer-offset-or-length");
     }
-    if (write(transfer, data, size) != (ssize_t)size) {
+    if (roundie_io_write(transfer, data, size) != (ssize_t)size) {
         cancel();
         return failed(ESP_FAIL, "transfer-write");
     }
@@ -259,8 +317,8 @@ esp_err_t roundie_packages_finish(uint32_t session)
     if (status.received != status.total) {
         return failed(ESP_ERR_INVALID_SIZE, "transfer-incomplete");
     }
-    int synced = fsync(transfer);
-    int closed = close(transfer);
+    int synced = roundie_io_fsync(transfer);
+    int closed = roundie_io_close(transfer);
     transfer = -1;
     status.upload_us = (uint32_t)(roundie_packages_clock() - upload_started);
     status.phase = ROUNDIE_PACKAGES_STAGED;
@@ -305,7 +363,7 @@ esp_err_t roundie_packages_scan(void)
     int64_t started = roundie_packages_clock();
     status.count = 0;
     status.orphans = 0;
-    DIR *directory = opendir(PACKAGES_DIRECTORY);
+    DIR *directory = roundie_io_opendir(PACKAGES_DIRECTORY);
     if (directory == NULL) {
         status.enumeration_us = (uint32_t)(roundie_packages_clock() - started);
         if (errno == ENOENT) {
@@ -317,7 +375,7 @@ esp_err_t roundie_packages_scan(void)
     unsigned visited = 0;
     struct dirent *entry;
     errno = 0;
-    while ((entry = readdir(directory)) != NULL) {
+    while ((entry = roundie_io_readdir(directory)) != NULL) {
         if (++visited > 32) {
             result = failed(ESP_ERR_INVALID_SIZE, "registry-directory-limit");
             break;
@@ -328,7 +386,7 @@ esp_err_t roundie_packages_scan(void)
         char path[PATH_SIZE];
         path_for(path, entry->d_name, "active");
         struct stat info;
-        if (stat(path, &info) != 0 && errno == ENOENT) {
+        if (roundie_io_stat(path, &info) != 0 && errno == ENOENT) {
             status.orphans++;
             errno = 0;
             continue;
@@ -348,8 +406,8 @@ esp_err_t roundie_packages_scan(void)
             roundie_package_metadata_t metadata;
             if (inspect_file(path, record->digest, &metadata) && strcmp(metadata.id, entry->d_name) == 0) {
                 record->metadata = metadata;
-                record->health = roundie_package_compatible(&metadata) ?
-                    ROUNDIE_PACKAGE_OK : ROUNDIE_PACKAGE_INCOMPATIBLE;
+                bool compatible = roundie_package_compatible(&metadata) && requirements_supported(path, &metadata);
+                record->health = compatible ? ROUNDIE_PACKAGE_OK : ROUNDIE_PACKAGE_INCOMPATIBLE;
             }
         }
         errno = 0;
@@ -357,7 +415,7 @@ esp_err_t roundie_packages_scan(void)
     if (errno != 0 && result == ESP_OK) {
         result = failed(ESP_FAIL, "registry-read");
     }
-    if (closedir(directory) != 0) {
+    if (roundie_io_closedir(directory) != 0) {
         result = failed(ESP_FAIL, "registry-close");
     }
     if (result != ESP_OK) {
@@ -435,29 +493,29 @@ esp_err_t roundie_packages_install(const uint8_t digest[32])
     char temporary[PATH_SIZE];
     char directory[PATH_SIZE];
     path_for(directory, metadata.id, "");
-    if (mkdir(directory, 0700) != 0 && errno != EEXIST) {
+    if (roundie_io_mkdir(directory, 0700) != 0 && errno != EEXIST) {
         result = failed(ESP_FAIL, "install-directory");
         goto done;
     }
     unsigned slot = exists ? 1U - previous.slot : 0;
     path_for(path, metadata.id, slot == 0 ? "0.rpk" : "1.rpk");
-    if (rename(TRANSFER, path) != 0) {
+    if (roundie_io_rename(TRANSFER, path) != 0) {
         result = failed(ESP_FAIL, "install-artifact-rename");
         goto done;
     }
     uint8_t selection[SELECTION_SIZE] = {'R', 'P', 'A', '1', (uint8_t)slot, 0, 0, 0};
     memcpy(selection + 8, digest, 32);
     path_for(temporary, metadata.id, "active.tmp");
-    int file = open(temporary, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    int file = roundie_io_open(temporary, O_WRONLY | O_CREAT | O_TRUNC, 0600);
     if (file < 0) {
         result = failed(ESP_FAIL, "selection-open");
         goto done;
     }
-    bool written = write(file, selection, sizeof(selection)) == sizeof(selection);
-    int synced = written ? fsync(file) : -1;
-    int closed = close(file);
+    bool written = roundie_io_write(file, selection, sizeof(selection)) == sizeof(selection);
+    int synced = written ? roundie_io_fsync(file) : -1;
+    int closed = roundie_io_close(file);
     path_for(path, metadata.id, "active");
-    if (!written || synced != 0 || closed != 0 || rename(temporary, path) != 0) {
+    if (!written || synced != 0 || closed != 0 || roundie_io_rename(temporary, path) != 0) {
         result = failed(ESP_FAIL, "selection-commit");
         goto done;
     }
@@ -469,6 +527,13 @@ done:
      * retry/explicit removal owns cleanup, not a boot repair operation. */
     cancel();
     esp_err_t scanned = roundie_packages_scan();
+    if (result == ESP_OK) {
+        roundie_elf_deadline4_purge(metadata.id, metadata.elf_digest); /* another version's deadlines */
+    }
+    if (result == ESP_OK && !roundie_packages_unblock(metadata.id)) {
+        /* Committed, but still blocked: removal retries the unblock. */
+        return failed(ESP_FAIL, "install-unblock");
+    }
     return result != ESP_OK ? result : scanned;
 }
 
@@ -490,6 +555,9 @@ esp_err_t roundie_packages_launch(const char *id)
     if (record.health != ROUNDIE_PACKAGE_OK) {
         return failed(ESP_ERR_INVALID_STATE, "launch-unhealthy-package");
     }
+    if (roundie_packages_blocked(id, record.metadata.elf_digest)) {
+        return failed(ESP_ERR_INVALID_STATE, "launch-blocked-package");
+    }
     char path[PATH_SIZE];
     path_for(path, id, record.slot == 0 ? "0.rpk" : "1.rpk");
     roundie_package_metadata_t metadata;
@@ -497,8 +565,15 @@ esp_err_t roundie_packages_launch(const char *id)
     if (elf == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
-    result = roundie_packages_execute(id, elf, metadata.elf_size, metadata.abi);
+    /* ABI 4 resource_load reads this package's section (section 12.5). */
+    if (metadata.resources_size != 0) {
+        roundie_elf_draw4_bind_resources(path, metadata.resources_offset, metadata.resources_size);
+    } else {
+        roundie_elf_draw4_bind_resources(NULL, 0, 0);
+    }
+    result = roundie_packages_execute(id, elf, metadata.elf_size, metadata.abi, metadata.elf_digest);
     if (result != ESP_OK) {
+        roundie_elf_draw4_bind_resources(NULL, 0, 0);
         roundie_packages_free(elf);
     }
     status.launch_us = (uint32_t)(roundie_packages_clock() - started);
@@ -517,19 +592,42 @@ esp_err_t roundie_packages_remove(const char *id)
     char path[PATH_SIZE];
     for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
         path_for(path, id, names[i]);
-        if (unlink(path) != 0 && errno != ENOENT) {
+        if (roundie_io_unlink(path) != 0 && errno != ENOENT) {
             roundie_packages_scan();
             return failed(ESP_FAIL, "remove-file");
         }
     }
     path_for(path, id, "");
-    if (rmdir(path) != 0 && errno != ENOENT) {
+    if (roundie_io_rmdir(path) != 0 && errno != ENOENT) {
         roundie_packages_scan();
         return failed(ESP_FAIL, "remove-directory");
     }
+    roundie_elf_deadline4_purge(id, NULL);
     status.removal_us = (uint32_t)(roundie_packages_clock() - started);
     status.error[0] = '\0';
+    if (!roundie_packages_unblock(id)) {
+        /* Removed; retrying the removal retries the unblock. */
+        roundie_packages_scan();
+        return failed(ESP_FAIL, "remove-unblock");
+    }
     return roundie_packages_scan();
+}
+
+bool roundie_packages_record_blocked(const roundie_package_record_t *record)
+{
+    return roundie_packages_blocked(record->metadata.id, record->metadata.elf_digest);
+}
+
+esp_err_t roundie_packages_release(const char *id)
+{
+    if (!admitted() || roundie_packages_busy() || !roundie_package_id_valid(id)) {
+        return failed(ESP_ERR_INVALID_STATE, "unblock-admission");
+    }
+    if (!roundie_packages_unblock(id)) {
+        return failed(ESP_FAIL, "unblock");
+    }
+    status.error[0] = '\0';
+    return ESP_OK;
 }
 
 /* App storage file: "RPD1", little-endian length, SHA-256 of the data, data. */
@@ -542,22 +640,22 @@ esp_err_t roundie_packages_data_read(const char *id, void *buffer, size_t capaci
     if (!roundie_packages_allowed() || !path_for(path, id, "data")) {
         return failed(ESP_ERR_INVALID_STATE, "data-admission");
     }
-    int file = open(path, O_RDONLY);
+    int file = roundie_io_open(path, O_RDONLY, 0);
     if (file < 0) {
         return errno == ENOENT ? ESP_OK : failed(ESP_FAIL, "data-open");
     }
     uint8_t header[DATA_HEADER];
     struct stat info;
-    bool valid = fstat(file, &info) == 0 && S_ISREG(info.st_mode) && info.st_size >= (off_t)DATA_HEADER &&
-        (size_t)info.st_size - DATA_HEADER <= capacity && read_exact(file, header, sizeof(header));
+    bool valid = roundie_io_fstat(file, &info) == 0 && S_ISREG(info.st_mode) && info.st_size >= (off_t)DATA_HEADER &&
+        (size_t)info.st_size - DATA_HEADER <= capacity && roundie_io_read_exact(file, header, sizeof(header));
     uint32_t size = 0;
     if (valid) {
         size = (uint32_t)header[4] | (uint32_t)header[5] << 8 | (uint32_t)header[6] << 16 |
             (uint32_t)header[7] << 24;
         valid = memcmp(header, "RPD1", 4) == 0 && size == (size_t)info.st_size - DATA_HEADER &&
-            read_exact(file, buffer, size);
+            roundie_io_read_exact(file, buffer, size);
     }
-    int closed = close(file);
+    int closed = roundie_io_close(file);
     uint8_t actual[32];
     size_t digest_length = 0;
     if (valid) {
@@ -578,12 +676,12 @@ esp_err_t roundie_packages_data_write(const char *id, const void *data, size_t l
     char path[PATH_SIZE];
     char temporary[PATH_SIZE];
     struct stat info;
-    if (!admitted() || roundie_packages_busy() || !path_for(path, id, "active") || stat(path, &info) != 0) {
+    if (!admitted() || roundie_packages_busy() || !path_for(path, id, "active") || roundie_io_stat(path, &info) != 0) {
         return failed(ESP_ERR_INVALID_STATE, "data-admission");
     }
     path_for(path, id, "data");
     if (length == 0) {
-        return unlink(path) == 0 || errno == ENOENT ? ESP_OK : failed(ESP_FAIL, "data-remove");
+        return roundie_io_unlink(path) == 0 || errno == ENOENT ? ESP_OK : failed(ESP_FAIL, "data-remove");
     }
     size_t free_bytes;
     if (!roundie_packages_capacity(&free_bytes) || free_bytes < 16384U + DATA_HEADER + length) {
@@ -597,16 +695,15 @@ esp_err_t roundie_packages_data_write(const char *id, const void *data, size_t l
         return failed(ESP_FAIL, "data-digest");
     }
     path_for(temporary, id, "data.tmp");
-    int file = open(temporary, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    int file = roundie_io_open(temporary, O_WRONLY | O_CREAT | O_TRUNC, 0600);
     if (file < 0) {
         return failed(ESP_FAIL, "data-open");
     }
-    bool written = write(file, header, sizeof(header)) == sizeof(header) &&
-        write(file, data, length) == (ssize_t)length;
-    int synced = written ? fsync(file) : -1;
-    int closed = close(file);
-    if (!written || synced != 0 || closed != 0 || rename(temporary, path) != 0) {
-        unlink(temporary);
+    bool written = roundie_io_write_exact(file, header, sizeof(header)) && roundie_io_write_exact(file, data, length);
+    int synced = written ? roundie_io_fsync(file) : -1;
+    int closed = roundie_io_close(file);
+    if (!written || synced != 0 || closed != 0 || roundie_io_rename(temporary, path) != 0) {
+        roundie_io_unlink(temporary);
         return failed(ESP_FAIL, "data-commit");
     }
     return ESP_OK;

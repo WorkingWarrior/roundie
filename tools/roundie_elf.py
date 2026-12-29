@@ -11,7 +11,8 @@ import sys
 import tempfile
 import time
 
-from roundie_time import DeviceError, TransportError, open_serial, read_serial_reply, write_command
+from roundie_time import (PRECONDITION_CODE, DeviceError, TransportError, check_busy, open_serial,
+                          read_serial_reply, retry_busy, write_command)
 
 ROOT = Path(__file__).resolve().parents[1]
 MAX_FILE = 65536
@@ -49,6 +50,13 @@ def inspect(path, target="esp32s3.rep1"):
     return info
 
 
+
+def precondition_hint(code):
+    """Instruction for a precondition refusal (259), which is not retried."""
+    if code != PRECONDITION_CODE:
+        return ""
+    return " (precondition, not retried: check `roundie_elf.py status`; stop and unload a loaded application (`roundie_elf.py stop/unload --instance N`) or abort an open transfer first)"
+
 def parse_reply(line, request_id):
     prefix = f"!RE1 {request_id} ".encode()
     if not line.startswith(prefix):
@@ -60,6 +68,7 @@ def parse_reply(line, request_id):
         if re.fullmatch(rb"-?[0-9]{1,10}", code) is None:
             raise ValueError("error code")
         status = json.loads(raw)
+        check_busy(int(code), status)
         for key in ("allowed", "busy", "executed", "over_budget"):
             if type(status[key]) is not int or status[key] not in (0, 1):
                 raise ValueError(key)
@@ -71,9 +80,10 @@ def parse_reply(line, request_id):
                     "alloc_peak", "calls", "load_us", "execute_us", "unload_us"):
             if type(status[key]) is not int or not 0 <= status[key] <= 0xffffffff:
                 raise ValueError(key)
-        if not 0 <= status["received"] <= status["total"] <= MAX_FILE or status["state"] > 11:
+        # 12: UNLOAD_BLOCKED (docs/device-services.md section 8.4 step 6).
+        if not 0 <= status["received"] <= status["total"] <= MAX_FILE or status["state"] > 12:
             raise ValueError("progress/state")
-        if re.fullmatch(r"[0-9a-f]{8}", status["session"]) is None or status["abi"] not in (0, 1, 2, 3) or status["loader"] != "1.3.5":
+        if re.fullmatch(r"[0-9a-f]{8}", status["session"]) is None or status["abi"] not in (0, 1, 2, 3, 4) or status["loader"] != "2.1.0":
             raise ValueError("session/ABI/loader")
         if any(type(status[key]) is not int for key in ("loader_result", "app_result")) or not isinstance(status["error"], str):
             raise ValueError("result/error")
@@ -91,6 +101,11 @@ def parse_reply(line, request_id):
                         "coalesced", "rejected", "timer", "subscriptions"):
                 if type(status[key]) is not int or not 0 <= status[key] <= 0xffffffff:
                     raise ValueError(key)
+            # [holds, unload_blocked, ack_wait_us, ack_wait_max_us]; absent before 0.3.100.
+            ack = status.get("ack", [0, 0, 0, 0])
+            if (not isinstance(ack, list) or len(ack) != 4 or
+                    any(type(v) is not int or not 0 <= v <= 0xffffffff for v in ack) or ack[2] > ack[3]):
+                raise ValueError("ack accounting")
             ui_events = status.get("ui_events", 0)
             if type(ui_events) is not int or not 0 <= ui_events <= 0xffffffff:
                 raise ValueError("ui event accounting")
@@ -101,15 +116,52 @@ def parse_reply(line, request_id):
     except (ValueError, TypeError, KeyError) as error:
         raise TransportError(f"malformed ELF response: {error}") from error
     if int(code) != 0:
-        raise DeviceError(f"ELF rejected ({int(code)}): {status}")
+        raise DeviceError(f"ELF rejected ({int(code)}): {status}" + precondition_hint(int(code)))
     return status
 
 
 def request(port, operation, timeout=8):
-    request_id = secrets.token_hex(4)
-    deadline = time.monotonic() + timeout
-    write_command(port, f"!RE1 {request_id} {operation}")
-    return parse_reply(read_serial_reply(port, f"!RE1 {request_id} ".encode(), deadline, 2048), request_id)
+    def send():
+        request_id = secrets.token_hex(4)
+        deadline = time.monotonic() + timeout
+        write_command(port, f"!RE1 {request_id} {operation}")
+        return parse_reply(read_serial_reply(port, f"!RE1 {request_id} ".encode(), deadline, 2048), request_id)
+    # BUSY (503) means the line was not queued, so sending it again is safe.
+    return retry_busy(send)
+
+
+APPDATA_NAME = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]*")
+ESP_ERR_NOT_FOUND = 0x105
+
+
+def appdata(port, package_id, name, timeout=8):
+    """RE1 APPDATA (development builds): an ABI 4 application's private file,
+    at most 640 bytes. None when the file does not exist."""
+    if (APPDATA_NAME.fullmatch(package_id) is None or len(package_id) >= 64 or
+            APPDATA_NAME.fullmatch(name) is None or len(name) >= 32):
+        raise DeviceError("invalid application id or file name")
+
+    def send():
+        request_id = secrets.token_hex(4)
+        deadline = time.monotonic() + timeout
+        write_command(port, f"!RE1 {request_id} APPDATA {package_id} {name}")
+        prefix = f"!RE1 {request_id} ".encode()
+        line = read_serial_reply(port, prefix, deadline, 2048)
+        if line is None or not line.startswith(prefix) or not line.endswith(b"\n"):
+            raise TransportError("no APPDATA reply")
+        code, raw = line[len(prefix):].split(b" ", 1)
+        status = json.loads(raw)
+        check_busy(int(code), status)
+        return int(code), status
+    code, status = retry_busy(send)
+    if code == ESP_ERR_NOT_FOUND:
+        return None
+    if code != 0:
+        raise DeviceError(f"APPDATA refused: {code}")
+    data = bytes.fromhex(status["hex"])
+    if len(data) != status["size"] or status["truncated"] not in (0, 1):
+        raise DeviceError("malformed APPDATA reply")
+    return data
 
 
 def upload(port, path, info):
@@ -142,25 +194,6 @@ def upload(port, path, info):
                 request(port, f"ABORT {session}", timeout=1)
             except (DeviceError, TransportError):
                 pass
-
-
-def run(port, digest):
-    if HEX64.fullmatch(digest) is None:
-        raise DeviceError("provide exact ELF file SHA-256")
-    submitted = request(port, f"RUN {digest}")
-    instance = submitted["instance"]
-    deadline = time.monotonic() + 4
-    while True:
-        result = request(port, "STATUS", timeout=1)
-        if result["instance"] != instance:
-            raise DeviceError("application identity changed")
-        if result["state"] == 0:
-            if not result["executed"] or result["error"] or result["over_budget"]:
-                raise DeviceError(f"application failed: {result}")
-            return result
-        if time.monotonic() >= deadline:
-            raise DeviceError("application still active; no forced unload attempted")
-        time.sleep(0.05)
 
 
 def wait_state(port, instance, state, control=None, timeout=4):
@@ -204,14 +237,13 @@ def main(argv=None):
     commands.add_parser("resources")
     for name in ("inspect", "upload"):
         commands.add_parser(name).add_argument("file", type=Path)
-    commands.add_parser("run").add_argument("--sha256", required=True)
     commands.add_parser("start").add_argument("--sha256", required=True)
-    for operation in ("suspend", "resume", "stop", "unload", "event"):
-        command = commands.add_parser(operation)
-        command.add_argument("--instance", type=int, required=True)
-        if operation == "event":
-            command.add_argument("--value", type=int, required=True)
+    for operation in ("suspend", "resume", "stop", "unload"):
+        commands.add_parser(operation).add_argument("--instance", type=int, required=True)
     commands.add_parser("abort").add_argument("--session", required=True)
+    command = commands.add_parser("appdata", help="an ABI 4 application's private file (development builds)")
+    command.add_argument("package_id")
+    command.add_argument("name")
     args = parser.parse_args(argv)
     try:
         info = inspect(args.file) if args.command in ("inspect", "upload") else None
@@ -224,16 +256,13 @@ def main(argv=None):
             if args.command == "upload":
                 result = upload(port, args.file, info)
                 result["artifact"] = info
-            elif args.command == "run":
-                result = run(port, args.sha256)
             elif args.command == "start":
                 result = start(port, args.sha256)
             elif args.command in ("suspend", "resume", "stop", "unload"):
                 result = control(port, args.command.upper(), args.instance)
-            elif args.command == "event":
-                if not 1 <= args.instance <= 0xffffffff or not 0 <= args.value <= 0xffffffff:
-                    raise DeviceError("invalid event instance/value")
-                result = request(port, f"EVENT {args.instance} {args.value}")
+            elif args.command == "appdata":
+                data = appdata(port, args.package_id, args.name)
+                result = {"found": data is not None, "text": data.decode("utf-8", "replace") if data else ""}
             elif args.command == "abort":
                 if re.fullmatch(r"[0-9a-f]{8}", args.session) is None or args.session == "00000000":
                     raise DeviceError("invalid session")

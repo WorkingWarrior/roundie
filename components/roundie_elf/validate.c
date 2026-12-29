@@ -1,8 +1,8 @@
 #include "roundie_elf_validate.h"
+#include "roundie_elf_manifest.h"
 #include <elf.h>
 #include <stdio.h>
 #include <string.h>
-#include "rep/rep_app.h"
 
 static bool range(size_t size, uint32_t offset, uint32_t count)
 {
@@ -41,24 +41,81 @@ static const char *string(const uint8_t *bytes, const Elf32_Shdr *strings, uint3
     return (const char *)bytes + strings->sh_offset + offset;
 }
 
-bool roundie_elf_import_allowed(const char *name)
+static bool initializer_section(const char *name)
 {
-    return name != NULL && (strcmp(name, "rep_abi_v1") == 0 || strcmp(name, "rep_abi_v2") == 0 ||
-                            strcmp(name, "rep_abi_v3") == 0 || strcmp(name, "rep_storage_v1") == 0 ||
-                            strcmp(name, "rep_audio_v1") == 0);
+    return strcmp(name, ".init") == 0 || strcmp(name, ".fini") == 0 ||
+        strcmp(name, ".ctors") == 0 || strncmp(name, ".ctors.", 7) == 0 ||
+        strcmp(name, ".dtors") == 0 || strncmp(name, ".dtors.", 7) == 0;
 }
 
-/* The ABI's own table, plus the storage and audio extensions for ABI 3. */
-bool roundie_elf_import_matches(const char *name, uint32_t abi_version)
+static const roundie_elf_abi_t abi_table[] = {
+    {REP4_ABI, "rep_app_entry_v4"},
+};
+
+const roundie_elf_abi_t *roundie_elf_abi(uint32_t abi_version)
 {
-    if (abi_version == 1) {
-        return strcmp(name, "rep_abi_v1") == 0;
+    for (size_t i = 0; i < sizeof(abi_table) / sizeof(abi_table[0]); i++) {
+        if (abi_table[i].abi == abi_version) {
+            return &abi_table[i];
+        }
     }
-    if (abi_version == 2) {
-        return strcmp(name, "rep_abi_v2") == 0;
+    return NULL;
+}
+
+static uint32_t read_u32(const uint8_t *bytes)
+{
+    uint32_t value;
+    memcpy(&value, bytes, sizeof(value));
+    return value;
+}
+
+bool roundie_elf_manifest_parse(const void *input, size_t size, roundie_elf_manifest_t *out,
+                                char error[ROUNDIE_ELF_ERROR_SIZE])
+{
+#define CHECK(condition, message) do { \
+    if (!(condition)) { \
+        snprintf(error, ROUNDIE_ELF_ERROR_SIZE, "%s", message); \
+        return false; \
+    } \
+} while (0)
+    if (out == NULL || error == NULL) {
+        return false;
     }
-    return strcmp(name, "rep_abi_v3") == 0 || strcmp(name, "rep_storage_v1") == 0 ||
-        strcmp(name, "rep_audio_v1") == 0;
+    memset(out, 0, sizeof(*out));
+    error[0] = '\0';
+    CHECK(input != NULL && size >= sizeof(rep4_manifest_header_t), "manifest-size");
+    const uint8_t *bytes = input;
+    rep4_manifest_header_t header;
+    memcpy(&header, bytes, sizeof(header));
+    CHECK(header.magic == REP4_MANIFEST_MAGIC && header.abi == REP4_ABI, "manifest-version");
+    CHECK(header.count >= 1 && header.count <= REP4_MANIFEST_MAX_SERVICES, "manifest-count");
+    CHECK(header.struct_size == sizeof(header) + header.count * sizeof(rep4_service_decl_t) &&
+          header.struct_size == size, "manifest-size");
+    CHECK((header.permissions & ~REP_PERMISSION_KNOWN) == 0, "manifest-permissions");
+    CHECK(header.reserved[0] == 0 && header.reserved[1] == 0 && header.reserved[2] == 0,
+          "manifest-reserved");
+    for (uint32_t i = 0; i < header.count; i++) {
+        rep4_service_decl_t declaration;
+        memcpy(&declaration, bytes + sizeof(header) + i * sizeof(declaration), sizeof(declaration));
+        CHECK(declaration.service != 0 && declaration.major_min != 0 &&
+              declaration.major_max >= declaration.major_min, "manifest-declaration");
+        CHECK((declaration.flags & ~REP4_DECL_REQUIRED) == 0, "manifest-declaration-flags");
+        /* Feature bits are a requirement; optional use declares none. */
+        if ((declaration.flags & REP4_DECL_REQUIRED) == 0) {
+            CHECK(declaration.features[0] == 0 && declaration.features[1] == 0, "manifest-use-features");
+        }
+        if (i > 0) {
+            CHECK(declaration.service > out->services[i - 1].service, "manifest-order");
+        }
+        out->services[i] = declaration;
+    }
+    /* Sorted, so core (service 1) is first when present. */
+    CHECK(out->services[0].service == REP_SVC_CORE &&
+          (out->services[0].flags & REP4_DECL_REQUIRED) != 0, "manifest-core-required");
+    out->permissions = header.permissions;
+    out->count = header.count;
+    return true;
+#undef CHECK
 }
 
 bool roundie_elf_validate(const void *input, size_t size, roundie_elf_info_t *out,
@@ -116,6 +173,7 @@ bool roundie_elf_validate_xtensa(const void *input, size_t size, roundie_elf_inf
     const char *const loaded_names[] = {".text", ".bss", ".data", ".rodata", ".data.rel.ro"};
     unsigned metadata = 0;
     bool loaded[5] = {false};
+    bool got_loc = false;
     uint32_t alignments[5] = {0};
     for (unsigned i = 0; i < header.e_shnum; i++) {
         Elf32_Shdr current = section(bytes, &header, i);
@@ -130,14 +188,28 @@ bool roundie_elf_validate_xtensa(const void *input, size_t size, roundie_elf_inf
               "unsupported-section-or-TLS");
         const char *name = string(bytes, &names, current.sh_name);
         CHECK(name != NULL, "section-name-bounds");
+        /* The loader runs no constructors or destructors; refuse the legacy
+         * forms by name, as the array section types above. */
+        CHECK(current.sh_size == 0 || !initializer_section(name), "unsupported-initializer-section");
+        got_loc = got_loc || (current.sh_size != 0 && strcmp(name, ".got.loc") == 0);
         if (strcmp(name, ".rep.abi") == 0) {
-            uint32_t words[3];
-            CHECK(current.sh_type == SHT_PROGBITS && current.sh_size == sizeof(words), "ABI-metadata");
-            memcpy(words, bytes + current.sh_offset, sizeof(words));
-            CHECK(words[0] == UINT32_C(0x31504552) &&
-                  (words[1] == REP_ABI_VERSION || words[1] == 2 || words[1] == 3) && words[2] == 12,
-                  "ABI-version");
-            out->abi_version = words[1];
+            CHECK(current.sh_type == SHT_PROGBITS && current.sh_size >= 12 && current.sh_size % 4 == 0,
+                  "ABI-metadata");
+            uint32_t magic = read_u32(bytes + current.sh_offset);
+            uint32_t abi = read_u32(bytes + current.sh_offset + 4);
+            CHECK(magic == UINT32_C(0x31504552) && roundie_elf_abi(abi) != NULL, "ABI-version");
+            if (abi == REP4_ABI) {
+                roundie_elf_manifest_t manifest;
+                if (!roundie_elf_manifest_parse(bytes + current.sh_offset, current.sh_size, &manifest, error)) {
+                    return false;
+                }
+                out->manifest_offset = current.sh_offset;
+                out->manifest_size = current.sh_size;
+            } else {
+                CHECK(current.sh_size == 12, "ABI-metadata");
+                CHECK(read_u32(bytes + current.sh_offset + 8) == 12, "ABI-version");
+            }
+            out->abi_version = abi;
             metadata++;
         }
         for (int j = 0; j < 5; j++) {
@@ -180,6 +252,7 @@ bool roundie_elf_validate_xtensa(const void *input, size_t size, roundie_elf_inf
                   b->address + b->size <= a->address, "overlapping-load-sections");
         }
     }
+    const roundie_elf_abi_t *abi = roundie_elf_abi(out->abi_version);
     bool entry_symbol = false;
     for (unsigned i = 0; i < header.e_shnum; i++) {
         Elf32_Shdr symbols = section(bytes, &header, i);
@@ -198,21 +271,17 @@ bool roundie_elf_validate_xtensa(const void *input, size_t size, roundie_elf_inf
             CHECK(name != NULL, "symbol-name-bounds");
             CHECK(ELF32_ST_TYPE(symbol.st_info) != STT_TLS, "TLS-symbol");
             if (symbol.st_shndx == SHN_UNDEF && name[0] != '\0') {
-                if (!roundie_elf_import_allowed(name) || !roundie_elf_import_matches(name, out->abi_version)) {
-                    snprintf(error, ROUNDIE_ELF_ERROR_SIZE, "import:%.64s", name);
-                    return false;
-                }
-                out->imports++;
+                snprintf(error, ROUNDIE_ELF_ERROR_SIZE, "import:%.64s", name);
+                return false;
             }
-            if (strcmp(name, out->abi_version == 1 ? "rep_app_entry" :
-                out->abi_version == 2 ? "rep_app_entry_v2" : "rep_app_entry_v3") == 0) {
+            if (strcmp(name, abi->entry_symbol) == 0) {
                 CHECK(symbol.st_value == header.e_entry && ELF32_ST_TYPE(symbol.st_info) == STT_FUNC &&
                       symbol.st_shndx < header.e_shnum && symbol.st_shndx != SHN_UNDEF, "entry-symbol");
                 entry_symbol = true;
             }
         }
     }
-    CHECK(entry_symbol && out->imports > 0, "missing-entry-or-service-import");
+    CHECK(entry_symbol, "missing-entry");
     for (unsigned i = 0; i < header.e_shnum; i++) {
         Elf32_Shdr relocations = section(bytes, &header, i);
         if (relocations.sh_type != SHT_RELA) {
@@ -223,7 +292,6 @@ bool roundie_elf_validate_xtensa(const void *input, size_t size, roundie_elf_inf
               (relocations.sh_offset & 3U) == 0, "relocation-table");
         Elf32_Shdr symbols = section(bytes, &header, relocations.sh_link);
         CHECK(symbols.sh_type == SHT_DYNSYM || symbols.sh_type == SHT_SYMTAB, "relocation-symbols");
-        Elf32_Shdr strings = section(bytes, &header, symbols.sh_link);
         out->relocations += relocations.sh_size / sizeof(Elf32_Rela);
         CHECK(out->relocations <= 1024, "relocation-limit");
         for (unsigned j = 0; j < relocations.sh_size / sizeof(Elf32_Rela); j++) {
@@ -243,15 +311,15 @@ bool roundie_elf_validate_xtensa(const void *input, size_t size, roundie_elf_inf
                 uint32_t value;
                 memcpy(&value, bytes + destination->offset + relocation.r_offset - destination->address, 4);
                 CHECK(mapped(out, value, 1) >= 0, "relative-value");
-            } else if (type == 3 || type == 4) {
-                Elf32_Sym symbol;
-                memcpy(&symbol, bytes + symbols.sh_offset + symbol_index * sizeof(symbol), sizeof(symbol));
-                const char *name = string(bytes, &strings, symbol.st_name);
-                CHECK(symbol.st_shndx == SHN_UNDEF && symbol.st_value == 0 &&
-                      roundie_elf_import_allowed(name), "relocation-import");
+            } else {
+                CHECK(type == 2, "relocation-import"); /* GLOB_DAT and JMP_SLOT bind an import */
             }
         }
     }
+    /* Literals outside .text would be placed in executable memory beyond the
+     * code_bytes that the reserve check accounts for. The SDK strips them.
+     * Checked last, so that any other refusal is reported first. */
+    CHECK(!got_loc, "unsupported-got-loc-section");
     return true;
 #undef CHECK
 }

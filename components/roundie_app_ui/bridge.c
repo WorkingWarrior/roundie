@@ -1,4 +1,5 @@
 #include "ui_private.h"
+#include <stdatomic.h>
 #include <string.h>
 #include "roundie_platform.h"
 
@@ -6,6 +7,11 @@ static roundie_lock_t lock = ROUNDIE_LOCK_INITIALIZER;
 static roundie_thread_t gui;
 static roundie_ui_status_t status;
 static roundie_ui_event_sink_t event_sink;
+static void (*_Atomic gui_wake)(void); /* roundie_ui_set_gui_wake() */
+/* roundie_ui_set_transition_wait(): the transition caller blocks in
+ * transition_block until the GUI calls transition_done (E5b.1). */
+static void (*_Atomic transition_block)(uint32_t timeout_ms);
+static void (*_Atomic transition_done)(void);
 static uint32_t handle_serial;
 /* Shadow state (REP section 12.6) lives here, in GUI order: committed changes
  * when the GUI applies a request or reports input; requested at acceptance. */
@@ -37,6 +43,9 @@ static uint32_t requested;
 static uint32_t completed;
 static bool transition_result;
 static bool closed;
+/* A HIDE transition ran: a queued SHOW command (roundie_ui_show_queued) does
+ * not show the view; the SHOW transition clears it. */
+static bool show_suppressed;
 static int64_t last_pump_us; /* start of the GUI task's latest pump; diagnostics */
 
 static void maximum(uint32_t *value, uint32_t sample)
@@ -143,7 +152,18 @@ static bool interactive(uint32_t type)
 static bool single_per_view(uint32_t type)
 {
     return type == REP_UI_ARC_SLIDER || type == REP_UI_EDGE_BUTTON || type == REP_UI_DIALOG ||
-        type == REP_UI_CLOCK_HANDS;
+        type == REP_UI_CLOCK_HANDS || type == ROUNDIE_UI_CANVAS;
+}
+
+/* Format of a CANVAS request (roundie_ui_create_canvas()). */
+static bool canvas_format(const rep_ui_widget_v2_t *widget)
+{
+    const rep_ui_widget_t *base = &widget->base;
+    return base->version == 2 && base->struct_size == sizeof(*widget) && base->type == ROUNDIE_UI_CANVAS &&
+        (widget->options & ~REP_UI_OPTION_HIDDEN) == 0 && base->text_length == 0 &&
+        widget->value == 0 && widget->minimum == 0 && widget->maximum == 0 &&
+        base->x >= 0 && base->y >= 0 && base->width > 0 && base->height > 0 &&
+        base->width <= ROUNDIE_UI_WIDTH - base->x && base->height <= ROUNDIE_UI_HEIGHT - base->y;
 }
 
 /* Widgets with shadow state: realized value, requested value, pending count. */
@@ -272,6 +292,25 @@ static bool enqueue(roundie_ui_command_t *command)
     return true;
 }
 
+void roundie_ui_set_gui_wake(void (*wake)(void))
+{
+    atomic_store(&gui_wake, wake);
+}
+
+static void wake_gui(void)
+{
+    void (*wake)(void) = atomic_load(&gui_wake);
+    if (wake != NULL) {
+        wake();
+    }
+}
+
+void roundie_ui_set_transition_wait(void (*block)(uint32_t timeout_ms), void (*done)(void))
+{
+    atomic_store(&transition_done, done);
+    atomic_store(&transition_block, block);
+}
+
 bool roundie_ui_open(uint32_t generation, roundie_ui_event_sink_t sink)
 {
     roundie_lock(&lock);
@@ -286,6 +325,7 @@ bool roundie_ui_open(uint32_t generation, roundie_ui_event_sink_t sink)
         status.admitting = true;
         event_sink = sink;
         closed = false;
+        show_suppressed = false;
         requested = 0;
         completed = 0;
         transition = 0;
@@ -294,13 +334,13 @@ bool roundie_ui_open(uint32_t generation, roundie_ui_event_sink_t sink)
     return valid;
 }
 
-uint32_t roundie_ui_create(uint32_t generation, const rep_ui_widget_v2_t *request)
+static uint32_t create(uint32_t generation, const rep_ui_widget_v2_t *request, bool canvas)
 {
     int64_t started = roundie_time_us();
     const rep_ui_widget_t *widget = &request->base;
     uint32_t items = 0;
     bool round = widget->version == 2;
-    bool format = round ? round_format(request, &items) :
+    bool format = canvas ? canvas_format(request) : round ? round_format(request, &items) :
         widget->version == 1 && widget->struct_size == sizeof(*widget) &&
         widget->type >= REP_UI_VIEW && widget->type <= REP_UI_BUTTON &&
         widget->x >= 0 && widget->x <= ROUNDIE_UI_WIDTH && widget->y >= 0 && widget->y <= ROUNDIE_UI_HEIGHT &&
@@ -377,7 +417,18 @@ uint32_t roundie_ui_create(uint32_t generation, const rep_ui_widget_v2_t *reques
     }
     maximum(&status.enqueue_max_us, (uint32_t)(roundie_time_us() - started));
     roundie_unlock(&lock);
+    wake_gui(); /* the GUI picks the work up now (E5b) */
     return result;
+}
+
+uint32_t roundie_ui_create(uint32_t generation, const rep_ui_widget_v2_t *request)
+{
+    return create(generation, request, false);
+}
+
+uint32_t roundie_ui_create_canvas(uint32_t generation, const rep_ui_widget_v2_t *request)
+{
+    return create(generation, request, true);
 }
 
 int32_t roundie_ui_update(uint32_t generation, const rep_ui_update_t *update)
@@ -445,6 +496,7 @@ int32_t roundie_ui_update(uint32_t generation, const rep_ui_update_t *update)
     }
     maximum(&status.enqueue_max_us, (uint32_t)(roundie_time_us() - started));
     roundie_unlock(&lock);
+    wake_gui(); /* the GUI picks the work up now (E5b) */
     return valid ? 0 : -1;
 }
 
@@ -471,6 +523,7 @@ int32_t roundie_ui_destroy(uint32_t generation, uint32_t view)
         reject(refusal == ROUNDIE_UI_REJECT_NONE ? ROUNDIE_UI_REJECT_REQUEST : refusal);
     }
     roundie_unlock(&lock);
+    wake_gui(); /* the GUI picks the work up now (E5b) */
     return valid ? 0 : -1;
 }
 
@@ -499,8 +552,10 @@ bool roundie_ui_transition(uint32_t generation, roundie_ui_transition_t operatio
         closed = true;
     }
     roundie_unlock(&lock);
+    wake_gui(); /* the GUI picks the work up now (E5b) */
     int64_t deadline = roundie_time_us() + 1000000;
-    do {
+    void (*block)(uint32_t timeout_ms) = atomic_load(&transition_block);
+    while (true) {
         roundie_lock(&lock);
         bool done = completed == serial;
         bool result = transition_result;
@@ -508,9 +563,52 @@ bool roundie_ui_transition(uint32_t generation, roundie_ui_transition_t operatio
         if (done) {
             return result;
         }
-        roundie_sleep_ms(10);
-    } while (roundie_time_us() < deadline);
-    return false;
+        int64_t remaining_us = deadline - roundie_time_us();
+        if (remaining_us <= 0) {
+            return false;
+        }
+        if (block != NULL) {
+            /* Ends on the GUI's completion signal or the deadline. A signal
+             * left from an earlier transition only repeats the check. */
+            block((uint32_t)((remaining_us + 999) / 1000));
+        } else {
+            roundie_sleep_ms(10); /* no signal registered: poll */
+        }
+    }
+}
+
+bool roundie_ui_show_queued(uint32_t generation)
+{
+    roundie_lock(&lock);
+    roundie_ui_reject_t refusal = admission_refusal(generation);
+    bool valid = refusal == ROUNDIE_UI_REJECT_NONE && status.view != 0;
+    if (valid) {
+        roundie_ui_command_t command = {
+            .generation = generation, .handle = status.view, .operation = ROUNDIE_UI_COMMAND_SHOW,
+        };
+        valid = enqueue(&command);
+        refusal = ROUNDIE_UI_REJECT_FULL;
+    }
+    if (!valid) {
+        reject(refusal == ROUNDIE_UI_REJECT_NONE ? ROUNDIE_UI_REJECT_REQUEST : refusal);
+    }
+    roundie_unlock(&lock);
+    wake_gui();
+    return valid;
+}
+
+bool roundie_ui_release_unused(uint32_t generation)
+{
+    roundie_lock(&lock);
+    bool valid = generation != 0 && generation == status.generation && status.widgets == 0 &&
+        status.view == 0 && count == 0 && completed == requested;
+    if (valid) {
+        status.generation = 0;
+        status.admitting = false;
+        event_sink = NULL;
+    }
+    roundie_unlock(&lock);
+    return valid;
 }
 
 bool roundie_ui_retire(uint32_t generation)
@@ -580,29 +678,6 @@ static bool value_valid(int index, int32_t value)
         return value == 0; /* an injected long press or tap on the dial */
     }
     return false;
-}
-
-/* At delivery. LIST/ARC_SLIDER events describe state: one superseded by a later
- * commit (input or applied request) is stale. A DIALOG choice is an action and
- * the dialog hides itself, so it stays valid while the widget is enabled. */
-bool roundie_ui_event_valid(uint32_t generation, uint32_t type, uint32_t widget, uint32_t payload)
-{
-    roundie_lock(&lock);
-    bool valid = false;
-    if (type == REP3_EVENT_BUTTON) {
-        valid = input_valid(generation, widget);
-    } else if (type == REP3_EVENT_VALUE) {
-        int index = find(widget);
-        if (index >= 0 && slots[index].type == REP_UI_DIALOG) {
-            valid = admission(generation) && status.foreground && slots[index].ready &&
-                slots[index].enabled && (int32_t)payload == slots[index].committed;
-        } else {
-            valid = target_valid(generation, index) && round_type(slots[index].type) &&
-                (int32_t)payload == slots[index].committed;
-        }
-    }
-    roundie_unlock(&lock);
-    return valid;
 }
 
 bool roundie_ui_input(uint32_t generation, uint32_t widget, uint32_t origin)
@@ -697,24 +772,17 @@ bool roundie_ui_inject_value(uint32_t generation, uint32_t widget, int32_t value
         status.input_rejected++;
     }
     roundie_unlock(&lock);
+    wake_gui(); /* the GUI picks the work up now (E5b) */
     return valid;
-}
-
-void roundie_ui_delivered(uint32_t generation, uint32_t latency_us)
-{
-    roundie_lock(&lock);
-    if (generation == status.generation) {
-        status.delivered++;
-        maximum(&status.input_latency_max_us, latency_us);
-    }
-    roundie_unlock(&lock);
 }
 
 void roundie_ui_gui_bind(void)
 {
+    /* A FreeRTOS call: never inside the critical section. */
+    roundie_thread_t self = roundie_thread_self();
     roundie_lock(&lock);
     if (gui == ROUNDIE_THREAD_NONE) {
-        gui = roundie_thread_self();
+        gui = self;
     }
     roundie_unlock(&lock);
 }
@@ -766,6 +834,7 @@ void roundie_ui_gui_pump(void)
                 head = 0;
             }
             bool healthy = status.error == 0 && status.view != 0;
+            show_suppressed = control == ROUNDIE_UI_HIDE;
             roundie_unlock(&lock);
             int64_t started = roundie_time_us();
             bool success = true;
@@ -803,6 +872,10 @@ void roundie_ui_gui_pump(void)
             transition_result = success;
             completed = serial;
             roundie_unlock(&lock);
+            void (*done)(void) = atomic_load(&transition_done);
+            if (done != NULL) {
+                done();
+            }
             break;
         }
         if (count == 0) {
@@ -813,9 +886,16 @@ void roundie_ui_gui_pump(void)
         head = (head + 1) % ROUNDIE_UI_QUEUE_CAPACITY;
         count--;
         bool valid = command.generation == status.generation && !closed && status.error == 0;
+        bool show = command.operation == ROUNDIE_UI_COMMAND_SHOW;
+        bool suppressed = show_suppressed;
         roundie_unlock(&lock);
         int64_t started = roundie_time_us();
-        bool success = valid && roundie_ui_render(&command);
+        bool success = false;
+        if (valid && show) {
+            success = suppressed || roundie_ui_render_show(true);
+        } else if (valid) {
+            success = roundie_ui_render(&command);
+        }
         uint32_t elapsed = (uint32_t)(roundie_time_us() - started);
         uint32_t bytes = roundie_ui_render_bytes();
         uint32_t pool_before;
@@ -827,6 +907,9 @@ void roundie_ui_gui_pump(void)
         status.pool_free = pool_free;
         status.realized_objects = objects;
         status.released++;
+        if (success && show && !suppressed) {
+            status.foreground = true;
+        }
         if (success) {
             status.applied++;
             int index = find(command.handle);

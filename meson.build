@@ -28,6 +28,7 @@ lvgl_dep = declare_dependency(link_with: lvgl, include_directories: lvgl_inc,
 core_inc = include_directories(
   'include', 'main',
   'components/roundie_platform/include',
+  'components/roundie_storage/include',
   'components/roundie_launcher/include',
   'components/roundie_watchface/include',
   'components/roundie_app_ui/include',
@@ -57,10 +58,40 @@ core_sources = files(
   'components/roundie_app_ui/bridge.c',
   'components/roundie_app_ui/render.c',
   'components/roundie_packages/format.c',
+  'components/roundie_packages/resources.c',
+  'components/roundie_packages/resource_read.c',
   'components/roundie_packages/manager.c',
+  'components/roundie_storage/bounded_io.c',
   'components/roundie_elf/validate.c',
   'components/roundie_elf/validate_x86_64.c',
   'components/roundie_elf/manager.c',
+  'components/roundie_elf/rep4_core.c',
+  'components/roundie_elf/storage4.c',
+  'components/roundie_elf/power4.c',
+  'components/roundie_elf/power4_state.c',
+  'components/roundie_elf/power4_lease.c',
+  'components/roundie_elf/display4.c',
+  'components/roundie_elf/display4_state.c',
+  'components/roundie_elf/motion4.c',
+  'components/roundie_elf/motion4_state.c',
+  'components/roundie_elf/audio4.c',
+  'components/roundie_elf/audio4_state.c',
+  'components/roundie_elf/audio_in4.c',
+  'components/roundie_elf/audio_in4_state.c',
+  'components/roundie_elf/input4.c',
+  'components/roundie_elf/input4_state.c',
+  'components/roundie_elf/draw4.c',
+  'components/roundie_elf/draw4_state.c',
+  'components/roundie_elf/random4.c',
+  'components/roundie_elf/random4_state.c',
+  'components/roundie_elf/deadline4.c',
+  'components/roundie_elf/deadline4_state.c',
+  'components/roundie_elf/ui4.c',
+  'components/roundie_elf/ui4_state.c',
+  'components/roundie_elf/rep4_events.c',
+  'components/roundie_elf/rep4_handles.c',
+  'components/roundie_elf/rep4_struct.c',
+  'components/roundie_elf/log_ring.c',
   'main/display_scale.c',
   'main/power_gui.c',
   'components/roundie_power/power.c',
@@ -85,9 +116,8 @@ libm = cc.find_library('m')
 libdl = cc.find_library('dl', required: false)
 
 # linux-x64.rep1 applications (docs/native-apps.md): the desktop's package
-# target, and the REP services ld.so binds their imports to.
+# target. They import nothing, so the desktop exports no symbol to them.
 native_args = ['-DROUNDIE_TARGET_LINUX_X64=1']
-rep_exports = meson.current_source_dir() / 'platform/linux/rep_exports.list'
 # Storage faults of the virtual hardware lab (platform/linux/vhw_storage.c):
 # the POSIX calls the package manager makes, as they are named after
 # _FILE_OFFSET_BITS=64.
@@ -117,8 +147,8 @@ if sdl.found() and vulkan.found() and psa.found()
              'platform/linux/vk_present.c',
              include_directories: [core_inc, platform_inc, include_directories('components/roundie_elf')],
              c_args: strict + native_args + ['-DPACKAGES_DIRECTORY="storage/packages"',
+                                             '-DROUNDIE_APP_DATA_DIRECTORY="storage/app-data"',
                                              '-DFACES_DIRECTORY="storage/faces"'],
-             link_args: ['-Wl,--dynamic-list=' + rep_exports] + storage_wraps,
-             link_depends: rep_exports,
+             link_args: storage_wraps,
              dependencies: [lvgl_dep, sdl, vulkan, psa, threads, libm, libdl])
 endif

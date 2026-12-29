@@ -3,15 +3,15 @@
  * ld.so ignores section headers: it maps the PT_LOAD segments and reads the
  * dynamic segment, the dynamic symbol table, the GNU hash table and the
  * relocation tables found through it. Those are what is checked here, against
- * the same policy as the Xtensa validator: only the ABI's REP imports, no
+ * the same policy as the Xtensa validator: no imports, no
  * dependencies, no code that runs before the entry (initializers, IFUNC
  * resolvers, IRELATIVE), no TLS, no writable code. Every rejection names its
  * rule. No allocation or execution; input may be unaligned. */
 #include "roundie_elf_validate.h"
+#include "roundie_elf_manifest.h"
 #include <elf.h>
 #include <stdio.h>
 #include <string.h>
-#include "rep/rep_app.h"
 
 #define PAGE_BYTES 4096U
 #define MAX_LOADS 8U
@@ -284,11 +284,22 @@ bool roundie_elf_validate_x86_64(const void *input, size_t size, roundie_elf_inf
         CHECK(name != NULL, "section-name-bounds");
         if (strcmp(name, ".rep.abi") == 0) {
             uint32_t words[3];
-            CHECK(current.sh_type == SHT_PROGBITS && current.sh_size == sizeof(words), "ABI-metadata");
+            CHECK(current.sh_type == SHT_PROGBITS && current.sh_size >= sizeof(words) &&
+                  current.sh_size % 4 == 0, "ABI-metadata");
             memcpy(words, image.bytes + current.sh_offset, sizeof(words));
-            CHECK(words[0] == UINT32_C(0x31504552) &&
-                  (words[1] == REP_ABI_VERSION || words[1] == 2 || words[1] == 3) && words[2] == 12,
-                  "ABI-version");
+            CHECK(words[0] == UINT32_C(0x31504552) && roundie_elf_abi(words[1]) != NULL, "ABI-version");
+            if (words[1] == REP4_ABI) {
+                roundie_elf_manifest_t manifest;
+                if (!roundie_elf_manifest_parse(image.bytes + current.sh_offset, (size_t)current.sh_size,
+                                                &manifest, error)) {
+                    return false;
+                }
+                out->manifest_offset = (uint32_t)current.sh_offset;
+                out->manifest_size = (uint32_t)current.sh_size;
+            } else {
+                CHECK(current.sh_size == sizeof(words), "ABI-metadata");
+                CHECK(words[2] == 12, "ABI-version");
+            }
             out->abi_version = words[1];
             metadata++;
         }
@@ -333,10 +344,10 @@ bool roundie_elf_validate_x86_64(const void *input, size_t size, roundie_elf_inf
     CHECK(chains == 0 || (word(&image, bucket_offset + (uint64_t)buckets * 4 + (chains - 1) * 4) & 1U) != 0,
           "hash-chain");
 
-    /* Symbols: imports from the ABI's allowlist; nothing that runs at load. */
+    /* Symbols: no import; nothing that runs at load. */
     bool entry_symbol = false;
-    const char *entry_name = out->abi_version == 1 ? "rep_app_entry" :
-        out->abi_version == 2 ? "rep_app_entry_v2" : "rep_app_entry_v3";
+    const roundie_elf_abi_t *abi = roundie_elf_abi(out->abi_version);
+    const char *entry_name = abi->entry_symbol;
     const char *strings = (const char *)image.bytes + strings_offset;
     for (uint64_t i = 1; i < symbol_count; i++) {
         Elf64_Sym symbol;
@@ -350,18 +361,11 @@ bool roundie_elf_validate_x86_64(const void *input, size_t size, roundie_elf_inf
         CHECK(type != STT_GNU_IFUNC, "IFUNC-symbol");
         CHECK(bind == STB_LOCAL || bind == STB_GLOBAL || bind == STB_WEAK, "symbol-binding");
         if (symbol.st_shndx == SHN_UNDEF) {
-            if (!roundie_elf_import_allowed(name) || !roundie_elf_import_matches(name, out->abi_version)) {
-                snprintf(error, ROUNDIE_ELF_ERROR_SIZE, "import:%.64s", name);
-                return false;
-            }
-            CHECK(bind == STB_GLOBAL && symbol.st_value == 0, "import-binding");
-            out->imports++;
-            continue;
+            snprintf(error, ROUNDIE_ELF_ERROR_SIZE, "import:%.64s", name);
+            return false;
         }
         CHECK(symbol.st_shndx < SHN_LORESERVE && symbol.st_shndx < header.e_shnum &&
               mapped(&image, symbol.st_value, symbol.st_size, 0), "symbol-address");
-        /* ld.so would bind references to it to the desktop's service instead. */
-        CHECK(!roundie_elf_import_allowed(name), "service-symbol-defined");
         if (strcmp(name, entry_name) == 0) {
             CHECK(symbol.st_value == header.e_entry && type == STT_FUNC && bind == STB_GLOBAL &&
                   ELF64_ST_VISIBILITY(symbol.st_other) == STV_DEFAULT, "entry-symbol");
@@ -370,7 +374,7 @@ bool roundie_elf_validate_x86_64(const void *input, size_t size, roundie_elf_inf
     }
     CHECK(header.e_entry != 0 && mapped(&image, header.e_entry, 1, PF_X), "entry-address");
     out->entry = (uint32_t)header.e_entry;
-    CHECK(entry_symbol && out->imports > 0, "missing-entry-or-service-import");
+    CHECK(entry_symbol, "missing-entry");
     for (unsigned i = 0; i < image.load_count; i++) {
         if ((image.loads[i].p_flags & PF_X) != 0) {
             out->sections[0] = (roundie_elf_section_t){(uint32_t)image.loads[i].p_vaddr,
@@ -427,15 +431,11 @@ bool roundie_elf_validate_x86_64(const void *input, size_t size, roundie_elf_inf
             CHECK(index > 0 && index < symbol_count, "relocation-symbol-index");
             Elf64_Sym symbol;
             memcpy(&symbol, image.bytes + symbols_offset + index * sizeof(symbol), sizeof(symbol));
-            if (symbol.st_shndx == SHN_UNDEF) {
-                /* Checked above against the ABI's allowlist. */
-                CHECK(relocation.r_addend == 0, "relocation-import");
-            } else {
-                CHECK(type != R_X86_64_64 ||
-                      (relocation.r_addend >= 0 && symbol.st_value <= MAX_SPAN &&
-                       mapped(&image, symbol.st_value + (uint64_t)relocation.r_addend, 0, 0)), "relocation-value");
-                CHECK(type == R_X86_64_64 || relocation.r_addend == 0, "relocation-addend");
-            }
+            CHECK(symbol.st_shndx != SHN_UNDEF, "relocation-import");
+            CHECK(type != R_X86_64_64 ||
+                  (relocation.r_addend >= 0 && symbol.st_value <= MAX_SPAN &&
+                   mapped(&image, symbol.st_value + (uint64_t)relocation.r_addend, 0, 0)), "relocation-value");
+            CHECK(type == R_X86_64_64 || relocation.r_addend == 0, "relocation-addend");
         }
     }
     CHECK(relative_count <= leading_relative, "relative-count");

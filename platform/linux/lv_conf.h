@@ -8,7 +8,10 @@
 
 #define LV_COLOR_DEPTH 16
 #define LV_USE_STDLIB_MALLOC LV_STDLIB_BUILTIN
-#define LV_MEM_SIZE (64 * 1024)
+/* Twice the firmware pool (CONFIG_LV_MEM_SIZE_KILOBYTES): LVGL objects and
+ * styles are about twice as large with 64-bit pointers, and 48 KiB left so
+ * little free that creating a widget failed now and then. */
+#define LV_MEM_SIZE (96 * 1024)
 #define LV_DEF_REFR_PERIOD 33
 #define LV_DPI_DEF 130
 #define LV_USE_OS LV_OS_NONE

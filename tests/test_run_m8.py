@@ -50,10 +50,11 @@ class FakeDevice:
         self.reset_on_clock_call = None
         self.fail_select = False
         self.exit_works = True
+        self.face_home = False
         self.ota = dict(phase="IDLE", running="ota_0", boot="ota_0", other="ota_1", ota_state="VALID",
                         checked=1, passed=1, rollback=1, other_image=1, other_state="VALID",
                         other_elf=ELF_OLD, elf=ELF_NOW, version="0.8.0", last_error="", digest="")
-        self.elf = dict(allowed=1, busy=0, state=0, instance=0, abi=2, loader="1.3.5", error="",
+        self.elf = dict(allowed=1, busy=0, state=0, instance=0, abi=4, loader="2.1.0", error="",
                         over_budget=0, resources=[0, 0, 0, 0], users=0, value=0, ui_events=0,
                         rejected=0, after=[1, 1, 1, 1, 1], load_us=0, unload_us=0, dropped=0,
                         app_result=0, executed=0, control=[0, 0, 0])
@@ -99,7 +100,10 @@ class FakeDevice:
         if protocol == "ota":
             if operation == "RESTART":
                 self.down_until = self.clock.t + 3.0
-                self.nav = dict(self.nav, state="ACTIVE", selected=run_m8.HOME)
+                if self.face_home:
+                    self.nav = dict(self.nav, state="HOME", selected="")
+                else:
+                    self.nav = dict(self.nav, state="ACTIVE", selected=run_m8.HOME)
                 if self.restart_resets:
                     self.boot_t = self.down_until
             return dict(self.ota)
@@ -137,7 +141,18 @@ class FakeDevice:
                 raise DeviceError("select refused")
             self.nav.update(state="ACTIVE", selected=words[2], generation=self.nav["generation"] + 1)
         elif words[0] == "REFRESH":
+            # components/roundie_launcher/launcher.c: only from LIST or ERROR.
+            if self.nav["state"] not in ("LIST", "ERROR"):
+                raise DeviceError("launcher rejected (259)")
             self.nav["revision"] += 1
+        elif words[0] == "OPEN":
+            if self.nav["state"] != "HOME":
+                raise DeviceError("launcher rejected (259)")
+            self.nav["state"] = "LIST"
+        elif words[0] == "HOME":
+            if self.nav["state"] not in ("LIST", "ERROR"):
+                raise DeviceError("launcher rejected (259)")
+            self.nav.update(state="HOME", selected="")
         return dict(self.nav)
 
     def power_op(self, operation):
@@ -334,6 +349,20 @@ class ScenarioTests(RunnerTestCase):
         self.assertEqual(code, 0)
         self.assertEqual(fake.nav["generation"], 2)
 
+    def test_launcher_scenario_opens_the_list_from_the_face_home(self):
+        # Since 874c344 the watch face hosts Home (state HOME), which refuses
+        # REFRESH; the list is opened as the swipe up does and Home restored.
+        fake = self.device()
+        fake.face_home = True
+        fake.nav.update(state="HOME", selected="")
+        code, report = self.run_main("--only", "launcher", fake=fake)
+        step = self.step(report, "launcher")
+        self.assertEqual(step["status"], "PASS", step["details"])
+        self.assertEqual(code, 0)
+        self.assertEqual(fake.operations("launcher").count("OPEN"), 1)
+        self.assertEqual(fake.operations("launcher").count("HOME"), 1)
+        self.assertEqual(fake.nav["state"], "HOME")
+
     def test_launcher_waits_for_home_started_after_boot(self):
         # After boot the launcher shows LIST before home starts (seen on the
         # 1.85B, M8 run 3): a busy runtime there is home loading.
@@ -369,8 +398,8 @@ class ScenarioTests(RunnerTestCase):
 
     def test_missing_app_blocks_step(self):
         fake = self.device()
-        code, report = self.run_main("--apps", str(self.root / "no-apps"), "--only", "elf_hello", fake=fake)
-        step = self.step(report, "elf_hello")
+        code, report = self.run_main("--apps", str(self.root / "no-apps"), "--only", "elf_watch", fake=fake)
+        step = self.step(report, "elf_watch")
         self.assertEqual(step["status"], "BLOCKED")
         self.assertIn("is missing", step["details"]["reason"])
         self.assertEqual(report["outcome"], "BLOCKED")
@@ -455,6 +484,16 @@ class RestartTests(RunnerTestCase):
         self.assertIn("ACTIVE", step["details"]["home"]["state"])
         self.assertTrue(any(u.get("reset") for u in report["monitoring"]["uptime"]))
         self.assertGreaterEqual(self.clock.t, 3.0)
+
+    def test_restart_accepts_the_face_home(self):
+        fake = self.device()
+        fake.face_home = True
+        fake.nav.update(state="HOME", selected="")
+        code, report = self.run_main("--only", "restart", fake=fake)
+        step = self.step(report, "restart")
+        self.assertEqual(step["status"], "PASS", step["details"])
+        self.assertEqual(step["details"]["home"]["state"], "HOME")
+        self.assertEqual(code, 0)
 
     def test_restart_without_uptime_drop_fails(self):
         fake = self.device()

@@ -1,5 +1,6 @@
 #include <inttypes.h>
 #include <fcntl.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -7,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <sys/select.h>
 #include <sys/time.h>
 #include <unistd.h>
 
@@ -18,12 +20,16 @@
 #include "esp_log.h"
 #include "esp_ota_ops.h"
 #include "esp_psram.h"
+#include "esp_random.h"
 #include "esp_system.h"
 #include "esp_task_wdt.h"
 #include "esp_timer.h"
+#include "esp_vfs_eventfd.h"
 #include "nvs_flash.h"
+#include "nvs.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
 #include "lvgl.h"
 #include "roundie_board.h"
 #include "time_protocol.h"
@@ -34,12 +40,31 @@
 #include "ota_diagnostics.h"
 #include "recovery_diagnostics.h"
 #include "app_runtime.h"
+#include "roundie_elf.h"
+#include "roundie_trace.h"
+#include "roundie_elf_power.h"
+#include "roundie_elf_motion.h"
+#include "roundie_elf_input.h"
+#include "roundie_elf_ui.h"
+#include "roundie_elf_draw.h"
+#include "roundie_elf_random.h"
+#include "roundie_elf_deadline.h"
+#include "roundie_clock_port.h"
+#include "roundie_packages.h"
+#include "roundie_motion_sampler.h"
+#include "watchdog_gap.h"
+#include "input_latency.h"
+#include "roundie_elf_audio.h"
+#include "roundie_platform.h"
+#include "rep/rep4_motion.h"
+#include "rep/rep4_power.h"
 #include "elf_diagnostics.h"
 #include "package_diagnostics.h"
 #include "face_diagnostics.h"
 #include "roundie_watchface.h"
 #include "gui_diagnostics.h"
 #include "stall_probe.h"
+#include "heap_audit.h"
 #include "roundie_launcher.h"
 #include "roundie_app_ui.h"
 #include "power_manager.h"
@@ -49,6 +74,8 @@
 #include "roundie_elf_crash.h"
 #include "storage_mode_screen.h"
 #include "storage_import.h"
+#include "io_worker.h"
+#include "roundie_storage_io.h"
 #include "audio_diagnostics.h"
 #include "roundie_audio.h"
 #include "local_time.h"
@@ -81,7 +108,209 @@ _Static_assert(ROUNDIE_BOARD_DISPLAY_ALIGN == 1, "the direct path sends LVGL are
 #endif
 _Static_assert((ROUNDIE_BOARD_CAPABILITIES & ROUNDIE_BOARD_CAP_ROUND_DISPLAY) != 0,
                "the launcher and round UI need a round panel");
-#define GUI_DELAY_MAX_MS 10U
+/* E5b/E5b.1: the GUI sleeps until a wake (a touch interrupt or BOOT edge, an
+ * application UI command, transition or injected value, a launcher status
+ * change, an offered face, a power change) or its next deadline: the next
+ * LVGL timer and the earliest deadline of the power policy, the face, quick
+ * settings, the self-test and the visible sensor labels (gui_next_deadline).
+ * LVGL reads touch (LV_DEF_REFR_PERIOD) only while a touch is in progress.
+ * GUI_POLL_MS remains the period of what has no wake: the storage screen, and
+ * touch and BOOT on a board without their interrupts. */
+#define GUI_POLL_MS 33U
+/* A longer wait leaves the task watchdog (a waiting task cannot hang). */
+#define GUI_WATCHDOG_WAIT_MS 2000U
+/* A binary semaphore, not the GUI task's notification: that one is the LCD
+ * transfer completion (flush_done), which a wake must not satisfy. */
+static SemaphoreHandle_t gui_wake_semaphore;
+
+/* Any task (not an ISR), no lock held. */
+static void gui_wake(void)
+{
+    SemaphoreHandle_t semaphore = gui_wake_semaphore;
+    if (semaphore != NULL) {
+        (void)xSemaphoreGive(semaphore);
+    }
+}
+
+#if CONFIG_ROUNDIE_APP_RUNTIME
+/* Interrupt context, nothing else recorded: the launcher's frame copy
+ * completion. Returns whether a task was woken (the caller yields). */
+static bool gui_wake_isr(void)
+{
+    SemaphoreHandle_t semaphore = gui_wake_semaphore;
+    BaseType_t woken = pdFALSE;
+    if (semaphore != NULL) {
+        (void)xSemaphoreGiveFromISR(semaphore, &woken);
+    }
+    return woken == pdTRUE;
+}
+#endif
+
+#if CONFIG_ROUNDIE_APP_RUNTIME
+/* ABI 4 time and deadline services (section 12.11). The table is kept
+ * across a software restart; the timer wakes the GUI task, which fires. */
+static RTC_NOINIT_ATTR roundie_deadline_table_t deadline_table;
+static esp_timer_handle_t deadline_timer;
+
+static void deadline_due(void *context)
+{
+    (void)context;
+    gui_wake();
+}
+
+static void deadline_schedule(int64_t delay_us)
+{
+    if (deadline_timer == NULL) {
+        return;
+    }
+    (void)esp_timer_stop(deadline_timer); /* not running is not an error here */
+    if (delay_us >= 0) {
+        esp_err_t error = esp_timer_start_once(deadline_timer, (uint64_t)delay_us + 1000U);
+        if (error != ESP_OK) {
+            ESP_LOGE("deadline", "timer: %s", esp_err_to_name(error));
+        }
+    }
+}
+
+static bool deadline_wall(uint32_t *days, uint32_t *ms_of_day, int64_t *utc_seconds)
+{
+    roundie_elf_clock_t clock;
+    if (!roundie_local_time_sample(&clock, utc_seconds)) {
+        return false;
+    }
+    *days = clock.days;
+    *ms_of_day = clock.ms_of_day;
+    return true;
+}
+
+/* The system's alert: the tone preempts an application's audio stream. */
+static void deadline_alert(void)
+{
+#if CONFIG_ROUNDIE_POWER
+    roundie_power_wake_screen();
+    /* E4b gate: the notification within 500 ms of the wake made for it. */
+    int64_t woke = roundie_power_deadline_wake_us();
+    int64_t since = esp_timer_get_time() - woke;
+    if (woke != 0 && since < 10000000) {
+        ESP_LOGI("deadline", "notification %" PRId64 " ms after the wake", since / 1000);
+        roundie_power_deadline_alerted((uint32_t)(since / 1000) + 1U);
+    }
+#endif
+    /* The full system cap, 3 s: at 40 % (codec volume 20) a 1 s tone went
+     * unheard; measured by the microphone it was 15 dB below this. */
+    esp_err_t error = roundie_audio_play_tone(880, 3000, 100);
+    if (error != ESP_OK) {
+        ESP_LOGW("deadline", "tone: %s", esp_err_to_name(error));
+    }
+}
+
+/* The wall-clock alarms in NVS. system_worker writes them: a flash write
+ * must not run in the GUI task or in an application callback. */
+static atomic_bool deadline_store_dirty;
+static void system_worker_wake(void);
+
+static void deadline_changed(void)
+{
+    atomic_store(&deadline_store_dirty, true);
+    system_worker_wake();
+}
+
+static void deadline_persist(void)
+{
+    if (!atomic_exchange(&deadline_store_dirty, false)) {
+        return;
+    }
+    static roundie_deadline_store_t store;
+    static roundie_deadline_store_t stored;
+    roundie_elf_deadline4_export(&store);
+    nvs_handle_t handle;
+    esp_err_t error = nvs_open("deadline", NVS_READWRITE, &handle);
+    if (error == ESP_OK) {
+        size_t size = sizeof(stored);
+        /* Unchanged: no write. Nothing stored and nothing to store: none. */
+        esp_err_t read = nvs_get_blob(handle, "alarms", &stored, &size);
+        bool same = read == ESP_OK && size == sizeof(stored) && memcmp(&stored, &store, sizeof(store)) == 0;
+        if (!same && !(read == ESP_ERR_NVS_NOT_FOUND && store.count == 0)) {
+            error = nvs_set_blob(handle, "alarms", &store, sizeof(store));
+            if (error == ESP_OK) {
+                error = nvs_commit(handle);
+            }
+        }
+        nvs_close(handle);
+    }
+    if (error != ESP_OK) {
+        ESP_LOGE("deadline", "alarms not stored: %s", esp_err_to_name(error));
+    }
+}
+
+static void deadline_load(void)
+{
+    static roundie_deadline_store_t store;
+    size_t size = sizeof(store);
+    nvs_handle_t handle;
+    if (nvs_open("deadline", NVS_READONLY, &handle) != ESP_OK) {
+        return; /* nothing stored yet */
+    }
+    esp_err_t error = nvs_get_blob(handle, "alarms", &store, &size);
+    nvs_close(handle);
+    if (error == ESP_OK && (size != sizeof(store) || !roundie_elf_deadline4_import(&store))) {
+        ESP_LOGE("deadline", "stored alarms ignored: unknown version or damaged");
+    } else if (error == ESP_OK) {
+        ESP_LOGI("deadline", "stored alarms loaded: %" PRIu32, store.count);
+    }
+}
+
+static void deadline_start(void)
+{
+    const esp_timer_create_args_t timer = {.callback = deadline_due, .name = "deadline"};
+    esp_err_t error = esp_timer_create(&timer, &deadline_timer);
+    if (error != ESP_OK) {
+        ESP_LOGE("deadline", "timer: %s", esp_err_to_name(error));
+    }
+    static const roundie_elf_deadline_port_t port = {roundie_clock_port_retention_timer_us, deadline_schedule,
+                                                     deadline_wall, deadline_alert, deadline_changed};
+    roundie_elf_deadline4_configure(&port, &deadline_table);
+    deadline_load();
+}
+#endif
+
+/* Interrupt context: the board's touch and BOOT interrupts (E5b.1). */
+static void gui_wake_from_isr(void)
+{
+    roundie_input_latency_isr();
+    SemaphoreHandle_t semaphore = gui_wake_semaphore;
+    BaseType_t woken = pdFALSE;
+    if (semaphore != NULL) {
+        (void)xSemaphoreGiveFromISR(semaphore, &woken);
+    }
+    if (woken == pdTRUE) {
+        portYIELD_FROM_ISR();
+    }
+}
+
+/* E5b.1: the executor waits here for the GUI to complete a UI transition
+ * (roundie_ui_set_transition_wait). Its own semaphore: neither the GUI wake
+ * nor a task notification, which belong to other waits. */
+static SemaphoreHandle_t transition_semaphore;
+
+static void transition_block(uint32_t timeout_ms)
+{
+    TickType_t ticks = pdMS_TO_TICKS(timeout_ms);
+    if (ticks == 0) {
+        ticks = 1;
+    }
+    (void)xSemaphoreTake(transition_semaphore, ticks);
+}
+
+static void transition_done(void)
+{
+    (void)xSemaphoreGive(transition_semaphore);
+}
+
+/* LCD transfer errors, published by the GUI for the system worker's health
+ * log (E5b.1: the GUI no longer wakes for it). */
+static _Atomic unsigned gui_lcd_errors;
+#define GUI_PRIORITY 3
 
 static const char *TAG = "roundie";
 
@@ -147,6 +376,200 @@ static sensor_state_t sensors = {
 /* Wall time is valid only after a trusted sync (roundie_wall_clock.h,
  * docs/rtc-time-sync.md). */
 #define BOARD_HAS_RTC ((ROUNDIE_BOARD_CAPABILITIES & ROUNDIE_BOARD_CAP_RTC) != 0)
+
+/* ABI 4 power service (docs/device-services.md section 12.10): the board's
+ * battery senses and readings in board-neutral terms. */
+static uint32_t power4_features(void)
+{
+    const uint32_t senses = ROUNDIE_BOARD_BATTERY_SENSES;
+    uint32_t features = REP_POWER_F_BATTERY;
+    if ((senses & ROUNDIE_BOARD_BATTERY_PERCENT) != 0) {
+        features |= REP_POWER_F_PERCENT;
+    }
+    if ((senses & ROUNDIE_BOARD_BATTERY_VOLTAGE) != 0) {
+        features |= REP_POWER_F_VOLTAGE;
+    }
+    if ((senses & ROUNDIE_BOARD_BATTERY_CURRENT) != 0) {
+        features |= REP_POWER_F_CURRENT;
+    }
+    if ((senses & ROUNDIE_BOARD_BATTERY_TEMPERATURE) != 0) {
+        features |= REP_POWER_F_TEMPERATURE;
+    }
+    if ((senses & ROUNDIE_BOARD_BATTERY_EXTERNAL_POWER) != 0) {
+        features |= REP_POWER_F_SOURCE;
+    }
+    if ((senses & ROUNDIE_BOARD_BATTERY_CHARGE_DONE) != 0) {
+        features |= REP_POWER_F_FULL;
+    }
+#if CONFIG_ROUNDIE_POWER
+    /* Leases act through the power manager's GUI half (power_gui.c). */
+    features |= REP_POWER_F_LEASE_KEEP_SCREEN_ON | REP_POWER_F_LEASE_BRIGHTNESS;
+#endif
+    return features;
+}
+
+/* ABI 4 motion service (section 12.9): the sampler runs the IMU only while
+ * an application's subscription asks for it, and waits without a timeout
+ * otherwise (no wake-up, sensor disabled). */
+static TaskHandle_t motion_task;
+
+/* E5b.1: after a failed read, start or stop the sampler waits before the
+ * next attempt, doubling from ROUNDIE_MOTION_RETRY_MIN_MS to _MAX_MS. On an
+ * address NACK the IDF 6.1 I2C master busy-waits until the bus is idle, up to
+ * the transfer timeout (esp_driver_i2c/i2c_master.c, s_i2c_send_commands), and
+ * this task runs at priority 4 on the executor's core: retried at the sample
+ * period it could starve the executor (docs/performance-tracing.md). The
+ * decisions are host-tested (roundie_motion_sampler.h, E5b.2). */
+static void motion_demand_changed(void)
+{
+    if (motion_task != NULL) {
+        xTaskNotifyGive(motion_task);
+    }
+}
+
+static void motion_sampler(void *argument)
+{
+    roundie_board_t *board = argument;
+    roundie_motion_sampler_t sampler;
+    roundie_motion_sampler_init(&sampler);
+    /* Power-down until a subscription asks: done here, not at board start,
+     * because the chip needs 15 ms after its reset and runs its accelerometer
+     * once first (components/roundie_board/qmi8658.h). */
+    esp_err_t idle = roundie_board_motion_stop(board);
+    if (idle != ESP_OK) {
+        ESP_LOGW(TAG, "Motion power-down: %s", esp_err_to_name(idle));
+    }
+    TickType_t wake = xTaskGetTickCount();
+    for (;;) {
+        uint32_t period_us = 0;
+        uint32_t sensors = roundie_elf_motion4_demand(&period_us);
+        if (roundie_motion_sampler_differs(&sampler, sensors, period_us)) {
+            esp_err_t error = ESP_OK;
+            if (sensors == 0) {
+                error = roundie_board_motion_stop(board);
+            } else {
+                error = roundie_board_motion_start(board, (sensors & REP_MOTION_SENSOR_GYRO) != 0, period_us);
+            }
+            if (error != ESP_OK && sampler.retry_ms == 0) {
+                /* A retried start or stop is logged once. */
+                ESP_LOGE(TAG, "Motion %s: %s", sensors == 0 ? "stop" : "start", esp_err_to_name(error));
+            }
+            uint32_t wait_ms = roundie_motion_sampler_applied(&sampler, sensors, period_us, error == ESP_OK);
+            wake = xTaskGetTickCount();
+            if (wait_ms > 0) {
+                /* A demand change (its notification) ends the wait early. */
+                (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(wait_ms));
+                continue;
+            }
+        }
+        if (!sampler.running) {
+            (void)ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+            continue;
+        }
+        roundie_motion_reading_t reading;
+        ROUNDIE_TRACE_BEGIN(ROUNDIE_TRACE_MOTION_READ);
+        esp_err_t error = roundie_board_motion_read(board, &reading);
+        ROUNDIE_TRACE_END(ROUNDIE_TRACE_MOTION_READ);
+        roundie_motion_read_t result = ROUNDIE_MOTION_READ_OK;
+        if (error == ESP_ERR_INVALID_STATE) {
+            result = ROUNDIE_MOTION_READ_NOT_RUNNING;
+        } else if (error != ESP_OK) {
+            result = ROUNDIE_MOTION_READ_FAILED;
+        }
+        if (error == ESP_OK) {
+            roundie_elf_motion_sample_t sample = {
+                .accel_valid = reading.accel_valid,
+                .gyro_valid = reading.gyro_valid,
+                .sampled_us = roundie_time_us(),
+            };
+            memcpy(sample.accel_mg, reading.accel_mg, sizeof(sample.accel_mg));
+            memcpy(sample.gyro_ddps, reading.gyro_ddps, sizeof(sample.gyro_ddps));
+            roundie_elf_motion4_update(&sample);
+        } else if (!sampler.read_failed || result == ROUNDIE_MOTION_READ_NOT_RUNNING) {
+            /* Logged once per run: a sample is simply missed, or the sensor
+             * the driver stopped is started again. */
+            ESP_LOGW(TAG, "Motion read: %s%s", esp_err_to_name(error),
+                     result == ROUNDIE_MOTION_READ_NOT_RUNNING ? " (sensor stopped, restarting)" : "");
+        }
+        uint32_t wait_ms = roundie_motion_sampler_read_done(&sampler, result);
+        if (wait_ms > 0) {
+            /* A demand change (its notification) ends the wait early. */
+            (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(wait_ms));
+            wake = xTaskGetTickCount();
+            continue;
+        }
+        TickType_t ticks = pdMS_TO_TICKS(sampler.run_period_us / 1000U);
+        if (ticks == 0) {
+            ticks = 1;
+        }
+        TickType_t elapsed = xTaskGetTickCount() - wake;
+        if (elapsed >= ticks) {
+            /* Behind schedule (a slow read): restart the period instead of
+             * reading back to back to catch up. */
+            wake = xTaskGetTickCount();
+            continue;
+        }
+        wake += ticks;
+        /* A demand change (its notification: the instance stopped or was
+         * suspended, EABI-F D1) ends the wait early, so the sensor stops now
+         * rather than after the period. The period restarts from the
+         * notification. */
+        if (ulTaskNotifyTake(pdTRUE, ticks - elapsed) > 0) {
+            wake = xTaskGetTickCount();
+        }
+    }
+}
+
+static void motion4_start(roundie_board_t *board)
+{
+    roundie_motion_limits_t limits;
+    if ((ROUNDIE_BOARD_CAPABILITIES & ROUNDIE_BOARD_CAP_MOTION) == 0 || !roundie_board_motion_limits(board, &limits)) {
+        return;
+    }
+    /* On the executor's core: woken from the other core, the executor ran
+     * 3.4 ms (mean) after the post; from this core 0.15 ms (1.85B,
+     * docs/device-services.md section 12.9; the cause is a separate,
+     * open audit). The stack used 1328 bytes with a log call. */
+    if (xTaskCreatePinnedToCore(motion_sampler, "motion", 2560, board, 4, &motion_task, ROUNDIE_ELF_EXECUTOR_CORE) !=
+        pdPASS) {
+        ESP_LOGE(TAG, "Motion sampler creation failed; the motion service stays absent");
+        return;
+    }
+    const roundie_elf_motion_config_t config = {
+        .sensors = REP_MOTION_SENSOR_ACCEL | (limits.gyro ? REP_MOTION_SENSOR_GYRO : 0U),
+        .period_min_us = limits.period_min_us,
+        .period_max_us = limits.period_max_us,
+        .accel_range_mg = limits.accel_range_mg,
+        .gyro_range_dps = limits.gyro_range_dps,
+        .demand_changed = motion_demand_changed,
+    };
+    roundie_elf_motion4_configure(&config);
+}
+
+static void power4_publish(const roundie_battery_sample_t *battery)
+{
+    roundie_elf_power_sample_t sample;
+    memset(&sample, 0, sizeof(sample));
+    sample.answered = battery->state == ROUNDIE_SENSOR_VALID || battery->state == ROUNDIE_SENSOR_UNCALIBRATED ||
+        battery->state == ROUNDIE_SENSOR_BATTERY_ABSENT;
+    sample.present = battery->battery_present;
+    sample.percent_valid = battery->soc_valid;
+    sample.estimated = battery->state != ROUNDIE_SENSOR_VALID;
+    sample.voltage_valid = battery->voltage_valid;
+    sample.current_valid = battery->current_valid;
+    sample.temperature_valid = battery->temperature_valid;
+    sample.charging = battery->charging;
+    sample.external_power_valid = battery->external_power_valid;
+    sample.external_power = battery->external_power;
+    sample.charge_done_valid = battery->charge_done_valid;
+    sample.charge_done = battery->charge_done;
+    sample.percent = battery->soc_percent;
+    sample.voltage_mv = battery->voltage_mv;
+    sample.current_ma = battery->current_ma;
+    sample.temperature_deci_c = (int16_t)battery->temperature_deci_c;
+    sample.sampled_us = battery->observed_us;
+    roundie_elf_power4_update(&sample);
+}
 
 static const char *sensor_state_name(roundie_sensor_state_t state)
 {
@@ -300,7 +723,7 @@ static void poll_time_commands(int serial_fd, sensor_state_t *shared,
         frame->discard = true; /* Never execute a suffix of an expired frame. */
     }
     char bytes[256];
-    ssize_t count = read(serial_fd, bytes, sizeof(bytes));
+    ssize_t count = read(serial_fd, bytes, sizeof(bytes)); /* vfs-ok: /dev/secondary */
     for (ssize_t i = 0; i < count; i++) {
         if (frame->used == 0) {
             *started_us = now;
@@ -332,14 +755,10 @@ static void poll_time_commands(int serial_fd, sensor_state_t *shared,
                 } else
 #endif
 #if CONFIG_ROUNDIE_DEV_ELF
-                if (strncmp(frame->line, "!RP1 ", 5) == 0) {
-                    roundie_package_command(frame->line, frame->discard);
-                } else
-                if (strncmp(frame->line, "!RF1 ", 5) == 0) {
-                    roundie_face_command(frame->line, frame->discard);
-                } else
-                if (strncmp(frame->line, "!RE1 ", 5) == 0) {
-                    roundie_elf_command(frame->line, frame->discard);
+                /* /storage lines belong to io_worker; never wait for it. */
+                if (strncmp(frame->line, "!RP1 ", 5) == 0 || strncmp(frame->line, "!RF1 ", 5) == 0 ||
+                    strncmp(frame->line, "!RE1 ", 5) == 0) {
+                    roundie_io_worker_forward(frame->line, frame->discard);
                 } else
 #endif
                 {
@@ -355,6 +774,84 @@ static void poll_time_commands(int serial_fd, sensor_state_t *shared,
     }
 }
 #endif
+
+/* E5b: system_worker sleeps until a USB line arrives, a wake, or its next
+ * deadline: the 5 s sensor sample, or the heartbeat. The heartbeat bounds the
+ * sleep for what has no wake: its task watchdog (CONFIG_ESP_TASK_WDT_TIMEOUT_S),
+ * BootGuard's ticks and persistence sync, and the OTA claim release. While the
+ * boot check, an OTA transfer, a deferred Safe Mode restart or a power command
+ * or sleep is in progress it polls every SYSTEM_BUSY_MS, as before E5b.
+ *
+ * E5b.1: SYSTEM_HEARTBEAT_MS applies only until BootGuard is STABLE, whose
+ * operational-stability transition is a tick here. Afterwards nothing above
+ * needs it: the BootGuard latch is only changed by this worker (recovery
+ * commands, the power worker, the OTA verdict) and synced in the same pass,
+ * OTA work runs in busy mode, and the 5 s sensor sample wakes the worker well
+ * inside the 10 s watchdog. SYSTEM_IDLE_HEARTBEAT_MS is therefore that sample
+ * period, so a STABLE idle system wakes this worker once per sample. */
+#define SYSTEM_HEARTBEAT_MS 1000
+#define SYSTEM_IDLE_HEARTBEAT_MS 5000
+#define SYSTEM_BUSY_MS 10
+static int system_wake_fd = -1;
+
+#if CONFIG_ROUNDIE_POWER
+/* Any task, no lock held. Before the worker's eventfd exists it does nothing;
+ * the worker polls once at the top of its loop. Only the power manager wakes
+ * the worker; without it USB input and the deadlines remain. */
+static void system_worker_wake(void)
+{
+    if (system_wake_fd >= 0) {
+        uint64_t one = 1;
+        (void)write(system_wake_fd, &one, sizeof(one)); /* vfs-ok: eventfd */
+    }
+}
+#endif
+
+static void system_worker_wake_init(void)
+{
+    esp_vfs_eventfd_config_t config = ESP_VFS_EVENTD_CONFIG_DEFAULT();
+    config.max_fds = 1;
+    esp_err_t error = esp_vfs_eventfd_register(&config);
+    if (error == ESP_OK) {
+        system_wake_fd = eventfd(0, 0);
+    }
+    if (system_wake_fd < 0) {
+        /* Without it the worker keeps the 10 ms poll of before E5b. */
+        ESP_LOGE(TAG, "System worker wake: %s", esp_err_to_name(error == ESP_OK ? ESP_FAIL : error));
+        return;
+    }
+#if CONFIG_ROUNDIE_POWER
+    roundie_power_set_worker_wake(system_worker_wake);
+#endif
+}
+
+/* Blocks up to wait_ms for USB input (serial_fd, -1: none) or a wake. */
+static void system_worker_wait(int serial_fd, uint32_t wait_ms)
+{
+    if (system_wake_fd < 0) {
+        vTaskDelay(pdMS_TO_TICKS(SYSTEM_BUSY_MS));
+        return;
+    }
+    fd_set readable;
+    FD_ZERO(&readable);
+    FD_SET(system_wake_fd, &readable);
+    int highest = system_wake_fd;
+    if (serial_fd >= 0) {
+        FD_SET(serial_fd, &readable);
+        if (serial_fd > highest) {
+            highest = serial_fd;
+        }
+    }
+    struct timeval timeout = {
+        .tv_sec = (time_t)(wait_ms / 1000U),
+        .tv_usec = (suseconds_t)((wait_ms % 1000U) * 1000U),
+    };
+    int ready = select(highest + 1, &readable, NULL, NULL, &timeout);
+    if (ready > 0 && FD_ISSET(system_wake_fd, &readable)) {
+        uint64_t count;
+        (void)read(system_wake_fd, &count, sizeof(count)); /* vfs-ok: eventfd, resets it */
+    }
+}
 
 static void sensor_worker(void *argument)
 {
@@ -389,7 +886,7 @@ static void sensor_worker(void *argument)
     } else if (usb_error == ESP_OK) {
         usb_serial_jtag_vfs_use_driver();
         usb_serial_jtag_vfs_set_rx_line_endings(ESP_LINE_ENDINGS_LF);
-        serial_fd = open("/dev/secondary", O_RDWR | O_NONBLOCK);
+        serial_fd = open("/dev/secondary", O_RDWR | O_NONBLOCK); /* vfs-ok: /dev/secondary */
     } else {
         ESP_LOGE(TAG, "Development RTC USB driver: %s", esp_err_to_name(usb_error));
     }
@@ -410,43 +907,81 @@ static void sensor_worker(void *argument)
     if (watchdog_error != ESP_OK) {
         ESP_LOGE(TAG, "System worker watchdog: %s", esp_err_to_name(watchdog_error));
     }
-#if CONFIG_ROUNDIE_APP_RUNTIME
-    /* Home is the system WatchFaceHost (docs/watch-face-platform.md). The one
-     * normal trial after Safe Mode starts on the list and shows only the
-     * built-in face: no installed face may have caused the failure again. */
-    roundie_boot_status_t boot_status;
-    roundie_boot_status(&boot_status);
-    roundie_app_runtime_faces_init(boot_status.trial);
-    roundie_launcher_set_home_face(!boot_status.trial);
-#endif
+    roundie_watchdog_gap_subscribed(ROUNDIE_WATCHDOG_GAP_SYSTEM);
+    system_worker_wake_init();
     int64_t next_sample_us = esp_timer_get_time() + 5000000;
+    int64_t next_health_log_us = esp_timer_get_time() + 300000000;
+    bool busy = true;
+    bool stable = false;
+#if CONFIG_ROUNDIE_APP_RUNTIME
+    bool admission = false;
+#endif
     for (;;) {
         if (watchdog_error == ESP_OK) {
             esp_task_wdt_reset();
+            roundie_watchdog_gap_fed(ROUNDIE_WATCHDOG_GAP_SYSTEM);
         }
-        vTaskDelay(pdMS_TO_TICKS(10));
+        uint32_t wait_ms = SYSTEM_BUSY_MS;
+        int64_t until_sample_ms = (next_sample_us - esp_timer_get_time()) / 1000;
+        if (!busy) {
+            wait_ms = stable ? SYSTEM_IDLE_HEARTBEAT_MS : SYSTEM_HEARTBEAT_MS;
+            if (until_sample_ms < (int64_t)wait_ms) {
+                wait_ms = until_sample_ms > SYSTEM_BUSY_MS ? (uint32_t)until_sample_ms : SYSTEM_BUSY_MS;
+            }
+        }
+#if CONFIG_ROUNDIE_DEV_TIME_SYNC || CONFIG_ROUNDIE_RECOVERY_USB
+        system_worker_wait(serial_fd, wait_ms);
+#else
+        system_worker_wait(-1, wait_ms);
+#endif
         roundie_ota_poll(esp_timer_get_time());
         roundie_ota_status_t ota_health;
         roundie_ota_snapshot(&ota_health);
         if (ota_health.boot_checked && !ota_health.boot_passed && !roundie_recovery_active()) {
             roundie_boot_enter_safe(ROUNDIE_SAFE_GUI);
         }
-        roundie_recovery_poll(esp_timer_get_time());
+        busy = !ota_health.boot_checked || ota_health.phase != ROUNDIE_OTA_IDLE;
 #if CONFIG_ROUNDIE_APP_RUNTIME
-        roundie_app_runtime_poll(esp_timer_get_time());
-        roundie_storage_import_poll(esp_timer_get_time());
-        roundie_launcher_poll(roundie_app_runtime_allowed(), roundie_app_runtime_upload_busy());
+        /* The OTA claim (OTA BEGIN) ends when the OTA manager is idle again. */
+        if (roundie_storage_claim_ota_active() && ota_health.phase == ROUNDIE_OTA_IDLE) {
+            roundie_storage_claim_ota_release();
+        }
 #endif
+        busy = roundie_recovery_poll(esp_timer_get_time()) || busy;
 #if CONFIG_ROUNDIE_POWER
-        /* May sleep this worker; it owns every Flash writer, so none is
-         * in progress. Returns after wake with the watchdog restarted. */
-        roundie_power_worker_poll(esp_timer_get_time());
+        /* May sleep this worker. io_worker owns the /storage writers and is
+         * parked at a chunk boundary before sleep (bounded wait). Returns after
+         * wake with the watchdog restarted. */
+        busy = roundie_power_worker_poll(esp_timer_get_time()) || busy;
+#endif
+        roundie_boot_status_t boot_state;
+        roundie_boot_status(&boot_state);
+        stable = boot_state.stage == ROUNDIE_BOOT_STABLE;
+#if CONFIG_ROUNDIE_APP_RUNTIME
+        /* E5b.1: every input of the admission policy (BootGuard stage, OTA
+         * phase and claim, USB storage mode) changes in this worker, so it
+         * wakes io_worker on a change instead of io_worker polling for it. */
+        bool admitted = roundie_app_runtime_allowed();
+        if (admitted != admission) {
+            admission = admitted;
+            roundie_io_worker_wake();
+        }
 #endif
 #if CONFIG_ROUNDIE_DEV_TIME_SYNC || CONFIG_ROUNDIE_RECOVERY_USB
         if (serial_fd >= 0) {
             poll_time_commands(serial_fd, shared, &frame, &started_us);
         }
 #endif
+        if (esp_timer_get_time() >= next_health_log_us) {
+            ESP_LOGI(TAG,
+                     "Health SRAM free/largest %zu/%zu, PSRAM free/largest %zu/%zu, LCD errors %u",
+                     heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                     heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                     heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+                     heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM),
+                     atomic_load(&gui_lcd_errors));
+            next_health_log_us = esp_timer_get_time() + 300000000;
+        }
         if (esp_timer_get_time() < next_sample_us) {
             continue;
         }
@@ -461,7 +996,11 @@ static void sensor_worker(void *argument)
         roundie_battery_sample_t battery;
         roundie_board_rtc_read(shared->board, &rtc);
         roundie_board_battery_read(shared->board, &battery);
+        power4_publish(&battery);
         roundie_wall_clock_poll(&rtc);
+#if CONFIG_ROUNDIE_APP_RUNTIME
+        deadline_persist();
+#endif
         if (rtc.state != last_rtc) {
             ESP_LOGI(TAG, "RTC %s, OS=%u, error=%s",
                      sensor_state_name(rtc.state), rtc.oscillator_stopped,
@@ -663,6 +1202,7 @@ static void wait_for_display(lv_display_t *display)
 static void flush_display(lv_display_t *display, const lv_area_t *area,
                           uint8_t *pixels)
 {
+    roundie_input_latency_flush();
     gui_state_t *state = lv_display_get_user_data(display);
     if (state->display_fault) {
         lv_display_flush_ready(display);
@@ -813,6 +1353,7 @@ static void wait_for_scaled_display(lv_display_t *display)
  * chunk transfers; only the last strip of a refresh keeps flushing set. */
 static void flush_scaled(lv_display_t *display, const lv_area_t *area, uint8_t *pixels)
 {
+    roundie_input_latency_flush();
     gui_state_t *state = lv_display_get_user_data(display);
     if (state->display_fault) {
         state->carry.active = false;
@@ -914,6 +1455,7 @@ static void display_event(lv_event_t *event)
 
 static void read_touch(lv_indev_t *device, lv_indev_data_t *data)
 {
+    roundie_input_latency_read();
     gui_state_t *state = lv_indev_get_user_data(device);
     bool pressed = false;
     uint16_t x = state->last_x;
@@ -964,6 +1506,47 @@ static void read_touch(lv_indev_t *device, lv_indev_data_t *data)
         } else {
             lv_label_set_text(state->touch_label, "Touch released");
         }
+    }
+}
+
+/* E5b.1, GUI task: whether LVGL must keep reading touch: a touch interrupt
+ * awaits its read, a press is tracked until its release, or the power policy
+ * withholds a touch until it ends. A scroll throw after the release is an
+ * LVGL animation and needs no reads. */
+static bool touch_in_progress(gui_state_t *state, lv_indev_t *input)
+{
+    if (roundie_board_touch_active(state->board)) {
+        return true;
+    }
+    if (lv_indev_get_state(input) == LV_INDEV_STATE_PRESSED) {
+        return true;
+    }
+#if CONFIG_ROUNDIE_POWER
+    if (roundie_power_gui_touch_held()) {
+        return true;
+    }
+#endif
+    return false;
+}
+
+static int64_t earliest(int64_t first, int64_t second)
+{
+    return first < second ? first : second;
+}
+
+/* E5b.1: a GUI wait longer than GUI_WATCHDOG_WAIT_MS leaves the task watchdog
+ * and rejoins it on wake. */
+static void gui_watchdog(bool subscribe)
+{
+    esp_err_t error = subscribe ? esp_task_wdt_add(NULL) : esp_task_wdt_delete(NULL);
+    if (error != ESP_OK) {
+        ESP_LOGE(TAG, "GUI watchdog %s: %s", subscribe ? "add" : "delete", esp_err_to_name(error));
+        roundie_boot_diag_restart_site(ROUNDIE_RESTART_SITE_GUI_WATCHDOG, esp_timer_get_time());
+        esp_restart();
+        abort();
+    }
+    if (subscribe) {
+        roundie_watchdog_gap_subscribed(ROUNDIE_WATCHDOG_GAP_GUI);
     }
 }
 
@@ -1083,6 +1666,20 @@ static void make_color_swatches(lv_obj_t *parent)
     }
 }
 
+/* E5b.1: a spinner animates only while its screen is shown. This screen
+ * stays alive behind the watch face and launcher, and its animation would
+ * keep LVGL's timer due every refresh period on a static display. */
+static void spinner_follow_screen(lv_event_t *event)
+{
+    lv_obj_t *screen = lv_event_get_current_target(event);
+    lv_obj_t *spinner = lv_event_get_user_data(event);
+    if (lv_screen_active() == screen) {
+        lv_spinner_set_anim_duration(spinner, lv_spinner_get_anim_duration(spinner));
+    } else {
+        lv_anim_delete(spinner, NULL);
+    }
+}
+
 static void make_screen(gui_state_t *state,
                         const roundie_board_status_t *status,
                         uint32_t flash_bytes, size_t psram_bytes)
@@ -1154,6 +1751,14 @@ static void make_screen(gui_state_t *state,
     lv_obj_t *spinner = lv_spinner_create(screen);
     lv_obj_set_size(spinner, 25, 25);
     lv_obj_align(spinner, LV_ALIGN_BOTTOM_MID, 0, -12);
+    /* The Safe Mode switch rebuilds this screen: drop the old spinner's. */
+    while (lv_obj_remove_event_cb(screen, spinner_follow_screen) != 0) {
+    }
+    lv_obj_add_event_cb(screen, spinner_follow_screen, LV_EVENT_SCREEN_LOADED, spinner);
+    lv_obj_add_event_cb(screen, spinner_follow_screen, LV_EVENT_SCREEN_UNLOADED, spinner);
+    if (lv_screen_active() != screen) {
+        lv_anim_delete(spinner, NULL);
+    }
 }
 
 static void headless_recovery(void)
@@ -1171,11 +1776,22 @@ static void headless_recovery(void)
 void app_main(void)
 {
     const esp_app_desc_t *description = esp_app_get_description();
-    roundie_boot_begin(roundie_boot_reset_class(), description->app_elf_sha256);
-    roundie_boot_diag_begin(esp_reset_reason(), description->app_elf_sha256);
+    roundie_heap_audit_start();
     roundie_elf_crash_boot();
+    roundie_elf_crash_firmware(description->app_elf_sha256);
     roundie_elf_crash_report_t crash;
-    if (roundie_elf_crash_last(&crash) && crash.fault) {
+    const bool crash_recorded = roundie_elf_crash_last(&crash) && crash.fault;
+    /* A panic or watchdog reset whose own crash record (fresh: no earlier
+     * boot read it) places the fault in the loaded application blocks that
+     * image instead of entering Safe Mode (docs/safe-mode.md, "Application
+     * faults"); BootGuard also matches the record's ELF digest with the image
+     * it saw launched. */
+    const roundie_reset_class_t reset_class = roundie_boot_reset_class();
+    const uint8_t *fault_digest = roundie_elf_crash_attributed_digest(
+        reset_class == ROUNDIE_RESET_PANIC || reset_class == ROUNDIE_RESET_WATCHDOG);
+    roundie_boot_begin(reset_class, description->app_elf_sha256, fault_digest);
+    roundie_boot_diag_begin(esp_reset_reason(), description->app_elf_sha256);
+    if (crash_recorded) {
         uint32_t elf_pc = 0;
         int section = crash.loaded ? roundie_elf_crash_locate(&crash.context, crash.details.pc, &elf_pc) : -1;
         ESP_LOGW(TAG, "Previous panic: pc=0x%08" PRIx32 " cause=%" PRIu32 " vaddr=0x%08" PRIx32
@@ -1198,7 +1814,7 @@ void app_main(void)
     /* Diagnostic ring of reset reasons; never read by BootGuard. */
     roundie_boot_history_record(nvs_error == ESP_OK);
     roundie_local_time_init(nvs_error == ESP_OK, roundie_wall_clock_valid);
-    roundie_elf_set_clock_source(roundie_local_time_now);
+    roundie_elf_set_firmware_version(esp_app_get_description()->version);
     roundie_boot_status_t boot;
     roundie_boot_status(&boot);
     ESP_LOGI(TAG, "BootGuard reset=%lu retained=%u failures=%lu safe=%u reason=%s trial=%u fault_remaining=%lu",
@@ -1206,6 +1822,9 @@ void app_main(void)
         roundie_boot_reason_name(boot.reason), boot.trial, (unsigned long)boot.fault_remaining);
     if (boot.fault_app[0] != '\0') {
         ESP_LOGW(TAG, "Previous session failed with package %s loaded", boot.fault_app);
+    }
+    if (boot.app_blocked && !boot.safe) {
+        ESP_LOGW(TAG, "Package %s faulted and is blocked until it is updated, removed or unblocked", boot.fault_app);
     }
     /* One-shot request, read and cleared here so any failure returns to normal
      * mode. Only a planned software restart outside Safe Mode starts it. */
@@ -1235,6 +1854,12 @@ void app_main(void)
     /* RP1 adds nested validation/hash/VFS calls. Budget 12 KiB, then observe
      * the worker high-water mark through RP1 instead of assuming host stacks
      * establish the Xtensa call-chain margin. */
+    /* io_worker takes over /storage from the main task (docs/storage-io.md). */
+    esp_err_t io_error = roundie_io_worker_start();
+    if (io_error != ESP_OK) {
+        roundie_boot_enter_safe(ROUNDIE_SAFE_CORE);
+        ESP_LOGE(TAG, "io_worker creation failed: %s; /storage lines answer BUSY", esp_err_to_name(io_error));
+    }
     if (xTaskCreate(sensor_worker, "system_worker", 12288, &sensors, 4, &sensor_task) != pdPASS) {
         roundie_boot_diag_safe_site(ROUNDIE_SAFE_SITE_SYSTEM_WORKER);
         roundie_boot_enter_safe(ROUNDIE_SAFE_CORE);
@@ -1274,7 +1899,10 @@ void app_main(void)
     /* Speaker output: normal mode only; a failure leaves audio off and changes nothing else. */
     if ((ROUNDIE_BOARD_CAPABILITIES & ROUNDIE_BOARD_CAP_SPEAKER) != 0 &&
         !roundie_recovery_active() && !storage_mode) {
-        roundie_audio_init(board);
+        if (roundie_audio_init(board) == ESP_OK) {
+            roundie_elf_audio4_configure(); /* section 12.6 */
+            roundie_elf_audio_in4_configure(); /* section 12.8 */
+        }
     }
 #endif
     /* Startup samples remain private until the complete board is published. */
@@ -1282,6 +1910,32 @@ void app_main(void)
     roundie_battery_sample_t initial_battery;
     roundie_board_rtc_read(board, &initial_rtc);
     roundie_board_battery_read(board, &initial_battery);
+    roundie_elf_power4_configure(power4_features());
+    power4_publish(&initial_battery);
+#if CONFIG_ROUNDIE_POWER
+    /* ABI 4 display service (section 12.3); power_gui.c reports its state. */
+    const roundie_elf_display_config_t display4 = {
+        CANVAS_WIDTH, CANVAS_HEIGHT, (ROUNDIE_BOARD_CAPABILITIES & ROUNDIE_BOARD_CAP_ROUND_DISPLAY) != 0,
+        (ROUNDIE_BOARD_CAPABILITIES & ROUNDIE_BOARD_CAP_EMISSIVE_DISPLAY) != 0, true,
+    };
+    roundie_elf_display4_configure(&display4);
+#endif
+    /* ABI 4 input service (section 12.4): the launcher's application surface
+     * reports the pointer. */
+    roundie_elf_input4_configure(CANVAS_WIDTH, CANVAS_HEIGHT);
+    /* ABI 4 ui service (section 12.2): widgets through the app UI bridge. */
+    roundie_elf_ui4_configure(CANVAS_WIDTH, CANVAS_HEIGHT);
+    /* Package resources (resource_load): io_worker reads them. */
+    roundie_elf_draw4_set_resource_reader(roundie_packages_resource_read);
+    roundie_elf_draw4_configure(CANVAS_WIDTH, CANVAS_HEIGHT);
+    /* ABI 4 random service (section 12.13): the hardware generator. */
+    roundie_elf_random4_configure(esp_fill_random);
+#if CONFIG_ROUNDIE_APP_RUNTIME
+    deadline_start();
+#endif
+    if (!roundie_recovery_active() && !storage_mode) {
+        motion4_start(board);
+    }
     ESP_LOGI(TAG, "RTC startup: %s, OS=%u, error=%s",
              sensor_state_name(initial_rtc.state), initial_rtc.oscillator_stopped,
              esp_err_to_name(initial_rtc.error));
@@ -1437,11 +2091,46 @@ void app_main(void)
     if (error != ESP_OK) {
         ESP_LOGE(TAG, "Backlight start: %s", esp_err_to_name(error));
     }
+    /* V1 (P1 step 4, docs/storage-io.md): the GUI above the executor (2) and
+     * io_worker (1), below system_worker (4). */
+    vTaskPrioritySet(NULL, GUI_PRIORITY);
     error = esp_task_wdt_add(NULL);
     if (error != ESP_OK) {
         ESP_LOGE(TAG, "GUI watchdog registration: %s", esp_err_to_name(error));
         headless_recovery();
     }
+    roundie_watchdog_gap_subscribed(ROUNDIE_WATCHDOG_GAP_GUI);
+    gui_wake_semaphore = xSemaphoreCreateBinary();
+    if (gui_wake_semaphore == NULL) {
+        ESP_LOGE(TAG, "GUI wake semaphore: no memory");
+        headless_recovery();
+    }
+    transition_semaphore = xSemaphoreCreateBinary();
+    if (transition_semaphore == NULL) {
+        ESP_LOGE(TAG, "UI transition semaphore: no memory");
+        headless_recovery();
+    }
+    roundie_ui_set_gui_wake(gui_wake);
+    roundie_gui_set_wake(gui_wake);
+    roundie_ui_set_transition_wait(transition_block, transition_done);
+#if CONFIG_ROUNDIE_APP_RUNTIME
+    roundie_launcher_set_gui_wake(gui_wake);
+    roundie_launcher_set_gui_wake_from_isr(gui_wake_isr);
+    roundie_watchface_set_gui_wake(gui_wake);
+    roundie_elf_power4_set_gui_wake(gui_wake);
+    roundie_elf_draw4_set_gui_wake(gui_wake);
+#endif
+    /* E5b.1: with interrupts for every input, LVGL reads touch only while a
+     * touch is in progress; otherwise GUI_POLL_MS polls touch and BOOT. */
+    bool inputs_interrupt = roundie_board_set_input_wake(board, gui_wake_from_isr);
+    lv_timer_t *touch_timer = NULL;
+    if (input != NULL && inputs_interrupt) {
+        touch_timer = lv_indev_get_read_timer(input);
+    }
+    ESP_LOGI(TAG, "GUI input: %s", touch_timer != NULL ? "interrupts" : "polled");
+#if CONFIG_ROUNDIE_POWER
+    roundie_power_set_gui_wake(gui_wake);
+#endif
     portENTER_CRITICAL(&sensors.lock);
     sensors.board = board;
     sensors.rtc = initial_rtc;
@@ -1451,11 +2140,11 @@ void app_main(void)
     roundie_wall_clock_publish();
     bool health_sent = false;
     int64_t self_test_at_us = esp_timer_get_time() + 1000000;
-    int64_t next_health_log_us = esp_timer_get_time() + 300000000;
     int64_t next_ui_update_us = esp_timer_get_time() + 1000000;
     int64_t expected_wake_us = 0;
     while (true) {
         int64_t iteration_at = esp_timer_get_time();
+        roundie_input_latency_pass();
         uint32_t wake_us = expected_wake_us > 0 && iteration_at > expected_wake_us ?
             (uint32_t)(iteration_at - expected_wake_us) : 0;
 #if CONFIG_ROUNDIE_DEV_PACKAGES
@@ -1474,7 +2163,11 @@ void app_main(void)
                 esp_restart();
                 abort();
             }
-            vTaskDelay(pdMS_TO_TICKS(GUI_DELAY_MAX_MS));
+            roundie_watchdog_gap_fed(ROUNDIE_WATCHDOG_GAP_GUI);
+            /* The resume (a phase change) wakes it (E5b.1: no timeout). */
+            gui_watchdog(false);
+            (void)xSemaphoreTake(gui_wake_semaphore, portMAX_DELAY);
+            gui_watchdog(true);
             expected_wake_us = 0;
             continue;
         }
@@ -1504,6 +2197,10 @@ void app_main(void)
             if (input != NULL) {
                 lv_indev_enable(input, false);
             }
+            if (touch_timer != NULL) {
+                lv_timer_pause(touch_timer);
+                touch_timer = NULL; /* Safe Mode: polled from here on */
+            }
             lv_obj_clean(lv_screen_active());
             make_screen(&state, &status, flash_bytes, psram_bytes);
             recovery_screen = true;
@@ -1511,9 +2208,19 @@ void app_main(void)
         if (!recovery_screen && roundie_gui_bench_due()) {
             lv_obj_invalidate(lv_screen_active());
         }
+        /* Decided before the handler, so its next-timer time is exact; a
+         * release thus costs one more pass, LV_DEF_REFR_PERIOD later. */
+        if (touch_timer != NULL) {
+            if (touch_in_progress(&state, input)) {
+                lv_timer_resume(touch_timer);
+            } else {
+                lv_timer_pause(touch_timer);
+            }
+        }
         int64_t handler_at = esp_timer_get_time();
         uint32_t next_timer_ms = lv_timer_handler();
         uint32_t handler_us = (uint32_t)(esp_timer_get_time() - handler_at);
+        roundie_heap_audit_gui_poll();
         if (!health_sent && esp_timer_get_time() >= self_test_at_us) {
             bool memory_ok = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) >= 16384 &&
                 heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) >= 8192 &&
@@ -1528,16 +2235,15 @@ void app_main(void)
             update_sensor_labels(&state);
             next_ui_update_us = esp_timer_get_time() + 1000000;
         }
-        if (esp_timer_get_time() >= next_health_log_us) {
-            ESP_LOGI(TAG,
-                     "Health SRAM free/largest %zu/%zu, PSRAM free/largest %zu/%zu, LCD errors %u",
-                     heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
-                     heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
-                     heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
-                     heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM),
-                     state.transfer_errors);
-            next_health_log_us = esp_timer_get_time() + 300000000;
+        /* E5b.2: LVGL changes made after lv_timer_handler() (the labels
+         * above) resume the refresh timer, which sets the time until the
+         * next timer to 0; reading it again renders them in the next pass
+         * instead of at the next unrelated wake. */
+        uint32_t resumed_ms = lv_timer_get_time_until_next();
+        if (resumed_ms < next_timer_ms) {
+            next_timer_ms = resumed_ms;
         }
+        atomic_store(&gui_lcd_errors, state.transfer_errors);
         error = esp_task_wdt_reset();
         if (error != ESP_OK) {
             ESP_LOGE(TAG, "GUI watchdog feed: %s", esp_err_to_name(error));
@@ -1545,6 +2251,7 @@ void app_main(void)
             esp_restart();
             abort();
         }
+        roundie_watchdog_gap_fed(ROUNDIE_WATCHDOG_GAP_GUI);
 #if DISPLAY_SCALED
         /* Chunks still on the bus at the end of a refresh finish later. */
         collect_chunks(&state);
@@ -1554,15 +2261,59 @@ void app_main(void)
         portEXIT_CRITICAL(&state.dma_lock);
         roundie_gui_record(iteration_at, pump_us, handler_us, wake_us, ui_before.pending,
             app_ui.pending, applied, &state.work, state.transfer_errors, dma_completions);
-        /* Always sleep at least one tick so idle tasks keep their watchdog. */
-        if (next_timer_ms > GUI_DELAY_MAX_MS) {
-            next_timer_ms = GUI_DELAY_MAX_MS;
+        /* E5b.1: the earliest deadline; INT64_MAX waits for a wake only. */
+        int64_t now_us = esp_timer_get_time();
+        int64_t deadline_us = INT64_MAX;
+        if (next_timer_ms != LV_NO_TIMER_READY) {
+            deadline_us = now_us + (int64_t)next_timer_ms * 1000;
         }
-        TickType_t delay_ticks = pdMS_TO_TICKS(next_timer_ms);
-        if (delay_ticks == 0) {
-            delay_ticks = 1;
+        if (touch_timer == NULL || storage_mode) {
+            deadline_us = earliest(deadline_us, now_us + (int64_t)GUI_POLL_MS * 1000);
         }
-        expected_wake_us = esp_timer_get_time() + (int64_t)delay_ticks * portTICK_PERIOD_MS * 1000;
-        vTaskDelay(delay_ticks);
+        if (!recovery_screen && roundie_gui_bench_due()) {
+            /* A benchmark invalidates the screen every pass: back to back
+             * frames, one tick apart (below). */
+            deadline_us = now_us;
+        }
+#if CONFIG_ROUNDIE_POWER
+        deadline_us = earliest(deadline_us, roundie_power_gui_deadline());
+#endif
+#if CONFIG_ROUNDIE_APP_RUNTIME
+        if (!recovery_screen) {
+            deadline_us = earliest(deadline_us, roundie_watchface_gui_deadline(now_us));
+            deadline_us = earliest(deadline_us, roundie_launcher_gui_deadline());
+        }
+#endif
+        if (!health_sent) {
+            deadline_us = earliest(deadline_us, self_test_at_us);
+        }
+        if (!recovery_screen && lv_obj_get_screen(state.ota_label) == lv_screen_active()) {
+            deadline_us = earliest(deadline_us, next_ui_update_us);
+        }
+        const int64_t tick_us = (int64_t)portTICK_PERIOD_MS * 1000;
+        if (deadline_us - now_us < tick_us || xSemaphoreTake(gui_wake_semaphore, 0) == pdTRUE) {
+            /* Due or work arrived during this pass: sleep one tick, as before
+             * E5b, so the GUI never runs back to back and idle tasks keep
+             * their watchdog. A wake given meanwhile stays pending. */
+            expected_wake_us = now_us + tick_us;
+            vTaskDelay(1);
+        } else if (deadline_us == INT64_MAX || deadline_us - now_us > (int64_t)GUI_WATCHDOG_WAIT_MS * 1000) {
+            TickType_t delay_ticks = portMAX_DELAY;
+            expected_wake_us = 0;
+            if (deadline_us != INT64_MAX) {
+                int64_t ticks = (deadline_us - now_us) / tick_us;
+                if (ticks < (int64_t)portMAX_DELAY) {
+                    delay_ticks = (TickType_t)ticks;
+                    expected_wake_us = now_us + ticks * tick_us;
+                }
+            }
+            gui_watchdog(false);
+            (void)xSemaphoreTake(gui_wake_semaphore, delay_ticks);
+            gui_watchdog(true);
+        } else {
+            TickType_t delay_ticks = (TickType_t)((deadline_us - now_us) / tick_us);
+            expected_wake_us = now_us + (int64_t)delay_ticks * tick_us;
+            (void)xSemaphoreTake(gui_wake_semaphore, delay_ticks);
+        }
     }
 }

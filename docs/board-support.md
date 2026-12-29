@@ -15,10 +15,16 @@ pull request #1 and were checked on that board on 2026-11-17
 ([battery semantics](hardware-audit-1.75c.md#battery-semantics-on-this-change-2026-11-17)).
 One tested unit does not validate the board as a whole.
 
-**Not implemented on either board:** the ES7210 microphone ADC and the
-QMI8658 IMU. The 1.75C device results include both, from firmware that also
-carried microphone and IMU code. That code is not in this repository; it is
-to be proposed in separate pull requests.
+The ES7210 microphone ADC is implemented on the 1.85B only
+(`roundie_board_microphone_start`, two microphones, I²S full duplex with the
+speaker, gain set to 30 dB after creating the device to work around an
+esp_codec_dev 1.6.2 bug), verified on that board (docs/device-services.md
+§12.8); the physical microphone-to-channel mapping is PENDING. The 1.75C
+reports no microphone. The QMI8658
+IMU has a polled driver (`qmi8658.c`, `ROUNDIE_BOARD_CAP_MOTION`) on both
+boards, verified on the 1.85B only (docs/device-services.md §12.9). The 1.75C
+device results include both, from firmware that also carried microphone and
+IMU code that is not in this repository.
 
 ## Boards
 
@@ -31,6 +37,7 @@ to be proposed in separate pull requests.
 | RTC | PCF85063 (`ROUNDIE_BOARD_CAP_RTC`) | None; system clock and RTC timer |
 | Battery | BQ27220 fuel gauge | AXP2101: presence, charging, voltage, gauge percent as an uncalibrated estimate (ADC and detection enabled at start) |
 | Speaker | ES8311 | ES8311 |
+| IMU | QMI8658, polled; axes = screen axes (assumption, checked screen-up only) | QMI8658, polled; screen x = −chip y, y = chip x (assumption, BLOCKED) |
 | Wake | Touch INT, BOOT | Touch INT, BOOT |
 | Flash, PSRAM | 16 MB, 8 MB Octal | 32 MB per wiki, 16 MB per schematic; 16 MiB image header, 8 MB Octal |
 | Status | Hardware-verified (results below) | Device-tested on one board (audit); wake latency, touch-filter limit, wall clock and endurance pending |
@@ -48,6 +55,7 @@ GPIOs, bus ports, I²C addresses and chips. Everything else uses
 | Touch | `roundie_board_touch_read` | Polled by the LVGL input device |
 | Speaker | `roundie_board_speaker_start`, `roundie_board_speaker_read_register` | Returns an `esp_codec_dev` output device; `roundie_audio` owns playback |
 | RTC, battery | `roundie_board_rtc_read`, `roundie_board_rtc_set_trusted`, `roundie_board_battery_read` | A missing chip is a sensor state, not an error path; battery semantics (VALID, UNCALIBRATED, `charging`) in `roundie_board.h` |
+| Motion | `roundie_board_motion_limits`, `roundie_board_motion_start`, `roundie_board_motion_read`, `roundie_board_motion_stop` | One caller (the motion sampler); readings in the screen frame, `roundie_motion.h` |
 | Buttons, wake | `roundie_board_boot_pressed`, `roundie_board_wake_arm`, `roundie_board_wake_source_active`, `roundie_board_wake_disarm` | Light-sleep wake sources are the board's |
 
 Calendar conversion (`rtc_time.c`) is board-independent and shared.
@@ -101,6 +109,7 @@ firmware code reads it:
 | `ROUNDIE_BOARD_CAP_TOUCH` | `main.c` | No LVGL pointer device |
 | `ROUNDIE_BOARD_CAP_SPEAKER` | `main.c` | `roundie_audio_init` is not called; `rep_audio_v1` reports no audio |
 | `ROUNDIE_BOARD_CAP_ROUND_DISPLAY` | `main.c` (static assert) | Build fails: the launcher and round UI need a round panel |
+| `ROUNDIE_BOARD_CAP_EMISSIVE_DISPLAY` | `main.c` | The ABI 4 display service reports no `EMISSIVE` flag (set on the 1.75C AMOLED, not on the 1.85B LCD) |
 | `ROUNDIE_BOARD_CAP_RTC` | `main.c` | The system clock alone keeps time after an explicit sync ([details](rtc-time-sync.md#boards-without-an-external-rtc)) |
 
 The fuel gauge and wake sources have no bit. Their absence is reported

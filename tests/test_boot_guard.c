@@ -14,6 +14,7 @@
 #include "esp_heap_caps.h"
 #include "freertos/task.h"
 #include "roundie_storage_mode.h"
+#include "roundie_board.h"
 
 static uint8_t image[32] = {1};
 static uint8_t blob[16];
@@ -38,7 +39,14 @@ static bool nvs_ok = true;
 static bool write_ok = true;
 static unsigned writes, commits, resets, selections;
 static esp_reset_reason_t raw_reset;
-static char response[1200];
+
+/* IMUNACK (development): no motion sensor on the host (mock capabilities 0). */
+void roundie_board_motion_inject_nack(uint32_t duration_ms)
+{
+    (void)duration_ms;
+    assert(false);
+}
+static char response[2048];
 static roundie_ota_status_t ota;
 static bool elf_busy;
 static bool elf_allowed;
@@ -54,7 +62,8 @@ void roundie_app_runtime_poll(int64_t now)
         elf_busy = false;
     }
 }
-int64_t esp_timer_get_time(void) { return 100; }
+static int64_t clock_us = 100;
+int64_t esp_timer_get_time(void) { return clock_us; }
 const esp_app_desc_t *esp_app_get_description(void)
 {
     static esp_app_desc_t description;
@@ -68,8 +77,69 @@ esp_err_t nvs_open(const char *name, unsigned mode, nvs_handle_t *handle)
     *handle = 1;
     return nvs_ok ? ESP_OK : ESP_FAIL;
 }
+/* Package blocks after an application fault: "blk" keys. */
+static struct {
+    char key[16];
+    uint8_t data[128];
+    size_t size;
+} blocks[4];
+static bool block_write_ok = true;
+static unsigned block_writes;
+
+static uint32_t key_crc(const char *text)
+{
+    uint32_t value = UINT32_MAX;
+    for (size_t i = 0; text[i] != '\0'; i++) {
+        value ^= (uint8_t)text[i];
+        for (unsigned bit = 0; bit < 8; bit++) {
+            value = (value >> 1) ^ (UINT32_C(0xedb88320) & (0U - (value & 1U)));
+        }
+    }
+    return ~value;
+}
+
+static int block_slot(const char *key, bool create)
+{
+    for (int i = 0; i < 4; i++) {
+        if (blocks[i].size != 0 && strcmp(blocks[i].key, key) == 0) {
+            return i;
+        }
+    }
+    for (int i = 0; create && i < 4; i++) {
+        if (blocks[i].size == 0) {
+            strcpy(blocks[i].key, key);
+            return i;
+        }
+    }
+    return -1;
+}
+
+esp_err_t nvs_erase_key(nvs_handle_t handle, const char *key)
+{
+    assert(handle == 1 && strncmp(key, "blk", 3) == 0);
+    int slot = block_slot(key, false);
+    if (slot < 0) {
+        return ESP_ERR_NVS_NOT_FOUND;
+    }
+    blocks[slot].size = 0;
+    return ESP_OK;
+}
+
 esp_err_t nvs_get_blob(nvs_handle_t handle, const char *key, void *data, size_t *size)
 {
+    if (strncmp(key, "blk", 3) == 0) {
+        assert(handle == 1 && strlen(key) == 11);
+        int slot = block_slot(key, false);
+        if (slot < 0) {
+            return ESP_ERR_NVS_NOT_FOUND;
+        }
+        if (*size < blocks[slot].size) {
+            return ESP_ERR_NVS_INVALID_LENGTH;
+        }
+        memcpy(data, blocks[slot].data, blocks[slot].size);
+        *size = blocks[slot].size;
+        return ESP_OK;
+    }
     if (strcmp(key, "crash") == 0) {
         assert(handle == 1 && *size <= sizeof(crash_blob));
         if (crash_size == 0) {
@@ -103,6 +173,18 @@ esp_err_t nvs_get_blob(nvs_handle_t handle, const char *key, void *data, size_t 
 }
 esp_err_t nvs_set_blob(nvs_handle_t handle, const char *key, const void *data, size_t size)
 {
+    if (strncmp(key, "blk", 3) == 0) {
+        assert(handle == 1 && size <= sizeof(blocks[0].data) && !cause_pending);
+        block_writes++;
+        if (!block_write_ok) {
+            return ESP_ERR_NVS_NOT_ENOUGH_SPACE;
+        }
+        int slot = block_slot(key, true);
+        assert(slot >= 0);
+        memcpy(blocks[slot].data, data, size);
+        blocks[slot].size = size;
+        return ESP_OK;
+    }
     if (strcmp(key, "crash") == 0) {
         assert(handle == 1 && size <= sizeof(crash_blob));
         crash_writes++;
@@ -224,9 +306,15 @@ static roundie_boot_status_t status(void)
     roundie_boot_status(&result);
     return result;
 }
+static void start_with(roundie_reset_class_t reset, const uint8_t *fault_digest)
+{
+    roundie_boot_begin(reset, image, fault_digest);
+    roundie_boot_diag_begin(reset == ROUNDIE_RESET_POWER ? ESP_RST_POWERON : ESP_RST_SW, image);
+    roundie_boot_persistence_init(nvs_ok);
+}
 static void start(roundie_reset_class_t reset)
 {
-    roundie_boot_begin(reset, image);
+    roundie_boot_begin(reset, image, NULL);
     roundie_boot_diag_begin(reset == ROUNDIE_RESET_POWER ? ESP_RST_POWERON : ESP_RST_SW, image);
     roundie_boot_persistence_init(nvs_ok);
 }
@@ -242,6 +330,9 @@ static void fresh(void)
     elf_allowed = true;
     finish_during_poll = false;
     memset(blob, 0, sizeof(blob));
+    memset(blocks, 0, sizeof(blocks));
+    block_write_ok = true;
+    block_writes = 0;
     start(ROUNDIE_RESET_POWER);
     ota = (roundie_ota_status_t){.initialized = true, .boot_checked = true, .boot_passed = true};
     ota.running.state = ESP_OTA_IMG_VALID;
@@ -262,6 +353,137 @@ static bool command(const char *operation, bool discard)
     snprintf(line, sizeof(line), "!RS1 1234abcd %s", operation);
     roundie_recovery_command(line, discard);
     return strstr(response, "!RS1 1234abcd 0 ") != NULL;
+}
+
+static void application_faults(void)
+{
+    /* An application fault (this reset's crash record, origin app_*, with the
+     * ELF digest BootGuard saw launched) after STABLE: that image is blocked,
+     * the device starts normally. */
+    uint8_t faulty[32];
+    uint8_t update[32];
+    memset(faulty, 0x11, sizeof(faulty));
+    memset(update, 0x22, sizeof(update));
+    const roundie_reset_class_t app_faults[] = {ROUNDIE_RESET_PANIC, ROUNDIE_RESET_WATCHDOG};
+    for (size_t i = 0; i < 2; i++) {
+        fresh();
+        stable();
+        roundie_boot_app_loaded("org.roundie.fault", faulty);
+        start_with(app_faults[i], faulty);
+        assert(!status().safe && status().app_blocked && status().failures == 0 && status().app_faults == 1);
+        assert(strcmp(status().fault_app, "org.roundie.fault") == 0 && block_writes == 1);
+        assert(roundie_boot_persistence_sync() && writes == 0);
+        assert(roundie_boot_app_blocked("org.roundie.fault", faulty));
+        assert(!roundie_boot_app_blocked("org.roundie.other", faulty));
+        /* Another image of the package (an update) is not blocked, even
+         * while the entry stays (a failed erase or power loss on install). */
+        assert(!roundie_boot_app_blocked("org.roundie.fault", update));
+        /* The block is durable: a power cycle keeps it. */
+        start(ROUNDIE_RESET_POWER);
+        assert(!status().safe && !status().app_blocked && roundie_boot_app_blocked("org.roundie.fault", faulty));
+        assert(roundie_boot_app_unblock("org.roundie.other") && roundie_boot_app_blocked("org.roundie.fault", faulty));
+        assert(roundie_boot_app_unblock("org.roundie.fault") && !roundie_boot_app_blocked("org.roundie.fault", faulty));
+    }
+    /* Before STABLE no package runs: a fault is a startup failure. */
+    fresh();
+    roundie_boot_app_loaded("org.roundie.fault", faulty);
+    start_with(ROUNDIE_RESET_PANIC, faulty);
+    assert(!status().safe && !status().app_blocked && status().failures == 1 && block_writes == 0);
+    /* Not attributed, nothing loaded, or a record of another image (a stale
+     * record, not this session's): Safe Mode (core). */
+    fresh();
+    stable();
+    roundie_boot_app_loaded("org.roundie.fault", faulty);
+    start_with(ROUNDIE_RESET_PANIC, NULL);
+    assert(status().safe && status().reason == ROUNDIE_SAFE_CORE && !status().app_blocked && block_writes == 0);
+    /* The stored cause explains the latch that holds; once cleared it is
+     * history (RS1 CAUSE "active"). */
+    assert(roundie_boot_persistence_sync());
+    /* Every variant writes the same latches; only an intact cause shows. */
+    bool intact = CAUSE_FAULT == 0;
+    assert(command("CAUSE", false));
+    assert(!intact || strstr(response, "{\"cause\":{\"valid\":1,\"active\":1,\"latch\":5,") != NULL);
+    assert(roundie_boot_clear() && roundie_boot_persistence_sync());
+    assert(command("CAUSE", false));
+    assert(!intact || strstr(response, "{\"cause\":{\"valid\":1,\"active\":0,\"latch\":5,") != NULL);
+    fresh();
+    stable();
+    start_with(ROUNDIE_RESET_PANIC, faulty);
+    assert(status().safe && status().reason == ROUNDIE_SAFE_CORE && !status().app_blocked && block_writes == 0);
+    fresh();
+    stable();
+    roundie_boot_app_loaded("org.roundie.fault", update);
+    start_with(ROUNDIE_RESET_PANIC, faulty);
+    assert(status().safe && status().reason == ROUNDIE_SAFE_CORE && !status().app_blocked && block_writes == 0);
+    /* A planned restart is no fault, whatever the crash record says. */
+    fresh();
+    stable();
+    roundie_boot_app_loaded("org.roundie.fault", faulty);
+    roundie_boot_planned_restart();
+    start_with(ROUNDIE_RESET_SOFTWARE, faulty);
+    assert(!status().safe && !status().app_blocked && block_writes == 0);
+    /* The package that ran last is the one blocked; unloading clears it. */
+    fresh();
+    stable();
+    roundie_boot_app_loaded("org.roundie.fault", faulty);
+    roundie_boot_app_loaded("", NULL);
+    start_with(ROUNDIE_RESET_WATCHDOG, faulty);
+    assert(status().safe && status().reason == ROUNDIE_SAFE_CORE && block_writes == 0);
+    /* Attributed faults in a row with no application session ending in
+     * between may be the firmware's (app_callback is firmware code): the
+     * third enters Safe Mode (core), still blocking the image. A session that
+     * ends without a reset restarts the count. */
+    fresh();
+    stable();
+    const char *ids[] = {"org.roundie.a", "org.roundie.b", "org.roundie.c"};
+    for (unsigned n = 0; n < ROUNDIE_BOOT_APP_FAULT_LIMIT; n++) {
+        roundie_boot_app_loaded(ids[n], faulty);
+        start_with(ROUNDIE_RESET_PANIC, faulty);
+        assert(status().app_blocked && status().app_faults == n + 1);
+        assert(status().safe == (n + 1 == ROUNDIE_BOOT_APP_FAULT_LIMIT));
+        if (!status().safe) {
+            stable();
+        }
+    }
+    assert(status().reason == ROUNDIE_SAFE_CORE && roundie_boot_app_blocked("org.roundie.c", faulty));
+    assert(roundie_boot_clear() && status().app_faults == 0);
+    fresh();
+    stable();
+    for (unsigned n = 0; n < ROUNDIE_BOOT_APP_FAULT_LIMIT; n++) {
+        roundie_boot_app_loaded(ids[n], faulty);
+        if (n == 1) {
+            roundie_boot_app_loaded("", NULL);
+            roundie_boot_app_loaded(ids[n], faulty);
+        }
+        start_with(ROUNDIE_RESET_PANIC, faulty);
+        assert(!status().safe && status().app_blocked);
+        stable();
+    }
+    assert(status().app_faults == 2);
+    /* A block that cannot be recorded falls back to Safe Mode (core). */
+    fresh();
+    stable();
+    roundie_boot_app_loaded("org.roundie.fault", faulty);
+    block_write_ok = false;
+    start_with(ROUNDIE_RESET_PANIC, faulty);
+    assert(status().safe && status().reason == ROUNDIE_SAFE_CORE && block_writes == 1);
+    assert(roundie_boot_persistence_sync() && writes == 1 && !roundie_boot_app_blocked("org.roundie.fault", faulty));
+    /* An unreadable block entry (also a version 1 entry) blocks every image
+     * of the package, kept as found, until an unblock erases it. */
+    fresh();
+    char key[16];
+    snprintf(key, sizeof(key), "blk%08lx", (unsigned long)key_crc("org.roundie.fault"));
+    int slot = block_slot(key, true);
+    memset(blocks[slot].data, 0x5a, 8);
+    blocks[slot].size = 8;
+    assert(roundie_boot_app_blocked("org.roundie.fault", faulty) && roundie_boot_app_blocked("org.roundie.fault", update));
+    assert(roundie_boot_app_unblock("org.roundie.fault") && !roundie_boot_app_blocked("org.roundie.fault", faulty));
+    /* Without NVS every package counts as blocked; the device is in Safe Mode. */
+    fresh();
+    nvs_ok = false;
+    start(ROUNDIE_RESET_POWER);
+    assert(status().safe && roundie_boot_app_blocked("org.roundie.fault", faulty) &&
+           !roundie_boot_app_unblock("org.roundie.fault"));
 }
 
 int main(void)
@@ -423,7 +645,7 @@ int main(void)
     assert(strstr(response, "\"internal_min\":90000,\"internal_largest\":80000") != NULL);
     assert(strstr(response, "\"alloc_failed\":1,\"alloc_failed_size\":64,\"alloc_failed_caps\":4,\"tasks\":7") != NULL);
     assert(strstr(response, "\"stacks\":{\"main\":1234,\"system_worker\":-1,") != NULL);
-    assert(strstr(response, "\"IDLE1\":-1},\"executor_guard\":{\"armed\":0,\"limit\":0,\"usable_min\":-1,\"spurious\":0}}\n") != NULL);
+    assert(strstr(response, "\"IDLE1\":-1,\"io_worker\":-1,\"motion\":-1},\"executor_guard\":{\"armed\":0,\"limit\":0,\"usable_min\":-1,\"spurious\":0,\"deferred\":0,\"off_max_us\":0,\"off_ms\":0}}\n") != NULL);
     assert(!command("HEALTH extra", false));
     assert(command("CRASH", false) && strcmp(response, "\n!RS1 1234abcd 0 {\"crash\":{\"valid\":0}}\n") == 0);
     roundie_elf_crash_boot();
@@ -431,6 +653,9 @@ int main(void)
                                          .sections = {{0, 0x3c000000, 0x100}}};
     memset(crash.digest, 0xab, sizeof(crash.digest));
     roundie_elf_crash_loaded(&crash);
+    uint8_t panicked_image[32];
+    memset(panicked_image, 0x5c, sizeof(panicked_image));
+    roundie_elf_crash_firmware(panicked_image);
     roundie_elf_crash_fault(&(roundie_elf_crash_fault_t){.pc = 0x42000010, .exccause = 28, .excvaddr = 4,
         .sp = 0x3fc90000, .exception = 4, .depth = 2, .frames = {0x42000010, 0x40380000}});
     roundie_elf_crash_boot(); /* the restart after the panic */
@@ -439,12 +664,13 @@ int main(void)
     assert(strstr(response, "\"text_exec\":1107296256,\"sections\":[[0,1006632960,256],[0,0,0],[0,0,0],[0,0,0],[0,0,0]],"
                   "\"pc\":1107296272,\"cause\":28,\"vaddr\":4,\"sp\":1070137344,\"exception\":4,\"core\":0,"
                   "\"frames\":[1107296272,1077411840],\"frame\":0,\"phase\":\"idle\",\"trigger\":0,"
-                  "\"monitor_pc\":0,\"stack\":[0,0,0,0,0],\"origin\":\"app_code\"}}\n") != NULL);
+                  "\"monitor_pc\":0,\"stack\":[0,0,0,0,0],\"origin\":\"app_code\","
+                  "\"firmware\":\"5c5c5c5c5c5c5c5c\"}}\n") != NULL);
     assert(!command("CRASH extra", false));
     /* NVS copy of the crash record (E0 §9.4 item 3): bounded, own commit,
      * yields to the reserve kept for settings, touches no other key. */
     assert(command("CRASH STORED", false));
-    assert(strstr(response, "{\"crash\":{\"stored\":1,\"store\":-1,\"limit\":256,\"size\":224,"
+    assert(strstr(response, "{\"crash\":{\"stored\":1,\"store\":-1,\"limit\":256,\"size\":232,"
                   "\"nvs\":[1,0,378,504],\"raw_reset\":0,\"image\":\"\",\"valid\":0}}\n") != NULL);
     roundie_recovery_store_crash(ESP_RST_SW, image); /* not a fault reset: nothing to copy */
     assert(crash_writes == 0);
@@ -452,12 +678,12 @@ int main(void)
     unsigned latch_commits = commits;
     uint8_t latch_before[sizeof(blob)];
     memcpy(latch_before, blob, sizeof(blob));
-    nvs_available = roundie_boot_diag_entries(224) + ROUNDIE_BOOT_DIAG_RESERVE_ENTRIES - 1; /* full */
+    nvs_available = roundie_boot_diag_entries(232) + ROUNDIE_BOOT_DIAG_RESERVE_ENTRIES - 1; /* full */
     roundie_recovery_store_crash(ESP_RST_PANIC, image);
     assert(crash_writes == 0 && crash_commits == 0);
     assert(command("CRASH STORED", false) && strstr(response, "\"store\":3,") != NULL);
     assert(strstr(response, "\"valid\":0}}") != NULL);
-    nvs_available = roundie_boot_diag_entries(224) + ROUNDIE_BOOT_DIAG_RESERVE_ENTRIES;
+    nvs_available = roundie_boot_diag_entries(232) + ROUNDIE_BOOT_DIAG_RESERVE_ENTRIES;
     roundie_recovery_store_crash(ESP_RST_PANIC, image);
     assert(crash_writes == 1 && crash_commits == 1);
     assert(command("CRASH STORED", false) && strstr(response, "\"store\":0,") != NULL);
@@ -465,7 +691,8 @@ int main(void)
     snprintf(expected_image, sizeof(expected_image), "\"raw_reset\":4,\"image\":\"%02x00000000000000\",", image[0]);
     assert(strstr(response, expected_image) != NULL);
     assert(strstr(response, "\",\"valid\":1,\"loaded\":1,\"fault\":1,\"instance\":7,\"digest\":\"abababab") != NULL);
-    assert(strstr(response, "\"origin\":\"app_code\"}}\n") != NULL);
+    /* The copy names the image that panicked, not the one that stored it. */
+    assert(strstr(response, "\"origin\":\"app_code\",\"firmware\":\"5c5c5c5c5c5c5c5c\"}}\n") != NULL);
     roundie_recovery_store_crash(ESP_RST_TASK_WDT, image); /* identical apart from the reset */
     assert(crash_writes == 2);
     roundie_recovery_store_crash(ESP_RST_TASK_WDT, image); /* identical copy: no write */
@@ -555,11 +782,35 @@ int main(void)
     fresh();
     stable();
     elf_busy = true;
-    finish_during_poll = true; /* Teardown races REQUEST before its reply. */
+    finish_during_poll = true; /* Teardown finishes right after REQUEST. */
     assert(command("REQUEST", false));
+    /* system_worker never runs the teardown itself: that is io_worker's
+     * VFS work (docs/storage-io.md), so REQUEST leaves it pending. */
+    assert(elf_busy && writes == 0 && resets == 0);
+    roundie_app_runtime_poll(100); /* io_worker's next poll. */
     assert(!elf_busy && writes == 0 && resets == 0);
     roundie_recovery_poll(100);
     assert(writes == 1 && commits == 1 && resets == 1);
+    /* io_worker blocked: the teardown is never confirmed. Safe Mode must not
+     * depend on it: at the deadline system_worker restarts with the request
+     * sealed in the RTC record, without an NVS write while the app may run. */
+    fresh();
+    stable();
+    elf_busy = true;
+    clock_us = 1000;
+    assert(command("REQUEST", false) && status().safe && resets == 0);
+    clock_us = 2000; /* A repeated REQUEST must not move the deadline. */
+    assert(command("REQUEST", false));
+    roundie_recovery_poll(1000 + ROUNDIE_SAFE_TEARDOWN_TIMEOUT_US - 1);
+    assert(resets == 0 && writes == 0);
+    roundie_recovery_poll(1000 + ROUNDIE_SAFE_TEARDOWN_TIMEOUT_US);
+    assert(resets == 1 && writes == 0 && commits == 0);
+    clock_us = 100;
+    start(ROUNDIE_RESET_SOFTWARE);
+    assert(status().safe && status().reason == ROUNDIE_SAFE_REQUEST && status().fault_app[0] == '\0');
+    elf_busy = false;
+    roundie_recovery_poll(100); /* Safe Mode, no deferred restart pending. */
+    assert(resets == 1);
     char hang[80];
     fresh();
     snprintf(hang, sizeof(hang), "HANG %s", ota.running.elf);
@@ -608,7 +859,7 @@ int main(void)
     /* A failed session names its loaded package for exactly the next boot. */
     fresh();
     stable();
-    roundie_boot_app_loaded("org.roundie.ui");
+    roundie_boot_app_loaded("org.roundie.ui", NULL);
     start(ROUNDIE_RESET_WATCHDOG);
     assert(status().safe && status().reason == ROUNDIE_SAFE_CORE);
     assert(strcmp(status().fault_app, "org.roundie.ui") == 0);
@@ -618,19 +869,19 @@ int main(void)
     assert(status().fault_app[0] == '\0');
     fresh();
     stable();
-    roundie_boot_app_loaded("org.roundie.ui");
-    roundie_boot_app_loaded("");
+    roundie_boot_app_loaded("org.roundie.ui", NULL);
+    roundie_boot_app_loaded("", NULL);
     start(ROUNDIE_RESET_PANIC);
     assert(status().safe && status().fault_app[0] == '\0');
     fresh();
     stable();
-    roundie_boot_app_loaded("org.roundie.ui");
+    roundie_boot_app_loaded("org.roundie.ui", NULL);
     roundie_boot_planned_restart();
     start(ROUNDIE_RESET_SOFTWARE);
     assert(!status().safe && status().fault_app[0] == '\0');
     fresh();
     stable();
-    roundie_boot_app_loaded("org.roundie.ui");
+    roundie_boot_app_loaded("org.roundie.ui", NULL);
     start(ROUNDIE_RESET_POWER);
     assert(status().fault_app[0] == '\0');
     fresh();
@@ -638,13 +889,25 @@ int main(void)
     char longest[ROUNDIE_BOOT_APP_ID + 8];
     memset(longest, 'a', sizeof(longest) - 1);
     longest[sizeof(longest) - 1] = '\0';
-    roundie_boot_app_loaded(longest);
+    roundie_boot_app_loaded(longest, NULL);
     start(ROUNDIE_RESET_PANIC);
     assert(status().retained_valid && strlen(status().fault_app) == ROUNDIE_BOOT_APP_ID - 1);
+    /* E5b: the widest fault_app, version, labels and digests still get a
+     * whole HEALTH reply (1024 bytes dropped it). */
+    roundie_ota_status_t saved_ota = ota;
+    memset(ota.running.version, '9', sizeof(ota.running.version) - 1);
+    memset(ota.running.label, 'r', sizeof(ota.running.label) - 1);
+    memset(ota.other.label, 'o', sizeof(ota.other.label) - 1);
+    memset(ota.other.elf, 'b', sizeof(ota.other.elf) - 1);
+    response[0] = '\0';
+    assert(command("HEALTH", false) && strstr(response, status().fault_app) != NULL);
+    assert(strstr(response, "\"spurious\":0,\"deferred\":0,\"off_max_us\":0,\"off_ms\":0}}\n") != NULL);
+    ota = saved_ota;
     for (int reason = ESP_RST_UNKNOWN; reason <= ESP_RST_CPU_LOCKUP; reason++) {
         raw_reset = (esp_reset_reason_t)reason;
         assert(roundie_boot_reset_class() <= ROUNDIE_RESET_EXTERNAL);
     }
+    application_faults();
     printf("latch trace: %s\n", latch_trace);
     puts("BootGuard engine, actual NVS backend and RS1 controller PASS (mocked IDF, no hardware)");
     return 0;

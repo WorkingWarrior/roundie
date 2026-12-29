@@ -65,6 +65,8 @@ bool board_pmic_battery_present(const uint8_t status[2]);
  * neither charging nor discharging. */
 bool board_pmic_charging(const uint8_t status[2]);
 bool board_pmic_discharging(const uint8_t status[2]);
+bool board_pmic_vbus_good(const uint8_t status[2]);
+bool board_pmic_charge_done(const uint8_t status[2]);
 uint16_t board_pmic_battery_mv(const uint8_t voltage[2]);
 bool board_pmic_voltage_plausible(uint16_t millivolts);
 bool board_pmic_percent_valid(uint8_t percent);

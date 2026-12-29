@@ -22,6 +22,18 @@ int64_t roundie_clock_port_wall_us(void)
     return (int64_t)now.tv_sec * 1000000 + now.tv_usec;
 }
 
+bool roundie_clock_port_wall_adjust(int64_t delta_us)
+{
+    struct timeval now;
+    if (gettimeofday(&now, NULL) != 0) {
+        return false;
+    }
+    int64_t us = (int64_t)now.tv_sec * 1000000 + now.tv_usec + delta_us;
+    now.tv_sec = (time_t)(us / 1000000);
+    now.tv_usec = (suseconds_t)(us % 1000000);
+    return settimeofday(&now, NULL) == 0;
+}
+
 bool roundie_clock_port_wall_set(int64_t seconds)
 {
     struct timeval now = {

@@ -1,5 +1,9 @@
 # Native REP applications on Linux x86-64 (M5) — design note
 
+**Removed 2026-12-29:** the ABI 1-3 tables and `rep_exports.list` are gone; desktop
+builds use ABI 4. The rest of this file is kept as the record
+of what was built and measured.
+
 **Status: decided and implemented on the desktop (M5a, `1ea8d2f`..`14df47b`).**
 It answers D6 in [roundie-core.md](roundie-core.md): the Roundie Desktop runs
 real REP applications, built from the same sources as the ESP32-S3 packages,
@@ -13,7 +17,7 @@ was built, including where it differs from the proposal.
   (1231 lines) holds the lifecycle, the service tables (`rep_abi_v1/v2/v3`,
   `rep_storage_v1`, `rep_audio_v1`), the event mailbox, timers, UI ownership,
   the audio stream owner and clock events, and loads the image with
-  `espressif/elf_loader` 1.3.5 (`esp_elf_init`, `esp_elf_relocate`, a strict
+  `espressif/elf_loader` 2.1.0 (`esp_elf_init`, `esp_elf_relocate`, a strict
   symbol resolver). 67 lines use ESP-IDF, FreeRTOS, `heap_caps` or `esp_elf`.
   `executor.c` is a FreeRTOS task with a one-slot queue and the task watchdog.
 - **Validation is Xtensa only.** `validate.c` accepts ELF32, `EM_XTENSA`,

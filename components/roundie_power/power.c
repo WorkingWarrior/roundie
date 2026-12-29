@@ -84,7 +84,12 @@ roundie_power_action_t roundie_power_tick(roundie_power_t *power, int64_t now_us
     }
     if (keep_display) {
         power->last_activity_us = now_us;
+        power->display_kept = true;
         return ROUNDIE_POWER_NO_ACTION;
+    }
+    if (power->display_kept) {
+        power->display_kept = false;
+        power->last_activity_us = now_us;
     }
     if (power->state == ROUNDIE_POWER_ACTIVE && power->screen_timeout_ms > 0 &&
         now_us - power->last_activity_us >= (int64_t)power->screen_timeout_ms * 1000) {
@@ -92,6 +97,26 @@ roundie_power_action_t roundie_power_tick(roundie_power_t *power, int64_t now_us
         return ROUNDIE_POWER_TURN_SCREEN_OFF;
     }
     return ROUNDIE_POWER_NO_ACTION;
+}
+
+int64_t roundie_power_next_deadline(const roundie_power_t *power, int64_t now_us, bool keep_display)
+{
+    if (power->state == ROUNDIE_POWER_LIGHT_SLEEP) {
+        return INT64_MAX;
+    }
+    if (power->pending != ROUNDIE_POWER_NO_ACTION) {
+        return now_us;
+    }
+    if (power->button_sample != power->button_low) {
+        return power->button_changed_us + ROUNDIE_POWER_DEBOUNCE_US;
+    }
+    if (keep_display != power->display_kept) {
+        return now_us;
+    }
+    if (keep_display || power->state != ROUNDIE_POWER_ACTIVE || power->screen_timeout_ms == 0) {
+        return INT64_MAX;
+    }
+    return power->last_activity_us + (int64_t)power->screen_timeout_ms * 1000;
 }
 
 void roundie_power_screen_off(roundie_power_t *power)
@@ -134,6 +159,30 @@ void roundie_power_woke(roundie_power_t *power, int64_t now_us, bool user_wake)
         power->button_low = false;
         power->button_sample = false;
     }
+}
+
+uint64_t roundie_power_sleep_timer_us(uint32_t limit_s, int64_t due_us, bool has_reference, bool *for_deadline)
+{
+    uint64_t timer_us = (uint64_t)limit_s * 1000000U;
+    *for_deadline = due_us >= 0 && (timer_us == 0 || (uint64_t)due_us < timer_us);
+    if (*for_deadline) {
+        if (has_reference) {
+            int64_t margin = due_us / 50 > 2000000 ? due_us / 50 : 2000000;
+            due_us -= margin;
+        }
+        timer_us = due_us > 1000000 ? (uint64_t)due_us : 1000000U;
+    }
+    return timer_us;
+}
+
+int64_t roundie_power_sleep_error_us(int64_t reference_us, int64_t measured_us)
+{
+    int64_t error = measured_us - reference_us;
+    int64_t magnitude = error < 0 ? -error : error;
+    if (reference_us < 0 || magnitude < 200000 || magnitude > reference_us / 20 + 2000000) {
+        return 0;
+    }
+    return error;
 }
 
 roundie_power_refusal_t roundie_power_sleep_refusal(const roundie_power_conditions_t *conditions)
@@ -181,6 +230,7 @@ const char *roundie_power_refusal_name(roundie_power_refusal_t refusal)
     case ROUNDIE_POWER_REFUSED_INHIBITED: return "inhibited";
     case ROUNDIE_POWER_REFUSED_BUSY: return "busy";
     case ROUNDIE_POWER_REFUSED_UNSUPPORTED: return "unsupported";
+    case ROUNDIE_POWER_REFUSED_STORAGE: return "storage";
     }
     return "unknown";
 }

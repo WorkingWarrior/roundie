@@ -60,3 +60,10 @@ roundie_playback_action_t roundie_playback_step(roundie_playback_t *playback, si
 /* Mono or stereo 16-bit PCM to stereo with a Q15 gain (32768 = 1.0), saturating. */
 void roundie_pcm_to_stereo(const int16_t *input, uint32_t frames, uint8_t channels, uint32_t gain_q15,
                            int16_t *stereo);
+
+/* Capture (gate 12.8): a 16-bit stereo frame from the input codec to the
+ * session's layout, mono taking the left channel (the first microphone). */
+void roundie_pcm_from_stereo(const int16_t *stereo, uint32_t frames, uint8_t channels, int16_t *output);
+/* Absolute peak of each channel of interleaved 16-bit PCM (-32768 counts as
+ * 32767); peak[1] is 0 for mono. */
+void roundie_pcm_peak(const int16_t *pcm, uint32_t frames, uint8_t channels, uint16_t peak[2]);

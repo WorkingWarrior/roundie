@@ -30,6 +30,38 @@ class DeviceError(Exception):
     """Device RTC or wall-clock validation failure (exit 3)."""
 
 
+class DeviceBusy(DeviceError):
+    """The device answered BUSY (503): the request was not executed and may be sent again."""
+
+
+# Reply codes shared by RP1/RE1/RF1/RO1 (docs/storage-io.md, P1 fix 3).
+BUSY_CODE = 503  # ROUNDIE_IO_BUSY_CODE: transient, not executed; retry
+PRECONDITION_CODE = 259  # ESP_ERR_INVALID_STATE: refused in the current state; do not retry
+BUSY_PAYLOAD = {"format": 1, "error": "busy"}
+BUSY_ATTEMPTS = 3
+BUSY_DELAY_S = 0.2
+
+
+def check_busy(code, status):
+    """Raises DeviceBusy for the io_worker BUSY reply. The BUSY payload under any
+    other code is malformed (ValueError), so a precondition refusal never retries."""
+    if status == BUSY_PAYLOAD:
+        if code != BUSY_CODE:
+            raise ValueError("busy payload with code")
+        raise DeviceBusy(f"device busy ({BUSY_CODE}): io_worker queue full, not executed")
+
+
+def retry_busy(send, attempts=BUSY_ATTEMPTS, delay=BUSY_DELAY_S):
+    """Calls send() again only after DeviceBusy, at most attempts times in all."""
+    for attempt in range(attempts):
+        try:
+            return send()
+        except DeviceBusy:
+            if attempt + 1 == attempts:
+                raise
+            time.sleep(delay)
+
+
 def parse_reply(line, request_id):
     """Ignore logs/other requests; reject malformed replies addressed to us."""
     prefix = f"!RT1 {request_id} ".encode("ascii")
@@ -171,6 +203,12 @@ def open_serial(path):
         import serial
     except ImportError as error:
         raise TransportError("pyserial is required: python -m pip install pyserial") from error
+    from hw_lock import BoardBusy, acquire_port
+    try:
+        # Held until this process exits; a pty (serial hub link) needs none.
+        acquire_port(path)
+    except BoardBusy as error:
+        raise TransportError(str(error)) from error
     try:
         # Linux CDC ACM asserts both lines on open. Keep that pair: forcing both
         # low with separate pyserial ioctls resets this ESP32-S3 USB peripheral.

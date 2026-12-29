@@ -24,6 +24,15 @@
 #include "roundie_app_ui.h"
 #include "roundie_audio.h"
 #include "roundie_elf.h"
+#include "roundie_elf_power.h"
+#include "roundie_elf_input.h"
+#include "roundie_elf_ui.h"
+#include "roundie_elf_draw.h"
+#include "roundie_elf_random.h"
+#include "roundie_elf_deadline.h"
+#include <sys/random.h>
+#include "roundie_elf_audio.h"
+#include "rep/rep4_power.h"
 #include "roundie_launcher.h"
 #include "roundie_packages.h"
 #include "roundie_platform.h"
@@ -304,6 +313,18 @@ static bool save_png(const char *path)
 }
 
 /* ---- Touch: emulated panel coordinates to the canvas -------------------- */
+
+/* The wall time of the ABI 4 time service (as main.c's deadline_wall). */
+static bool desktop_wall(uint32_t *days, uint32_t *ms_of_day, int64_t *utc_seconds)
+{
+    roundie_elf_clock_t clock;
+    if (!roundie_local_time_sample(&clock, utc_seconds)) {
+        return false;
+    }
+    *days = clock.days;
+    *ms_of_day = clock.ms_of_day;
+    return true;
+}
 
 /* roundie_board_touch_read() of the virtual touch controller: the emulated
  * panel, or the lab's fault (vhw.h). Spurious points may lie off the panel,
@@ -994,14 +1015,13 @@ static void script_face_status(void)
     free(faces);
 }
 
-/* Wall-clock status and local time from the applications' clock source. */
+/* Wall-clock status and local time. */
 static void script_clock(void)
 {
     roundie_wall_clock_status_t status;
     roundie_wall_clock_status(&status);
     roundie_elf_clock_t local = {0};
-    roundie_elf_clock_source_t source = roundie_desktop_app_clock_source();
-    bool local_valid = source != NULL && source(&local);
+    bool local_valid = roundie_local_time_now(&local);
     char zone[ROUNDIE_TIME_ZONE_CAPACITY];
     roundie_local_time_zone(zone);
     printf("clock valid=%d sync=%u wall=%lld local=%d days=%u ms=%u revision=%u mono=%lld zone=%s\n",
@@ -1180,14 +1200,6 @@ static void script_step(void)
                    (unsigned)status->alloc_bytes, (int)status->control_result);
             fflush(stdout);
             free(status);
-        } else if (strcmp(command, "app-event") == 0 && sscanf(line, "%*s %d", &a) == 1 && a >= 0) {
-            /* The firmware's RE1 EVENT: a user event to the running instance. */
-            roundie_elf_status_t *status = allocate(sizeof(*status));
-            roundie_elf_status(status);
-            esp_err_t result = roundie_elf_post(status->instance, (uint32_t)a);
-            free(status);
-            printf("app-event result=%s\n", esp_err_to_name(result));
-            fflush(stdout);
         } else if (strcmp(command, "app-control") == 0 && sscanf(line, "%*s %63s", word) == 1) {
             /* RE1 SUSPEND, RESUME, STOP and UNLOAD. */
             static const char *const controls[] = {"suspend", "resume", "stop", "unload"};
@@ -1760,11 +1772,24 @@ static void idle_loop(SDL_Window *window, vk_present_t *present, bool halted)
 }
 
 /* Roundie Core on the powered board, until quit. Returns the exit code. */
+static void desktop_random(void *buffer, size_t length)
+{
+    for (size_t done = 0; done < length;) {
+        ssize_t got = getrandom((char *)buffer + done, length - done, 0);
+        if (got <= 0) {
+            abort();
+        }
+        done += (size_t)got;
+    }
+}
+
 static int run_core(SDL_Window *window, vk_present_t *present)
 {
     /* The speaker; applications get no stream without it, as on a board whose codec failed. */
     if (roundie_audio_init(NULL) != ESP_OK) {
         fprintf(stderr, "roundie-desktop: no audio output\n");
+    } else {
+        roundie_elf_audio4_configure();
     }
 
     lv_init();
@@ -1783,13 +1808,25 @@ static int run_core(SDL_Window *window, vk_present_t *present)
     roundie_launcher_gui_set_quick_settings(&quick_settings);
     roundie_watchface_gui_bind(&face_gui);
     gui.lit = true;
+    /* ABI 4 display and power leases as on the board (main.c); the desktop
+     * does not feed battery readings to the power service. */
+    const roundie_elf_display_config_t display4 = {ROUNDIE_UI_WIDTH, ROUNDIE_UI_HEIGHT, true, false, true};
+    roundie_elf_display4_configure(&display4);
+    roundie_elf_input4_configure(ROUNDIE_UI_WIDTH, ROUNDIE_UI_HEIGHT);
+    roundie_elf_ui4_configure(ROUNDIE_UI_WIDTH, ROUNDIE_UI_HEIGHT);
+    roundie_elf_draw4_set_resource_reader(roundie_packages_resource_read);
+    roundie_elf_draw4_configure(ROUNDIE_UI_WIDTH, ROUNDIE_UI_HEIGHT);
+    roundie_elf_random4_configure(desktop_random);
+    static roundie_deadline_table_t deadline_table; /* not kept across runs */
+    static const roundie_elf_deadline_port_t deadline_port = {roundie_time_us, NULL, desktop_wall, NULL, NULL};
+    roundie_elf_deadline4_configure(&deadline_port, &deadline_table);
+    roundie_elf_power4_configure(REP_POWER_F_LEASE_KEEP_SCREEN_ON | REP_POWER_F_LEASE_BRIGHTNESS);
     roundie_power_gui_bind(gui.board, &brightness_percent, roundie_time_us());
     /* The firmware's time startup (main.c): zone, then wall clock, then the
      * applications' clock source. */
     roundie_local_time_init(true, roundie_wall_clock_valid);
     roundie_wall_clock_init(roundie_desktop_clock_has_rtc());
     time_start();
-    roundie_desktop_set_app_clock_source(roundie_local_time_now);
 
     pthread_t worker;
     if (pthread_create(&worker, NULL, system_worker, NULL) != 0) {

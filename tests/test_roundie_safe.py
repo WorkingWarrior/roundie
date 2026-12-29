@@ -12,7 +12,7 @@ import roundie_safe as tool
 
 def status():
     return dict(safe=1, retained=1, persistence=1, skip_gui=0, trial=0,
-                test_build=0, restart=0, failures=3, fault_remaining=0,
+                test_build=0, restart=0, failures=3, fault_remaining=0, app_blocked=1, app_faults=2,
                 elf="a" * 64, other_elf="b" * 64, running="ota_1", reason="boot_loop")
 
 
@@ -28,6 +28,7 @@ class SafeToolTests(unittest.TestCase):
         self.assertEqual(tool.parse_reply(reply(with_app), "1234abcd"), with_app)
         for bad in (reply()[:-1], b"!RS1 1234abcd 0 {}\n", reply({**status(), "safe": 2}),
                     reply({**status(), "failures": 4}), reply({**status(), "elf": "bad"}),
+                    reply({**status(), "app_faults": 4}), reply({**status(), "app_blocked": 2}),
                     reply({**status(), "fault_app": 'bad"id'})):
             with self.subTest(bad=bad), self.assertRaises(tool.TransportError):
                 tool.parse_reply(bad, "1234abcd")
@@ -50,6 +51,28 @@ class SafeToolTests(unittest.TestCase):
         with patch.object(tool.secrets, "token_hex", return_value="1234abcd"):
             self.assertEqual(tool.request(port, "STATUS"), status())
         self.assertEqual(port.writes, 1)
+
+    def test_a_reply_up_to_the_firmware_buffer_is_read(self):
+        class Port:
+            def __init__(self, incoming):
+                self.incoming = bytearray(incoming)
+            def write(self, data):
+                return len(data)
+            def read(self, size):
+                data = bytes(self.incoming[:size])
+                del self.incoming[:size]
+                return data
+        # A HEALTH reply longer than 1024 bytes (seen on 0.3.200: 1096).
+        wide = {**status(), "padding": "p" * 1100}
+        line = reply(wide)
+        self.assertGreater(len(line), 1024)
+        self.assertLessEqual(len(line), tool.MAX_REPLY)
+        with patch.object(tool.secrets, "token_hex", return_value="1234abcd"):
+            self.assertEqual(tool.request(Port(line), "HEALTH")["padding"], "p" * 1100)
+        too_wide = reply({**status(), "padding": "p" * tool.MAX_REPLY})
+        with patch.object(tool.secrets, "token_hex", return_value="1234abcd"), \
+                self.assertRaises(tool.TransportError):
+            tool.request(Port(too_wide), "HEALTH", timeout=0.5)
 
     def test_timeout_never_retries_mutation(self):
         class Port:
