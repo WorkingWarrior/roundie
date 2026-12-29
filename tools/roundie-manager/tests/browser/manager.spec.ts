@@ -81,7 +81,7 @@ async function attachMock(page: Page, mode = 'normal'): Promise<void> {
   }, { metadata: reference.metadata, mode });
 }
 async function choose(page: Page): Promise<void> {
-  await page.getByLabel('Choose RPK1 package').setInputFiles({ name: 'manager-check.rpk', mimeType: 'application/octet-stream', buffer: bytes });
+  await page.getByLabel('Choose RPK1 or RPK2 package').setInputFiles({ name: 'manager-check.rpk', mimeType: 'application/octet-stream', buffer: bytes });
   await expect(page.locator('#package-name')).toHaveText(reference.metadata.name);
 }
 async function connect(page: Page): Promise<void> {
@@ -177,7 +177,7 @@ for (const mode of ['disconnect-data', 'disconnect-commit']) {
 }
 test('invalid file reports validation failure without writes', async ({ page }) => {
   await attachMock(page); await page.goto('/');
-  await page.getByLabel('Choose RPK1 package').setInputFiles({ name: 'bad.rpk', mimeType: 'application/octet-stream', buffer: Buffer.alloc(300) });
+  await page.getByLabel('Choose RPK1 or RPK2 package').setInputFiles({ name: 'bad.rpk', mimeType: 'application/octet-stream', buffer: Buffer.alloc(300) });
   await expect(page.locator('#feedback')).toContainText('Invalid or unsupported');
   await expect(page.locator('#preview')).toBeHidden();
 });

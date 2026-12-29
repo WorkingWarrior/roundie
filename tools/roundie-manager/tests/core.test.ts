@@ -163,6 +163,51 @@ test('RPK2 carries ABI 4 with its requirement record before the ELF', async () =
     assert.throws(() => inspectMetadata(bad), `record ${record}, ABI ${abi}`);
   }
 });
+// A resource section after the ELF: S at offset 56, an RRS1 header.
+async function withResources(count: number, extra = 64): Promise<Uint8Array> {
+  const base = await rpk2(64);
+  const section = 16 + 48 * count + extra;
+  const bytes = new Uint8Array(base.length + section);
+  bytes.set(base);
+  const view = new DataView(bytes.buffer);
+  view.setUint32(8, bytes.length, true); view.setUint32(56, section, true);
+  const start = base.length;
+  bytes.set(new TextEncoder().encode('RRS1'), start);
+  view.setUint16(start + 4, count, true); view.setUint32(start + 8, 16 + 48 * count, true);
+  return bytes;
+}
+test('RPK2 carries a resource section after the ELF', async () => {
+  const pkg = await fixturePackage();
+  const bytes = await withResources(2);
+  const metadata = inspectMetadata(bytes);
+  assert.equal(metadata.elfSize, pkg.elfSize); assert.equal(metadata.elfOffset, 288);
+  assert.equal(metadata.resourceCount, 2); assert.equal(metadata.resourcesSize, 16 + 96 + 64);
+  const inspected = await inspectFile(new File([Uint8Array.from(bytes)], 'res.rpk'));
+  assert.equal(inspected.elfDigest, pkg.elfDigest);
+  assert.equal(pkg.resourcesSize, 0); assert.equal(pkg.resourceCount, 0);
+  const corrupt = (change: (view: DataView, start: number) => void): Uint8Array => {
+    const copy = Uint8Array.from(bytes);
+    change(new DataView(copy.buffer), bytes.length - metadata.resourcesSize);
+    return copy;
+  };
+  for (const [label, bad] of [
+    ['magic', corrupt((v, at) => v.setUint8(at, 0x58))],
+    ['count 0', corrupt((v, at) => v.setUint16(at + 4, 0, true))],
+    ['table length', corrupt((v, at) => v.setUint32(at + 8, 16 + 48, true))],
+    ['reserved', corrupt((v, at) => v.setUint32(at + 12, 1, true))],
+    ['bytes 60..63', corrupt(v => v.setUint8(60, 1))],
+    ['S beyond the file', corrupt(v => v.setUint32(56, bytes.length, true))],
+  ] as [string, Uint8Array][]) {
+    assert.throws(() => inspectMetadata(bad), label);
+  }
+  // A section in RPK1, and one smaller than a header and an entry.
+  const rpk1 = Uint8Array.from(pkg.bytes); new DataView(rpk1.buffer).setUint32(56, 64, true);
+  assert.throws(() => inspectMetadata(rpk1), 'RPK1');
+  const small = await withResources(1, 0);
+  const view = new DataView(small.buffer);
+  view.setUint32(56, 63, true); view.setUint32(8, small.length - 1, true);
+  assert.throws(() => inspectMetadata(small.subarray(0, small.length - 1)), 'S below 64');
+});
 // The ELF size bounds of the device decoder (52..65536), in both formats.
 function envelope(magic: 'RPK1' | 'RPK2', record: number, elf: number, header: Uint8Array): Uint8Array {
   const bytes = new Uint8Array(224 + record + elf);

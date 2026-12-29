@@ -1,5 +1,8 @@
-// RPK2 (ABI 4) adds a copy of the ELF's .rep.abi record, at most 544 bytes.
-export const MAX_PACKAGE = 224 + 544 + 65536;
+// RPK2 (ABI 4) adds a copy of the ELF's .rep.abi record, at most 544 bytes,
+// and may end with a resource section of at most 196608 bytes
+// (docs/package-format.md, "Resources").
+export const MAX_RESOURCES = 196608;
+export const MAX_PACKAGE = 224 + 544 + 65536 + MAX_RESOURCES;
 export const ID_PATTERN = /^[a-z][a-z0-9]*(?:\.[a-z][a-z0-9]*)+$(?![\s\S])/;
 export const DIGEST_PATTERN = /^[0-9a-f]{64}$(?![\s\S])/;
 export function validId(value: string): boolean { return value.length >= 3 && value.length < 64 && ID_PATTERN.test(value); }
@@ -20,6 +23,7 @@ export interface PackageMetadata {
   id: string; name: string; version: string; abi: number; target: string; api: number;
   elfSize: number; elfDigest: string; size: number;
   format: number; elfOffset: number; // 1: RPK1, ABI 1-3; 2: RPK2, ABI 4
+  resourcesSize: number; resourceCount: number; // RPK2 resource section, 0 when absent
 }
 export interface InspectedPackage extends PackageMetadata {
   bytes: Uint8Array; digest: string; hashMs: number; filename: string;
@@ -47,11 +51,27 @@ export function inspectMetadata(bytes: Uint8Array): PackageMetadata {
   const requirements = view.getUint32(20, true);
   const requirementsValid = rpk1 ? requirements === 0 :
     rpk2 && requirements >= 48 && requirements <= 544 && requirements % 16 === 0;
+  // Resource section S at offset 56: RPK2 only, 0 or 64..196608 bytes.
+  const resources = view.getUint32(56, true);
+  const resourcesValid = resources === 0 || (rpk2 && resources >= 16 + 48 && resources <= MAX_RESOURCES);
   // ELF of 52..65536 bytes, as the device decoder (components/roundie_packages/format.c).
-  const elfSize = bytes.length - 224 - requirements;
-  if (!requirementsValid || view.getUint16(6, true) !== 64 || view.getUint32(8, true) !== bytes.length ||
-      view.getUint32(12, true) !== 160 || view.getUint32(16, true) !== elfSize || elfSize < 52 || elfSize > 65536 ||
-      !zero(56, 64) || !zero(218, 224)) { fail(); }
+  const elfSize = bytes.length - 224 - requirements - resources;
+  if (!requirementsValid || !resourcesValid || view.getUint16(6, true) !== 64 ||
+      view.getUint32(8, true) !== bytes.length || view.getUint32(12, true) !== 160 ||
+      view.getUint32(16, true) !== elfSize || elfSize < 52 || elfSize > 65536 ||
+      !zero(60, 64) || !zero(218, 224)) { fail(); }
+  // The section header, as the device's staging check (resources.c): magic
+  // RRS1, 1..64 entries, table 16 + 48 N inside the section, reserved zero.
+  // The device checks the entries and the data.
+  let resourceCount = 0;
+  if (resources !== 0) {
+    const start = bytes.length - resources;
+    resourceCount = view.getUint16(start + 4, true);
+    if (new TextDecoder().decode(bytes.subarray(start, start + 4)) !== 'RRS1' || resourceCount < 1 ||
+        resourceCount > 64 || view.getUint16(start + 6, true) !== 0 ||
+        view.getUint32(start + 8, true) !== 16 + 48 * resourceCount || 16 + 48 * resourceCount > resources ||
+        view.getUint32(start + 12, true) !== 0) { fail(); }
+  }
   const id = text(64, 64);
   const name = text(128, 64);
   const target = text(200, 16);
@@ -62,8 +82,8 @@ export function inspectMetadata(bytes: Uint8Array): PackageMetadata {
   if (!validId(id) || !abiValid || api !== 1 || target !== 'esp32s3.rep1') { fail(); }
   const elfOffset = 224 + requirements;
   return { id, name, target, abi, api, version: [192, 194, 196].map(at => view.getUint16(at, true)).join('.'),
-    elfSize: bytes.length - elfOffset, elfDigest: hex(bytes.subarray(24, 56)), size: bytes.length,
-    format: rpk2 ? 2 : 1, elfOffset };
+    elfSize, elfDigest: hex(bytes.subarray(24, 56)), size: bytes.length,
+    format: rpk2 ? 2 : 1, elfOffset, resourcesSize: resources, resourceCount };
 }
 
 export async function inspectFile(file: File): Promise<InspectedPackage> {
@@ -75,6 +95,7 @@ export async function inspectFile(file: File): Promise<InspectedPackage> {
   const metadata = inspectMetadata(bytes);
   const started = performance.now();
   const digest = await sha256(bytes);
-  if (await sha256(bytes.subarray(metadata.elfOffset)) !== metadata.elfDigest) { throw new Error('Embedded ELF digest mismatch.'); }
+  const elf = bytes.subarray(metadata.elfOffset, metadata.elfOffset + metadata.elfSize);
+  if (await sha256(elf) !== metadata.elfDigest) { throw new Error('Embedded ELF digest mismatch.'); }
   return { ...metadata, bytes, digest, filename: file.name, hashMs: performance.now() - started };
 }

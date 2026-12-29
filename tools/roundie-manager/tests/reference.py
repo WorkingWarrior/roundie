@@ -28,7 +28,7 @@ SESSION = "abcdef01"
 DIGEST = hashlib.sha256(b"golden package").hexdigest()
 STATUS = dict(format=1, allowed=1, busy=0, phase=0, session="00000000", received=0,
               total=0, count=1, orphans=0, capacity=[1, 9240576, 24576], us=[0]*7,
-              error="", apps=[["org.roundie.hello", "1.0.0", 1, 0]],
+              error="", blocked=0, apps=[["org.roundie.hello", "1.0.0", 1, 0]],
               name="Hello", sha256=DIGEST, elf_size=1692)
 
 

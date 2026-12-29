@@ -166,8 +166,17 @@ Verified on host: `tests/test_packages.py` `test_resources` (a section built by
 the tool, read back by the device-side reader, a flipped pixel refused by
 digest, malformed headers and entries, an unknown index, the envelope length
 in the total). Verified on the 1.85B board (2026-12-29, firmware
-0.3.226-res): see docs/device-services.md §12.5. Not done: Roundie Manager
-(`tools/roundie-manager/src/package.ts`) still refuses a package with S != 0.
+0.3.226-res): see docs/device-services.md §12.5. Roundie Manager
+(`tools/roundie-manager/src/package.ts`, 2026-12-29) accepts S != 0 in RPK2:
+it checks S against the envelope and the total and the section header, as
+the device's decoding and staging checks, shows the resource count, and
+hashes only the ELF bytes for the ELF digest; the device checks the entries
+and the data. Verified by the Manager's node tests (a built envelope and
+corrupted headers) and by inspecting a package built with
+`roundie_package.py build --resource` (the same ELF size, resource count and
+SHA-256 as `roundie_package.py inspect`). Not verified: the Manager's
+browser tests (Playwright's browser is not installed on the build host) and
+an install from the Manager on a board.
 
 ## Offline tools and reproducibility
 
