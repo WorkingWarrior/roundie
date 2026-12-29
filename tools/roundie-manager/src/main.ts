@@ -256,6 +256,10 @@ async function choose(file?: File): Promise<void> {
     text('filename', selected.filename);
     text('package-name', selected.name);
     details('package-details', [['Package ID', selected.id], ['Version', selected.version], ['Compatibility', `ABI ${selected.abi} / API ${selected.api} / ${selected.target}`], ['Size', `${selected.size.toLocaleString()} B`],
+      ...(selected.requirements === null ? [['Requirements', 'Not readable by this Manager'] as [string, string]] : [
+        ['Requires', selected.requirements.required.join(', ') || 'Nothing'] as [string, string],
+        ...(selected.requirements.optional.length > 0 ? [['Uses if present', selected.requirements.optional.join(', ')] as [string, string]] : []),
+        ['Permissions', selected.requirements.permissions.join(', ') || 'None'] as [string, string]]),
       ...(selected.resourceCount > 0 ? [['Resources', `${selected.resourceCount} (${selected.resourcesSize.toLocaleString()} B)`] as [string, string]] : []),
       ['Package SHA-256', selected.digest]]);
     el('preview').hidden = false;

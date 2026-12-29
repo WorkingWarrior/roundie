@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { readFileSync } from 'node:fs';
 import { decodePackage, DeviceError, encodeFrame, LineDecoder, ProtocolClient, type Protocol } from '../src/protocol.ts';
-import { inspectFile, inspectMetadata, MAX_PACKAGE, sha256 } from '../src/package.ts';
+import { parseRequirements, inspectFile, inspectMetadata, MAX_PACKAGE, sha256 } from '../src/package.ts';
 import { DeploymentCoordinator, DeviceService, installationPlan } from '../src/services.ts';
 import { serialCapability, WebSerialTransport, type SerialPortLike } from '../src/transport.ts';
 import { fixturePackage, MockTransport, PackageDevice, packageStatus } from './mock.ts';
@@ -404,4 +404,26 @@ test('WebSerialTransport uses native stream ownership and releases both locks on
   assert.deepEqual(signals, { dataTerminalReady: true, requestToSend: true });
   const read = transport.read(); await transport.close(); assert.equal(await read, null);
   assert.equal(closed, true); await transport.close();
+});
+
+test('the requirement record names services, versions and permissions', async () => {
+  const pkg = await fixturePackage();
+  // The record the real builder put into the fixture: core is required.
+  assert.ok(pkg.requirements !== null && pkg.requirements.required.includes('core 1'));
+  const record = new Uint8Array(32 + 16 * 3);
+  const view = new DataView(record.buffer);
+  [0x31504552, 4, record.length, 1 | 8, 3].forEach((v, i) => view.setUint32(4 * i, v, true));
+  const decl = (at: number, id: number, low: number, high: number, minor: number, flags: number) => {
+    view.setUint16(at, id, true); view.setUint8(at + 2, low); view.setUint8(at + 3, high);
+    view.setUint16(at + 4, minor, true); view.setUint16(at + 6, flags, true);
+  };
+  decl(32, 1, 1, 1, 0, 1); decl(48, 11, 1, 2, 1, 1); decl(64, 99, 1, 1, 0, 0);
+  assert.deepEqual(parseRequirements(record), {
+    required: ['core 1', 'deadline 1.1+–2'], optional: ['service 0x63 1'],
+    permissions: ['microphone', 'unknown (0x8)'] });
+  for (const [at, value] of [[0, 0], [4, 3], [8, 64], [16, 2]]) {
+    const bad = record.slice(); new DataView(bad.buffer).setUint32(at, value, true);
+    assert.equal(parseRequirements(bad), null, `offset ${at}`);
+  }
+  assert.equal(parseRequirements(new Uint8Array(64)), null);
 });

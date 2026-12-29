@@ -19,11 +19,39 @@ export function hex(bytes: Uint8Array): string { return Array.from(bytes, v => v
 export async function sha256(bytes: Uint8Array): Promise<string> {
   return hex(new Uint8Array(await crypto.subtle.digest('SHA-256', Uint8Array.from(bytes))));
 }
+// The ABI 4 requirement record (rep4.h, rep4_manifest_header_t and
+// rep4_service_decl_t), for display only: the device decides what it accepts.
+const SERVICE_NAMES = ['core', 'ui', 'display', 'input', 'draw', 'audio_out', 'audio_in', 'motion', 'power',
+  'time', 'deadline', 'storage', 'settings', 'random', 'network', 'http', 'media'];
+const PERMISSION_NAMES = ['microphone', 'network', 'removable storage'];
+export interface Requirements { required: string[]; optional: string[]; permissions: string[] }
+/** null when the record is not one this Manager can read. */
+export function parseRequirements(record: Uint8Array): Requirements | null {
+  if (record.length < 48) { return null; }
+  const view = new DataView(record.buffer, record.byteOffset, record.byteLength);
+  const count = view.getUint32(16, true);
+  if (view.getUint32(0, true) !== 0x31504552 || view.getUint32(4, true) !== 4 ||
+      view.getUint32(8, true) !== record.length || count < 1 || record.length !== 32 + 16 * count) { return null; }
+  const bits = view.getUint32(12, true);
+  const permissions = [0, 1, 2].filter(bit => (bits & (1 << bit)) !== 0).map(bit => PERMISSION_NAMES[bit]);
+  if ((bits >>> 3) !== 0) { permissions.push(`unknown (0x${(bits >>> 3 << 3).toString(16)})`); }
+  const result: Requirements = { required: [], optional: [], permissions };
+  for (let i = 0; i < count; i++) {
+    const at = 32 + 16 * i;
+    const id = view.getUint16(at, true);
+    const [low, high, minor] = [view.getUint8(at + 2), view.getUint8(at + 3), view.getUint16(at + 4, true)];
+    const version = `${low}${minor > 0 ? `.${minor}+` : ''}${high > low ? `–${high}` : ''}`;
+    const entry = `${SERVICE_NAMES[id - 1] ?? `service 0x${id.toString(16)}`} ${version}`;
+    ((view.getUint16(at + 6, true) & 1) !== 0 ? result.required : result.optional).push(entry);
+  }
+  return result;
+}
 export interface PackageMetadata {
   id: string; name: string; version: string; abi: number; target: string; api: number;
   elfSize: number; elfDigest: string; size: number;
   format: number; elfOffset: number; // 1: RPK1, ABI 1-3; 2: RPK2, ABI 4
   resourcesSize: number; resourceCount: number; // RPK2 resource section, 0 when absent
+  requirements: Requirements | null;
 }
 export interface InspectedPackage extends PackageMetadata {
   bytes: Uint8Array; digest: string; hashMs: number; filename: string;
@@ -85,7 +113,8 @@ export function inspectMetadata(bytes: Uint8Array): PackageMetadata {
   const elfOffset = 224 + requirements;
   return { id, name, target, abi, api, version: [192, 194, 196].map(at => view.getUint16(at, true)).join('.'),
     elfSize, elfDigest: hex(bytes.subarray(24, 56)), size: bytes.length,
-    format: rpk2 ? 2 : 1, elfOffset, resourcesSize: resources, resourceCount };
+    format: rpk2 ? 2 : 1, elfOffset, resourcesSize: resources, resourceCount,
+    requirements: parseRequirements(bytes.subarray(224, elfOffset)) };
 }
 
 export async function inspectFile(file: File): Promise<InspectedPackage> {
