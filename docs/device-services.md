@@ -403,6 +403,9 @@ stays C. There is no C++ runtime and the loader runs no constructors, so:
     `new (std::nothrow)` and check wherever running out is possible.
   - `alloc` is refused once the instance is stopping: no plain `new` in
     `stop` or `destroy`. `delete` works there.
+  - C++ lets the compiler remove a `new` and `delete` pair and assume that it
+    succeeded, and GCC 15.2.0 does. A test of the quota has to store the
+    pointer in a `volatile` variable first.
   - `delete` of a pointer that `new` did not return, or a second `delete`,
     traps when the core does not know the block. Blocks never deleted are
     freed at unload, without their destructors.

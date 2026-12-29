@@ -35,6 +35,12 @@ class Rep4NewTest(unittest.TestCase):
                                  env=env, check=True, capture_output=True, text=True)
             report = json.loads(run.stdout)
             self.assertEqual(report["abi"], 4)
+            # The application's checks of the heap are real only if the
+            # compiler kept its calls: unused operators are not linked in.
+            symbols = subprocess.run([str(TOOLCHAIN / "xtensa-esp-elf-nm"), str(Path(build) / "cpp.app.debug.elf")],
+                                     check=True, capture_output=True, text=True).stdout.split()
+            for operator in ("_Znwj", "_ZnwjRKSt9nothrow_t", "_ZnajRKSt9nothrow_t", "_ZdlPvj", "_ZdaPv"):
+                self.assertIn(operator, symbols)
 
 
 if __name__ == "__main__":
