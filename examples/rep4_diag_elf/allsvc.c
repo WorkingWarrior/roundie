@@ -32,7 +32,9 @@ REP4_MANIFEST(rep4_manifest, REP_PERMISSION_MIC,
               REP4_USE(REP_SVC_POWER, 1, 0),
               REP4_REQUIRE(REP_SVC_STORAGE, 1, 0, 0, 0));
 
-#define RUN_US 30000000U
+#ifndef RUN_US
+#define RUN_US 30000000U /* rep4_allsvc10: ten minutes (the ABI 4 campaign) */
+#endif
 #define TICK_US 20000U /* wanted; raised to the device's timer minimum */
 #define RATE 16000U
 #define VOLUME 5U /* quiet: the board sits on a desk */
@@ -66,7 +68,7 @@ static struct {
     uint32_t out_bytes, in_bytes, overruns, underruns;
     uint32_t motion_events, display_events, input_events, power_events, level_events, state_events;
     uint32_t label_sets, storage_cycles, allocations, errors;
-    uint32_t ticks, phase;
+    uint32_t ticks, phase, seconds;
     uint64_t next_second, started;
 } diag;
 
@@ -234,6 +236,13 @@ static void second(void)
         }
     } else {
         diag.errors++;
+    }
+    /* The lease is granted for 2 minutes at a time, 10 at most. */
+    if (power != NULL && diag.lease != 0 && ++diag.seconds % 60U == 0U) {
+        int32_t renewed = power->renew_lease(instance, diag.lease);
+        if (renewed != REP_OK && now_us() - diag.started < 590000000ULL) {
+            diag.errors++;
+        }
     }
     if (power != NULL) {
         rep_power_battery_t battery;
@@ -430,6 +439,8 @@ static void completed(const rep_event_v4_t *event)
         (void)core->handle_close(instance, diag.report_write);
         diag.report_write = 0;
         log_line(event->status == REP_OK ? "DIAG allsvc report written" : "DIAG allsvc report-write FAIL");
+    } else if (event->handle == diag.lease && now_us() - diag.started >= 590000000ULL) {
+        diag.lease = 0; /* the lease cap, at the end of the long run */
     } else if (!diag.done_reporting) {
         diag.errors++; /* a session or lease ended under us */
         check("unexpected-end", 0);
