@@ -1654,6 +1654,15 @@ Tests:
   priorities beyond that, `PREEMPTED` and `REVOKED` for `audio_in` (the
   reasons exist; nothing produces them yet).
 
+**Known log line (cause analysed 2026-12-29).** Each codec open logs
+`E i2s_common: i2s_channel_disable: the channel has not been enabled yet`
+once per direction. `esp_codec_dev` 1.6.2 (`_i2s_data_set_fmt`,
+`platform/audio_codec_data_i2s.c`) disables the I²S channel before it
+reconfigures it, without checking whether the channel is enabled, and ignores
+the result; after a close (or at boot) the channel is disabled. It is logged
+at open, not at close, and does not affect the stream. Not fixed: the check
+belongs in the pinned third-party component.
+
 ### 12.8 `audio_in`
 
 `open(rate, channels, flags)`, `read(buffer, capacity)` (copy-out, never
