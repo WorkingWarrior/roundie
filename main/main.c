@@ -193,6 +193,7 @@ static void deadline_alert(void)
     int64_t since = esp_timer_get_time() - woke;
     if (woke != 0 && since < 10000000) {
         ESP_LOGI("deadline", "notification %" PRId64 " ms after the wake", since / 1000);
+        roundie_power_deadline_alerted((uint32_t)(since / 1000) + 1U);
     }
 #endif
     esp_err_t error = roundie_audio_play_tone(880, 1000, 40);
