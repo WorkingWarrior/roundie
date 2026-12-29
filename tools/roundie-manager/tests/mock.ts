@@ -78,7 +78,7 @@ export class PackageDevice {
     if (intercepted !== undefined) { return intercepted; }
     if (protocol === 'RO1') { return { version: '0.3.8', running: 'ota_0', boot: 'ota_0', ota_state: 'VALID', phase: 'IDLE' }; }
     if (protocol === 'RS1') { return { version: '0.3.8', running: 'ota_0', safe: Number(this.safe), trial: 0, failures: 0, persistence: 1, stage: 4, latch: 0 }; }
-    if (protocol === 'RE1') { return { loader: '1.3.5', state: this.loaded ? 9 : 0, busy: Number(this.loaded), code: this.loaded ? 100 : 0, data: 0 }; }
+    if (protocol === 'RE1') { return { loader: '2.1.0', state: this.loaded ? 9 : 0, busy: Number(this.loaded), code: this.loaded ? 100 : 0, data: 0 }; }
     const [command, arg1, arg2, arg3] = operation.split(' ');
     if (command === this.reject) { return this.status({ responseCode: 259, error: 'package-admission' }); }
     if (command === 'LIST' || command === 'INFO') {

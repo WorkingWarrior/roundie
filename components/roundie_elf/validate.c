@@ -209,6 +209,7 @@ bool roundie_elf_validate_xtensa(const void *input, size_t size, roundie_elf_inf
     const char *const loaded_names[] = {".text", ".bss", ".data", ".rodata", ".data.rel.ro"};
     unsigned metadata = 0;
     bool loaded[5] = {false};
+    bool got_loc = false;
     uint32_t alignments[5] = {0};
     for (unsigned i = 0; i < header.e_shnum; i++) {
         Elf32_Shdr current = section(bytes, &header, i);
@@ -226,6 +227,7 @@ bool roundie_elf_validate_xtensa(const void *input, size_t size, roundie_elf_inf
         /* The loader runs no constructors or destructors; refuse the legacy
          * forms by name, as the array section types above. */
         CHECK(current.sh_size == 0 || !initializer_section(name), "unsupported-initializer-section");
+        got_loc = got_loc || (current.sh_size != 0 && strcmp(name, ".got.loc") == 0);
         if (strcmp(name, ".rep.abi") == 0) {
             CHECK(current.sh_type == SHT_PROGBITS && current.sh_size >= 12 && current.sh_size % 4 == 0,
                   "ABI-metadata");
@@ -359,6 +361,10 @@ bool roundie_elf_validate_xtensa(const void *input, size_t size, roundie_elf_inf
             }
         }
     }
+    /* Literals outside .text would be placed in executable memory beyond the
+     * code_bytes that the reserve check accounts for. The SDK strips them.
+     * Checked last, so that any other refusal is reported first. */
+    CHECK(!got_loc, "unsupported-got-loc-section");
     return true;
 #undef CHECK
 }

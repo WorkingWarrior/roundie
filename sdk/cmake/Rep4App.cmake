@@ -35,7 +35,7 @@ set(REP4_COMMON_FLAGS -Os -Wall -Wextra -Werror -mlongcalls -fPIC -fvisibility=h
     -ffunction-sections -fdata-sections -fno-builtin -fno-stack-protector
     -fno-tree-loop-distribute-patterns -I${REP4_SDK_INCLUDE})
 set(REP4_C_FLAGS -std=c11)
-set(REP4_CXX_FLAGS -std=c++17 -fno-exceptions -fno-rtti -fno-threadsafe-statics
+set(REP4_CXX_FLAGS -std=c++20 -fno-exceptions -fno-rtti -fno-threadsafe-statics
     -fno-use-cxa-atexit -fno-asynchronous-unwind-tables)
 
 function(rep4_add_app)

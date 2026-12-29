@@ -10,7 +10,7 @@ import roundie_elf as elf
 
 def status():
     return dict(allowed=1, busy=0, session="00000000", received=0, total=0,
-                state=0, instance=1, completed=1, abi=1, loader="1.3.5", code=256,
+                state=0, instance=1, completed=1, abi=1, loader="2.1.0", code=256,
                 data=115, alloc=0, alloc_peak=64, calls=6, load_us=1000,
                 execute_us=2000, unload_us=100, loader_result=0, app_result=42,
                 executed=1, over_budget=0, error="",
