@@ -8,7 +8,7 @@
  * it never runs application code. The record stays FIRED until the user
  * acknowledges the notification, then it is gone. Records survive a software
  * restart (not a power loss); removing or replacing the package drops them.
- * While one is armed the system does not enter light sleep.
+ * A light sleep wakes in time for an armed one.
  *
  *   arm     creates or replaces the key's deadline, delay_ms from now
  *           (REP_DEADLINE_DELAY_MIN_MS..REP_DEADLINE_DELAY_MAX_MS).

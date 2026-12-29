@@ -25,6 +25,9 @@ void rep4_deadline_acknowledge(roundie_deadline_table_t *table, const roundie_de
 /* Microseconds until the owner should poll again, or -1 with nothing armed.
  * A wall-clock alarm is looked at least every minute (the time may change). */
 int64_t rep4_deadline_delay(const roundie_deadline_table_t *table, int64_t now_us, int64_t utc_s);
+/* Microseconds until the earliest armed record is due (0: overdue), or -1.
+ * Unlike delay(), never capped: the limit of a sleep. */
+int64_t rep4_deadline_until(const roundie_deadline_table_t *table, int64_t now_us, int64_t utc_s);
 void rep4_deadline_export(const roundie_deadline_table_t *table, roundie_deadline_store_t *store);
 /* Replaces the table's wall-clock alarms with the store's; false (table
  * unchanged) when the store is not a valid version 1 blob. */

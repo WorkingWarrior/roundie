@@ -246,15 +246,17 @@ void roundie_elf_deadline4_purge(const char *package, const uint8_t digest[32])
     reschedule();
 }
 
-bool roundie_elf_deadline4_armed(void)
+int64_t roundie_elf_deadline4_until_us(void)
 {
     if (table == NULL) {
-        return false;
+        return -1;
     }
+    int64_t now = port.clock_us();
+    int64_t utc = utc_now();
     roundie_lock(&deadline_lock);
-    bool armed = rep4_deadline_delay(table, 0, -1) >= 0;
+    int64_t until = rep4_deadline_until(table, now, utc);
     roundie_unlock(&deadline_lock);
-    return armed;
+    return until;
 }
 
 bool roundie_elf_deadline4_poll(roundie_deadline_record_t *out, bool *fired_now)

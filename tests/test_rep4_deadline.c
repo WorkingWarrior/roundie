@@ -79,6 +79,15 @@ int main(void)
     assert(state.flags == REP_DEADLINE_STATE_ABSOLUTE && state.remaining_ms == 60000);
     rep4_deadline_read(&table, "p", "al", 2, 0, -1, &state);
     assert(state.state == REP_DEADLINE_ARMED && state.remaining_ms == 0);
+    /* The sleep limit: the real due time, not the once-a-minute poll. */
+    assert(rep4_deadline_until(&table, 0, -1) == -1); /* the alarm waits for the time */
+    assert(rep4_deadline_until(&table, 0, noon - 3600) == 3600000000LL);
+    assert(rep4_deadline_until(&table, 0, noon + 5) == 0); /* overdue */
+    assert(rep4_deadline_arm(&table, "p", a, "k1", 2, 7000000) == REP_OK);
+    assert(rep4_deadline_until(&table, 0, -1) == 7000000);
+    assert(rep4_deadline_until(&table, 8000000, noon - 3600) == 0);
+    assert(rep4_deadline_until(&table, 0, noon - 3600) == 7000000);
+    assert(rep4_deadline_cancel(&table, "p", "k1", 2) == REP_OK);
     static roundie_deadline_store_t store;
     rep4_deadline_export(&table, &store);
     assert(store.count == 1 && store.version == 1);

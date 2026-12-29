@@ -2091,7 +2091,12 @@ timed by the RTC timer, so it survives a software restart, not a power loss.
 Removing a package, or installing another ELF digest, drops its records. A
 due record is fired by the GUI task (an `esp_timer` wakes it): a full-screen
 notification with an OK button and a 880 Hz tone of 1 s. The record is FIRED
-until acknowledged. While one is armed, timed light sleep is refused (E4b).
+until acknowledged. Every light sleep (menu "Uśpij", safety, diagnostics)
+sets its timer to the next armed deadline or alarm; the timer wake keeps the
+screen off and the notification then turns it on (2026-12-29; the first
+version refused only timed diagnostic sleeps, so "Uśpij" could delay one by up
+to the safety wake). Not yet run on a device: timer light sleep is not
+authorised for tests (PENDING).
 A firing deadline turns a screen that is off back on (the power manager's
 screen-on request, as for the battery alert). Not done: the tone is not
 repeated, and `cancel` after fire returns `REP_ERR_STALE` without a reason.

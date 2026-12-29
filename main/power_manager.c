@@ -219,8 +219,16 @@ static void light_sleep(roundie_board_t *board, uint32_t limit_s)
     roundie_elf_guard_recheck();
 #endif
     esp_err_t error = roundie_board_wake_arm(board);
-    if (error == ESP_OK && limit_s > 0) {
-        error = esp_sleep_enable_timer_wakeup((uint64_t)limit_s * 1000000U);
+    /* Every sleep (menu, safety, diagnostics) wakes by the next armed deadline
+     * or alarm: a timer wake keeps the screen off, and the notification turns
+     * it on (section 12.11). At least 1 s, for one that is already due. */
+    uint64_t timer_us = (uint64_t)limit_s * 1000000U;
+    int64_t due_us = roundie_elf_deadline4_until_us();
+    if (due_us >= 0 && (timer_us == 0 || (uint64_t)due_us < timer_us)) {
+        timer_us = due_us > 1000000 ? (uint64_t)due_us : 1000000U;
+    }
+    if (error == ESP_OK && timer_us > 0) {
+        error = esp_sleep_enable_timer_wakeup(timer_us);
     }
     int64_t started_us = esp_timer_get_time();
     portENTER_CRITICAL(&roundie_power_shared.lock);
@@ -231,7 +239,7 @@ static void light_sleep(roundie_board_t *board, uint32_t limit_s)
     }
     int64_t slept_us = esp_timer_get_time() - started_us;
     uint32_t causes = esp_sleep_get_wakeup_causes();
-    if (limit_s > 0) {
+    if (timer_us > 0) {
         esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
     }
     roundie_board_wake_disarm(board);
@@ -449,13 +457,10 @@ bool roundie_power_request_timed_sleep(uint32_t limit_s)
         return false;
     }
     bool accepted = false;
-    /* An armed deadline could not fire during light sleep (E4b). */
-    bool deadline_armed = roundie_elf_deadline4_armed();
     portENTER_CRITICAL(&roundie_power_shared.lock);
     if (roundie_power_shared.board != NULL && roundie_power_shared.phase == SLEEP_IDLE &&
         roundie_power_shared.command == COMMAND_NONE && roundie_power_shared.state == ROUNDIE_POWER_SCREEN_OFF &&
         roundie_power_shared.screen_request == SCREEN_REQUEST_NONE &&
-        !deadline_armed &&
         roundie_pm_request_light_sleep(&roundie_power_shared.pm, esp_timer_get_time()) == ROUNDIE_POWER_ALLOWED) {
         roundie_power_shared.phase = SLEEP_REQUESTED;
         roundie_power_shared.sleep_limit_s = limit_s;
@@ -562,9 +567,8 @@ void roundie_power_command(char *line, bool discard)
             } else if (!idle) {
                 error = ESP_ERR_INVALID_STATE;
             } else {
-                bool deadline_armed = roundie_elf_deadline4_armed();
                 portENTER_CRITICAL(&roundie_power_shared.lock);
-                bool accepted = !deadline_armed && roundie_power_shared.phase == SLEEP_IDLE &&
+                bool accepted = roundie_power_shared.phase == SLEEP_IDLE &&
                     roundie_pm_request_light_sleep(&roundie_power_shared.pm, esp_timer_get_time()) ==
                         ROUNDIE_POWER_ALLOWED;
                 if (accepted) {

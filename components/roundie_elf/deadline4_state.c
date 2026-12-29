@@ -192,6 +192,25 @@ int64_t rep4_deadline_delay(const roundie_deadline_table_t *table, int64_t now_u
     return delay;
 }
 
+int64_t rep4_deadline_until(const roundie_deadline_table_t *table, int64_t now_us, int64_t utc_s)
+{
+    int64_t until = -1;
+    for (uint32_t i = 0; i < ROUNDIE_DEADLINE_RECORDS; i++) {
+        const roundie_deadline_record_t *record = &table->record[i];
+        if (record->state != REP_DEADLINE_ARMED || (record->utc_s != 0 && utc_s < 0)) {
+            continue;
+        }
+        int64_t left = record->utc_s == 0 ? record->due_us - now_us : (record->utc_s - utc_s) * 1000000;
+        if (left < 0) {
+            left = 0;
+        }
+        if (until < 0 || left < until) {
+            until = left;
+        }
+    }
+    return until;
+}
+
 void rep4_deadline_export(const roundie_deadline_table_t *table, roundie_deadline_store_t *store)
 {
     memset(store, 0, sizeof(*store));

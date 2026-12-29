@@ -149,7 +149,7 @@ Instalacja weryfikuje pełny SHA-256 i ELF w stagingu, zapisuje nowy artefakt i 
 
 ## E4b — termin ze snu i sygnał po wybudzeniu
 
-**Stan (2026-12-29): zablokowane** razem z light sleep; uzbrojony termin powoduje odmowę light sleep (E4a).
+**Stan (2026-12-29):** każdy light sleep ustawia timer na najbliższy termin albo alarm (kod i test hosta); próba na płytce **PENDING** — timer wake w testach nie jest autoryzowany, więc bramka E4b pozostaje otwarta.
 
 **Fakt.** Oba dostępne buildy REP ustawiają `RTC_SLOW_CLK` na wewnętrzny RC z kalibracją 1024 cykli. 1.85B ma niezależny PCF85063, a 1.75C nie ma zewnętrznego RTC. Obecny timerowy wake pozostawia ekran zgaszony. BSP tworzy kodek raz, odtwarzanie ponownie otwiera go, a działanie pierwszego dźwięku po śnie wymaga próby. [PowerManager](../main/power_manager.c) · [Czas RTC](rtc-time-sync.md) · [Audio](audio.md)
 

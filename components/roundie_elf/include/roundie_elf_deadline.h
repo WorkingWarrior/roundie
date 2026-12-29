@@ -67,8 +67,10 @@ void roundie_elf_deadline4_bind(const char *package, const uint8_t digest[32]);
 /* The package was removed (digest NULL) or replaced: drops its records
  * whose digest differs. */
 void roundie_elf_deadline4_purge(const char *package, const uint8_t digest[32]);
-/* A deadline is armed (light sleep is refused). */
-bool roundie_elf_deadline4_armed(void);
+/* Microseconds until the next armed deadline or alarm is due, or -1: a light
+ * sleep must wake by then. An alarm does not count while the time is unknown
+ * (it could not fire). */
+int64_t roundie_elf_deadline4_until_us(void);
 /* GUI task: fires what is due. Returns the oldest unacknowledged FIRED record
  * (copied) and whether it fired in this call; false without one. */
 bool roundie_elf_deadline4_poll(roundie_deadline_record_t *out, bool *fired_now);
