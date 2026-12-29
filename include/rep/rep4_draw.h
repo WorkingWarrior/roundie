@@ -22,7 +22,8 @@
  *                  system until its REP_DRAW_EVENT_FRAME_DONE.
  *
  * FRAME_DONE is a state event of the canvas handle (only the latest waits,
- * REP_EVENT_F_COALESCED): its correlation is the submit's sequence number,
+ * REP_EVENT_F_COALESCED): its correlation is the submit's sequence number
+ * (each canvas numbers its submits from 1),
  * its payload the frame now free again. Pace drawing by it.
  *
  * Pixels are RGB565, one uint16_t per pixel in the CPU's byte order (red in

@@ -43,6 +43,7 @@ void rep4_draw_hold(rep4_draw_t *draw, uint32_t instance, rep_handle_t handle, u
     draw->instance = instance;
     draw->handle = handle;
     draw->frames = frames;
+    draw->sequence = 0; /* each canvas numbers its submits from 1 */
     draw->widget = 0;
     draw->width = draw->info.width;
     draw->height = draw->info.height;

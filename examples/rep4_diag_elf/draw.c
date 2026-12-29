@@ -283,7 +283,8 @@ static void static_checks(void)
     check("describe-null", draw->describe(instance, (rep_draw_info_t *)0) == REP_ERR_INVALID);
 
     rep_handle_t refused = 7;
-    check("attach-widget", draw->canvas_attach(instance, 1, REP_DRAW_FORMAT_RGB565, 2, &refused) == REP_ERR_INVALID &&
+    /* No ui view is open: a widget id is stale. */
+    check("attach-widget", draw->canvas_attach(instance, 1, REP_DRAW_FORMAT_RGB565, 2, &refused) == REP_ERR_STALE &&
                                refused == 0);
     check("attach-format", draw->canvas_attach(instance, 0, 0x80, 2, &refused) == REP_ERR_INVALID);
     check("attach-frames", draw->canvas_attach(instance, 0, REP_DRAW_FORMAT_RGB565, 0, &refused) == REP_ERR_INVALID &&

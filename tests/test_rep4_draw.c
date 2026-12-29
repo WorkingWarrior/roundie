@@ -154,6 +154,9 @@ static void test_release(void)
     assert(rep4_draw_submit(&draw, other, NULL, 0) == REP_ERR_BUSY); /* still presenting */
     assert(!rep4_draw_presented(&draw, submit.sequence, 0, 10, &event));
     assert(rep4_draw_submit(&draw, other, NULL, 0) == REP_OK);
+    /* Each canvas numbers its submits from 1. */
+    rep4_draw_submit_t next;
+    assert(rep4_draw_take(&draw, &next) && next.canvas == 0x13 && next.sequence == 1);
 }
 
 /* resource_draw: I4 nibble order, clipping on every edge, alpha 0, 255 and

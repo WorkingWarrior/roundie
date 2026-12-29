@@ -1430,7 +1430,9 @@ EXPERIMENTAL until the ABI 4 freeze.
   application surface, created on the first present and freed when the surface
   hides), invalidates that area, releases the hold and posts `FRAME_DONE`
   (state event of the canvas handle; payload index, sequence, submit-to-present
-  µs, copy µs). `draw` is the first service that uses holds.
+  µs, copy µs). The sequence counts the submits of one canvas from 1; a new
+  canvas starts again at 1 (2026-12-29). `draw` is the first service that uses
+  holds.
 - **Frame quota (user decision 2026-12-29).** Frames count against
   `limits.frame_quota_bytes`, apart from `heap_quota_bytes` (rule 10.1.5).
   `canvas_attach` fails with `REP_ERR_LIMIT` when `frames × frame_bytes`
