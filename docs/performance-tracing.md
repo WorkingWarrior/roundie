@@ -694,6 +694,43 @@ evidence `trace-archive/e5b2/dispatch-v2/`, local, not in Git): PASS.**
   It is system work charged to an app callback, not a slower dispatch or
   application path. Not changed: moving the sensor stop or its log out of
   the executor core's priority-4 task is a design decision.
+  Second device run (0.3.222-cbdiag2: the same plus a timer around the
+  stop's log line and its I²C writes; 8 cycles;
+  `trace-archive/e5b2/cbdiag-split/`): wall time of the log line
+  2.2–7.8 ms, of the I²C writes 11–17 ms, yet the stop hooks it landed in
+  (2 of 8) grew only to 1.26–1.31 ms. So the sampler mostly blocks (console
+  output, I²C completion) and the executor runs meanwhile; the executor
+  loses about 1.2–1.3 ms of CPU. The wall times are inflated by the
+  diagnostic lines themselves; the split of the CPU share between the log
+  line and the I²C driver was not measured.
+- **Options (2026-12-29, none applied; the A/B share is the hypothesis
+  above).**
+  1. *Leave and document.* Cost none. The dispatch v2 gate passed; the
+     outlier is unbudgeted system work of about 1.3 ms once per stop.
+     Risk: the callback histogram stays polluted by it.
+  2. *Stop the sensor after the instance is unloaded* (apply the demand
+     change from the unload path instead of the stop hook). Cost: small
+     (move where `motion4_stopped`'s demand change is applied, a host test
+     for the ordering). The sensor runs a few milliseconds longer than with
+     D1, still far less than the period D1 removed. Risk: low; it must keep
+     the sampler from waking on its own period and stopping during the
+     stop path. Removes the work from all app callbacks, not just
+     `on_stop`.
+  3. *Sampler on the other core.* Cost: one line plus a dispatch
+     measurement. Risk: measured cost already known: an event posted from
+     the other core reached the executor after 3.4 ms (mean) instead of
+     0.15 ms (docs/device-services.md section 12.9), the reason it is on
+     this core. Not recommended.
+  4. *Sampler below the executor's priority.* Cost: one line. Risk:
+     motion reads wait behind every callback (budget up to the TWDT), so
+     the FIFO can overflow and samples are lost. Not recommended without
+     FIFO-depth analysis.
+  5. *Drop or demote the `QMI8658 run (stop)` log line.* Cost: small.
+     Risk: it removes diagnostics kept for the QMI8658 stalled-start issue,
+     and the gain is an unmeasured part of the 1.3 ms. Not recommended
+     unless the same data stays readable through a command.
+  Recommendation: 1 now; 2 if callback timing must exclude system work,
+  checked by a host test and a short start/stop smoke.
 
 ## 11. E5b.2: audit of the event-driven architecture
 
