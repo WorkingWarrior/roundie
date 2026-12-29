@@ -2430,6 +2430,27 @@ static void validation_tests(void)
             assert(!roundie_elf_validate(copy, fixture_size, &info, error));
         }
     }
+    /* Legacy constructor sections: rename one unloaded section of the fixture. */
+    Elf32_Shdr names;
+    memcpy(&names, fixture + header.e_shoff + header.e_shstrndx * sizeof(names), sizeof(names));
+    const char *renamed[] = {".init", ".fini", ".ctors", ".dtors", ".ctors.1"};
+    unsigned refused = 0;
+    for (unsigned i = 1; i < header.e_shnum; i++) {
+        Elf32_Shdr sh;
+        memcpy(&sh, fixture + header.e_shoff + i * sizeof(sh), sizeof(sh));
+        unsigned offset = names.sh_offset + sh.sh_name;
+        if (strcmp((const char *)fixture + offset, ".rela.dyn") != 0 || sh.sh_size == 0) {
+            continue;
+        }
+        for (unsigned j = 0; j < sizeof(renamed) / sizeof(renamed[0]); j++) {
+            memcpy(copy, fixture, fixture_size);
+            memcpy(copy + offset, renamed[j], strlen(renamed[j]) + 1);
+            assert(!roundie_elf_validate(copy, fixture_size, &info, error));
+            assert(strcmp(error, "unsupported-initializer-section") == 0);
+            refused++;
+        }
+    }
+    assert(refused == 5);
     assert(roundie_elf_import_allowed("rep_abi_v2"));
     assert(roundie_elf_import_allowed("rep_abi_v3"));
     assert(roundie_elf_import_allowed("rep_storage_v1"));
@@ -2448,6 +2469,18 @@ static void validation_tests(void)
         copy[offset] ^= (uint8_t)(random >> 24);
         roundie_elf_validate(copy, fixture_size, &info, error);
     }
+}
+
+/* .data.rel.ro is loaded data the application may read, never write. */
+static void relro_region_tests(void)
+{
+    static uint8_t constants[16];
+    esp_elf_t saved = image;
+    memset(&image, 0, sizeof(image));
+    image.sec[ELF_SEC_DRLRO] = (esp_elf_sec_t){.addr = (uintptr_t)constants, .size = sizeof(constants)};
+    assert(roundie_elf_loader_contains(constants, sizeof(constants), ROUNDIE_ELF_REGION_DATA));
+    assert(!roundie_elf_loader_contains(constants, 1, ROUNDIE_ELF_REGION_WRITABLE));
+    image = saved;
 }
 
 static void control_step(roundie_elf_control_t operation)
@@ -4790,6 +4823,7 @@ int main(int argc, char **argv)
     fixture_size = fread(fixture, 1, sizeof(fixture), source);
     assert(fclose(source) == 0);
     validation_tests();
+    relro_region_tests();
     roundie_elf_power4_configure(POWER_TEST_FEATURES);
     roundie_elf_power4_configure(REP_POWER_F_BATTERY); /* once only */
     const roundie_elf_display_config_t display = {360, 360, true, false, true};

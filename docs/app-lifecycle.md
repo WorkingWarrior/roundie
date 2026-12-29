@@ -53,7 +53,7 @@ callbacks. USB, GUI, timer interrupts and other workers never call application
 code. No application tasks or workers are created. Static application state
 and SDK allocations persist between callbacks. No application starts at boot.
 
-The dedicated task keeps its existing priority 1 and watchdog policy. Since
+The dedicated task has priority 2 (V1 priorities, 61cfddc) and keeps its watchdog policy. Since
 M9.1 its stack is the guarded PSRAM stack of
 [elf-runtime-hardening-m9-1.md](elf-runtime-hardening-m9-1.md): 24 KiB usable
 above a 40 KiB red zone; the 8 KiB application stack budget is unchanged. An

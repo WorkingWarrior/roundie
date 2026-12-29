@@ -67,7 +67,7 @@ One 128 KiB PSRAM block, aligned to the 64 KiB MMU page, never freed. Ascending:
 | red zone | 40 KiB | mapped | room for the detection to run |
 | usable stack | 24 KiB | mapped | executor and application frames |
 
-- The `rep_executor` task is static, pinned to core 1, priority 1, with a
+- The `rep_executor` task is static, pinned to core 1, priority 2, with a
   64 KiB stack covering the red zone and usable part. Before M9.1 it had 12 KiB
   of internal RAM.
 - The usable 24 KiB is 3× the 8 KiB application budget
