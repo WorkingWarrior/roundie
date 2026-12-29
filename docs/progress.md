@@ -362,3 +362,26 @@ Recorded 2026-12-15 from the local repository on the development host, its commi
   - internal heap: free 77519 → 77007 B, minimum-ever 40532 → 40040 B after the workload (−512 B, both stacks); largest block 31744 B in both; 0 failed allocations.
   - workload: control 34 PASS, 1 FAIL (`motion[0]` `gyro-rest`, a single at-rest gyro check; not repeated, cause not analysed), candidate 35 PASS, 0 FAIL.
   - **Finding (not caused by this change): the M9 internal-heap reserve (docs/m9-stabilization.md: at least 64 KiB free under every workload) is not met by either image.** The minimum-ever internal free heap is about 44 KB already about 3 minutes after boot and about 40 KB after the service workload; M9 measured 123,136 B and the 20.6 h soak on 0.3.200 recorded 44,028 B. When and where the internal heap went is not yet established.
+
+## Handoff: removal of ABI 1–3 (2026-12-29)
+
+State when handed over (branch `eabi`, firmware 0.3.242-abi4 on the 1.85B):
+
+- **Done:** Watch, Stoper and Dźwięk ported to ABI 4 (`examples/watch4_elf`,
+  `stopwatch4_elf`, `sound4_elf`; packages 2.0.0), installed and smoked on the
+  1.85B with injected presses (picture and real touch not checked). At the
+  first ABI 4 launch the system copies an application's ABI 3 data blob into
+  its private files as `abi3.bin` (`main/app_runtime.c`); not exercised on the
+  board, which had no saved blob.
+- **Decided (user, on a card in the RFC thread):** remove ABI 1–3 from the
+  firmware, SDK, tools and Manager, with the obsolete demos, once the three
+  ports work. Old packages must be refused with a clear error, and tests that
+  use ABI 1–3 must move to ABI 4 equivalents, not be deleted.
+- **Not started.** Planned as three commits: (1) tests and tools on ABI 4 with
+  the old ABIs still working; (2) refuse old packages in firmware and Manager;
+  (3) remove the ABI 1–3 code, SDK headers and demos (then rename the `*4_elf`
+  directories). Scope: `components/roundie_elf/manager.c`, the ABI 3 half of
+  `roundie_app_ui`, and about 9 000 lines of tests, mostly `tests/test_elf.c`.
+  `adopt_abi3_data()` needs `roundie_packages_data_read()` to stay.
+- **Coordinate with:** the `elf_loader` replacement (another branch, also in
+  `components/roundie_elf`).
