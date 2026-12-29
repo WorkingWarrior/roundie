@@ -196,7 +196,9 @@ static void deadline_alert(void)
         roundie_power_deadline_alerted((uint32_t)(since / 1000) + 1U);
     }
 #endif
-    esp_err_t error = roundie_audio_play_tone(880, 1000, 40);
+    /* The full system cap, 3 s: at 40 % (codec volume 20) a 1 s tone went
+     * unheard; measured by the microphone it was 15 dB below this. */
+    esp_err_t error = roundie_audio_play_tone(880, 3000, 100);
     if (error != ESP_OK) {
         ESP_LOGW("deadline", "tone: %s", esp_err_to_name(error));
     }

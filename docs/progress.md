@@ -393,3 +393,19 @@ State when handed over (branch `eabi`, firmware 0.3.242-abi4 on the 1.85B):
   diagnostics and no longer work.
 - **Coordinate with:** the `elf_loader` replacement (another branch, also in
   `components/roundie_elf`).
+
+## Decisions and results, 2026-12-29 (evening)
+
+- **72 h soak abolished (user):** not passed and not deferred; no gate needs it
+  (docs/roadmap.md "Strategia walidacji"). Open risk: the unexplained LVGL
+  panic after about 66 h (0.3.174) and any fault that needs days to show now
+  have no test.
+- **E4b, 25 min sleep on the 1.85B (user-authorised, 0.3.247-e4b):**
+  notification 17 ms after the wake and seen by the user; wake about 9 s early
+  (RC sleep clock ~0.6 % fast against the PCF85063; goal ±2 s not met); tone
+  played by the firmware but not heard. Alarm now 3 s at the system cap
+  (0.3.248-alarm), heard by the board's microphone without sleep; sound after
+  a wake and the clock correction are open.
+- **SDK `new`/`delete` (`f958f23`): not merged.** On the board (0.3.247-e4b)
+  `rep4_cpp_elf` logged `rep4 cpp20 FAIL` and the start failed with
+  `callback-init`; no restart (`trace-archive/newdel/`).
