@@ -1,5 +1,9 @@
 # REP application ABI 1 — Milestone 3A
 
+**Removed 2026-12-29:** ABI 1, 2 and 3 are gone from the firmware, SDK, tools and
+Roundie Manager; only ABI 4 ([device-services.md](device-services.md)) loads. The rest of this file is kept as the record
+of what was built and measured.
+
 **ABI 4 (EXPERIMENTAL, not frozen):** the service-based ABI is specified in
 [device-services.md](device-services.md); this file does not repeat it. In
 short: the ELF exports only `rep_app_entry_v4` and imports nothing (§3.2);

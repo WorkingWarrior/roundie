@@ -1,5 +1,9 @@
 # Stage 5 — Round UI widgets
 
+**Removed 2026-12-29:** the ABI 3 table went away; the round widgets stay and serve
+the ABI 4 `ui` service. The rest of this file is kept as the record
+of what was built and measured.
+
 ## Architectural decision, 2026-11-03
 
 REP §12 and §23 stage 5 require RoundList, RoundDialog, ArcSlider, EdgeButton

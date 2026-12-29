@@ -1,5 +1,9 @@
 # Native REP applications on Linux x86-64 (M5) — design note
 
+**Removed 2026-12-29:** the ABI 1-3 tables and `rep_exports.list` are gone; desktop
+builds use ABI 4. The rest of this file is kept as the record
+of what was built and measured.
+
 **Status: decided and implemented on the desktop (M5a, `1ea8d2f`..`14df47b`).**
 It answers D6 in [roundie-core.md](roundie-core.md): the Roundie Desktop runs
 real REP applications, built from the same sources as the ESP32-S3 packages,

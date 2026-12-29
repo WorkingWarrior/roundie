@@ -1,5 +1,9 @@
 # Audio output — plan and results
 
+**Removed 2026-12-29:** the `rep_audio_v1` application API went away with ABI 3. ABI 4
+applications use the audio services ([device-services.md](device-services.md)). The rest of this file is kept as the record
+of what was built and measured.
+
 **Status, 2026-11-04: A0–A3 implemented with host, target and device results
 recorded below; A4 and the remaining sound-quality, sample-rate and sleep
 checks are PENDING.** The user chose the speaker only

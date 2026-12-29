@@ -377,11 +377,15 @@ State when handed over (branch `eabi`, firmware 0.3.242-abi4 on the 1.85B):
   firmware, SDK, tools and Manager, with the obsolete demos, once the three
   ports work. Old packages must be refused with a clear error, and tests that
   use ABI 1–3 must move to ABI 4 equivalents, not be deleted.
-- **Not started.** Planned as three commits: (1) tests and tools on ABI 4 with
-  the old ABIs still working; (2) refuse old packages in firmware and Manager;
-  (3) remove the ABI 1–3 code, SDK headers and demos (then rename the `*4_elf`
-  directories). Scope: `components/roundie_elf/manager.c`, the ABI 3 half of
-  `roundie_app_ui`, and about 9 000 lines of tests, mostly `tests/test_elf.c`.
-  `adopt_abi3_data()` needs `roundie_packages_data_read()` to stay.
+- **Done 2026-12-29 (host):** tests and tools moved to ABI 4, ABI 1-3
+  packages refused with `package-abi-removed`, ABI 1-3 code, headers and demos
+  removed, `*4_elf` directories renamed. Board validation is recorded below
+  when run.
+- **No longer checked:** the ABI 2 mailbox, ABI 3 capability and event-sink
+  faults and GUI-failure unload, the bridge's stale-event check, the demo
+  applications, the injected UI input stress and delivery criterion of
+  `endurance.py`, and `run_m8.py` `elf_hello`/`elf_event`/`elf_ui`/
+  `round_dialog`. `run_e0_stall.py` `race` and tick-gap steps need removed
+  diagnostics and no longer work.
 - **Coordinate with:** the `elf_loader` replacement (another branch, also in
   `components/roundie_elf`).

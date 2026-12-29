@@ -1,5 +1,9 @@
 # Native ELF proof — Milestone 3A
 
+**Removed 2026-12-29:** ABI 1-3 entry points and import tables are gone; an ABI 4 ELF
+imports nothing. The rest of this file is kept as the record
+of what was built and measured.
+
 **Milestone 3D:** [PackageManager](package-manager.md) reuses this exact preflight
 at install and every launch. It reopens committed RPK1, checks full/payload
 digests and ABI/platform, then submits separately owned ELF bytes to the existing
@@ -160,14 +164,14 @@ file writes are serialized against application sessions in 3A.
 ```sh
 cd /mnt/Dane/Development/roundie
 . /home/solve/.espressif/v6.1/esp-idf/export.sh
-cmake -S examples/hello_elf -B examples/hello_elf/build
-cmake --build examples/hello_elf/build
-python tools/roundie_elf.py inspect examples/hello_elf/build/hello.app.elf
+cmake -S examples/coin_elf -B examples/coin_elf/build
+cmake --build examples/coin_elf/build
+python tools/roundie_elf.py inspect examples/coin_elf/build/coin.app.elf
 idf.py -B build-rep -DROUNDIE_PROFILE=rep -DPROJECT_VER=0.3.1 build
 # After authorized genuine OTA deployment:
 PORT=/dev/serial/by-id/<actual-device>
 python tools/roundie_elf.py --port "$PORT" status
-python tools/roundie_elf.py --port "$PORT" upload examples/hello_elf/build/hello.app.elf
+python tools/roundie_elf.py --port "$PORT" upload examples/coin_elf/build/coin.app.elf
 python tools/roundie_elf.py --port "$PORT" run --sha256 <exact-file-SHA256>
 ```
 

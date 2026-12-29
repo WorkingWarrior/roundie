@@ -63,8 +63,8 @@ firmware strings were omitted to keep this revision bounded.
 ## RPK2: ABI 4 packages (EXPERIMENTAL; ABI 4 is not frozen)
 
 **Architectural decision (2026-12-09, reversible until the ABI 4 freeze).**
-An ABI 4 application is packed as RPK2; ABI 1-3 applications stay RPK1, byte
-for byte. RPK2 is RPK1 with three differences, so one decoder serves both:
+An ABI 4 application is packed as RPK2. RPK1 carried ABI 1-3, removed on
+2026-12-29. RPK2 is RPK1 with three differences, so one decoder serves both:
 
 | Envelope offset | Bytes | RPK2 meaning |
 |---|---:|---|
@@ -86,9 +86,9 @@ Checks, each with its reason in the package status:
 - Decoding (structure, also for discovery and USB storage import): magic and
   version agree, R is 0 for RPK1 and in range for RPK2, the lengths add up to
   the total, the ELF is 52..65536 bytes.
-- Compatibility: RPK1 carries ABI 1-3 and RPK2 carries ABI 4; anything else is
-  `package-incompatible` (an ABI 4 ELF in RPK1 is refused, never routed to the
-  ABI 3 path).
+- Compatibility: only RPK2 with ABI 4 installs and launches. Since
+  2026-12-29 firmware and Roundie Manager refuse RPK1 and ABI 1-3 with
+  `package-abi-removed`; rebuild such an application with the ABI 4 SDK.
 - Staging, installation and every launch, after the ELF digest and
   `roundie_elf_validate()`: the record equals the ELF's `.rep.abi`
   (`package-requirements`), then the device meets every REQUIRED declaration
@@ -185,9 +185,9 @@ requires a C compiler and OpenSSL development headers/libcrypto; device hashing
 uses pinned IDF PSA Crypto. There are no package parser dependencies.
 
 ```sh
-cmake -S examples/hello_elf -B examples/hello_elf/build
-cmake --build examples/hello_elf/build
-python tools/roundie_package.py build examples/hello_elf/build/hello.app.elf \
+cmake -S examples/coin_elf -B examples/coin_elf/build
+cmake --build examples/coin_elf/build
+python tools/roundie_package.py build examples/coin_elf/build/coin.app.elf \
   --output /tmp/hello.rpk --id org.roundie.hello --name 'Roundie Hello' --version 1.0.0
 python tools/roundie_package.py inspect /tmp/hello.rpk
 ```

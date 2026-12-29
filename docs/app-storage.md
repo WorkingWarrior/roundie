@@ -1,5 +1,9 @@
 # App storage (rep_storage_v1)
 
+**Removed 2026-12-29:** `rep_storage_v1` went away with ABI 3. ABI 4 applications use
+the `storage` service; an old blob is copied once into `abi3.bin`. The rest of this file is kept as the record
+of what was built and measured.
+
 Status: implemented in firmware 0.3.29, host-tested, and user-verified on the
 device (see the end of this document).
 
