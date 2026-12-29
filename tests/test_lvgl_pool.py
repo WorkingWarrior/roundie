@@ -37,7 +37,8 @@ class LvglPoolTests(unittest.TestCase):
         kib = kconfig(ROOT / "sdkconfig.defaults", "CONFIG_LV_MEM_SIZE_KILOBYTES")[0]
         match = re.search(r"#define\s+LV_MEM_SIZE\s+\((\d+) \* 1024\)", (ROOT / "platform/linux/lv_conf.h").read_text())
         self.assertIsNotNone(match)
-        self.assertEqual(match.group(1), kib)
+        # Twice the firmware pool: 64-bit LVGL objects are about twice the size.
+        self.assertEqual(int(match.group(1)), 2 * int(kib))
 
 
 if __name__ == "__main__":

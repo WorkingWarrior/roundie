@@ -398,9 +398,8 @@ def sdk_cpp_app(workdir):
         problems.append("inspect: " + (run.stdout + run.stderr).strip()[-300:])
     else:
         info = json.loads(run.stdout)
-        if info.get("abi") != 4 or info.get("imports") != 0 or info.get("manifest_size") != 48:
-            problems.append("abi %r imports %r manifest %r" % (info.get("abi"), info.get("imports"),
-                                                                info.get("manifest_size")))
+        if info.get("abi") != 4 or info.get("manifest_size") != 48:
+            problems.append("abi %r manifest %r" % (info.get("abi"), info.get("manifest_size")))
     print("sdk     %-30s %s" % ("C++ application", "ok" if not problems else "FAIL"))
     return ["sdk C++ application: " + problem for problem in problems]
 

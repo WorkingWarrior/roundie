@@ -209,32 +209,12 @@ static void test_abi_table(void)
     assert(roundie_elf_abi(0) == NULL);
     assert(roundie_elf_abi(5) == NULL);
     assert(roundie_elf_abi(UINT32_MAX) == NULL);
-    const char *const entries[] = {"rep_app_entry", "rep_app_entry_v2", "rep_app_entry_v3", "rep_app_entry_v4"};
-    for (uint32_t abi = 1; abi <= 4; abi++) {
-        const roundie_elf_abi_t *row = roundie_elf_abi(abi);
-        assert(row != NULL && row->abi == abi && strcmp(row->entry_symbol, entries[abi - 1]) == 0);
+    /* ABI 1-3 were removed; only the ABI 4 row remains. */
+    for (uint32_t abi = 1; abi <= 3; abi++) {
+        assert(roundie_elf_abi(abi) == NULL);
     }
-    assert(roundie_elf_abi(4)->imports == NULL);
-
-    /* v1-v3 rows unchanged (section 3.8). */
-    assert(roundie_elf_import_matches("rep_abi_v1", 1));
-    assert(!roundie_elf_import_matches("rep_abi_v2", 1));
-    assert(roundie_elf_import_matches("rep_abi_v2", 2));
-    assert(!roundie_elf_import_matches("rep_abi_v3", 2));
-    assert(roundie_elf_import_matches("rep_abi_v3", 3));
-    assert(roundie_elf_import_matches("rep_storage_v1", 3));
-    assert(roundie_elf_import_matches("rep_audio_v1", 3));
-    assert(!roundie_elf_import_matches("rep_abi_v1", 3));
-    /* ABI 4 binds nothing, not even the older tables. */
-    const char *const names[] = {"rep_abi_v1", "rep_abi_v2", "rep_abi_v3", "rep_storage_v1",
-                                 "rep_audio_v1", "rep_app_entry_v4", "__udivdi3", ""};
-    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
-        assert(!roundie_elf_import_matches(names[i], 4));
-        assert(!roundie_elf_import_matches(names[i], 5));
-    }
-    assert(!roundie_elf_import_matches(NULL, 3));
-    assert(roundie_elf_import_allowed("rep_abi_v1") && roundie_elf_import_allowed("rep_audio_v1"));
-    assert(!roundie_elf_import_allowed("esp_restart") && !roundie_elf_import_allowed(NULL));
+    const roundie_elf_abi_t *row = roundie_elf_abi(4);
+    assert(row != NULL && row->abi == 4 && strcmp(row->entry_symbol, "rep_app_entry_v4") == 0);
 }
 
 int main(void)

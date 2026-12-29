@@ -42,6 +42,7 @@ class Rep4UnitTests(unittest.TestCase):
                                 "-I" + str(ROOT / "include"), "-I" + str(ROOT / "components/roundie_elf/include"),
                                 "-I" + str(ROOT / "components/roundie_board/include"),
                                 "-I" + str(ROOT / "components/roundie_audio/include"),
+                                "-I" + str(ROOT / "components/roundie_app_ui/include"),
                                 *(str(ROOT / source) for source in UNITS[name]), "-o", str(output)], check=True)
                 subprocess.run([str(output)], check=True, timeout=60)
 

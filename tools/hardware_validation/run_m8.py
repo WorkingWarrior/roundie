@@ -53,7 +53,6 @@ BY_ID = Path("/dev/serial/by-id")
 ESPRESSIF = re.compile(r"usb-Espressif_USB_JTAG_serial_debug_unit_([0-9A-Fa-f:]{17})-if00")
 HOME = "org.roundie.watch"
 BOARDS = ("1.85b", "1.75c")
-DIALOG_TEXT = "Reset level to 40?\nReset\nCancel"
 FAULTS = (b"Guru Meditation", b"abort() was called", b"Task watchdog", b"task_wdt",
           b"Interrupt wdt", b"Backtrace:", b"Stack canary", b"assert failed")
 NOTICES = (b"rst:0x", b"BootGuard", b"Safe Mode", b"ESP-ROM:")
@@ -61,7 +60,7 @@ ELF_IDLE = 0
 ELF_ACTIVE = 3
 ELF_STOPPED = 11
 MANUAL = (
-    ("touch.panel", "Finger touch on list, slider, edge button, dialog and Exit swipe (CST816S)"),
+    ("touch.panel", "Finger touch on buttons and Exit swipe (CST816S)"),
     ("display.visual", "Panel content, repaint after screen on, round layout as seen by a person"),
     ("audio.audible", "Tone and stream audibility through the speaker"),
     ("buttons.boot", "BOOT press: power menu, screen on, wake from light sleep"),
@@ -367,20 +366,6 @@ class Runner:
         return self.wait_for("settled launcher", lambda: self.call("launcher", "NAV"),
                              lambda n: n["state"] in ("LIST", "HOME", "ACTIVE", "RESULT", "ERROR"), 15, 0.2)
 
-    def run_once(self, digest):
-        """ABI 1 RUN. Home relaunches about 15 ms after the result appears, so
-        poll without pauses; the result is valid only for our instance."""
-        submitted = self.call("elf", f"RUN {digest}")
-        instance = submitted["instance"]
-        deadline = self.now() + 4
-        while self.now() < deadline:
-            status = self.call("elf", "STATUS", 1)
-            if status["instance"] == instance and status["state"] == ELF_IDLE:
-                return status
-            if status["instance"] != instance and status["completed"] >= instance:
-                raise DeviceError("application completed but its result was replaced before it was read")
-        raise DeviceError("application still active; no forced unload attempted")
-
     def leave_home(self):
         # After boot the launcher shows LIST before it starts home, so a LIST
         # with a busy runtime is home starting: wait for it, then exit it.
@@ -459,7 +444,7 @@ class Runner:
         checks["zone"] = self.call("zone", None)
         self.home_initially = (checks["launcher"]["state"] == "ACTIVE" and checks["launcher"]["selected"] == HOME)
         self.screen_initially = checks["power"]["state"]
-        self.report["device"]["profile"] = "rep" if checks["elf"]["abi"] in (0, 1, 2, 3) else "unknown"
+        self.report["device"]["profile"] = "rep" if checks["elf"]["abi"] in (0, 4) else "unknown"
         self.observe_uptime("preflight")
         self.report["preflight"] = {"status": FAIL if problems else PASS, "problems": problems,
                                     "recovery_path": recovery, "checks": checks}
@@ -591,25 +576,6 @@ class Runner:
         details["problems"] = problems
         return (FAIL if problems else PASS), details
 
-    def s_elf_hello(self):
-        self.leave_home()
-        info = self.stage("hello")
-        result = self.run_once(info["sha256"])
-        ok = result["app_result"] == 42 and result["abi"] == 1 and result["executed"] and not result["error"]
-        return (PASS if ok else FAIL), {"sha256": info["sha256"], "result": result}
-
-    def s_elf_event(self):
-        self.leave_home()
-        started = self.start("event")
-        instance = started["instance"]
-        before = self.call("elf")
-        self.call("elf", f"EVENT {instance} 1234")
-        after = self.wait_for("user event", lambda: self.call("elf"),
-                              lambda s: s["users"] >= before["users"] + 1, 4)
-        stopped = self.stop()
-        ok = after["value"] == 1234 and after["error"] == "" and stopped["resources"][3] == 0
-        return (PASS if ok else FAIL), {"started": started, "after_event": after, "unloaded": stopped}
-
     def ui_app(self, name, hold_s=2.0):
         self.leave_home()
         started = self.start(name)
@@ -631,97 +597,15 @@ class Runner:
                    "unloaded": stopped, "ui_after": ui_after, "problems": problems}
         return (FAIL if problems else PASS), details
 
-    def s_elf_ui(self):
-        return self.ui_app("ui")
-
     def s_elf_watch(self):
         return self.ui_app("watch", hold_s=2.5)
 
     def s_elf_stopwatch(self):
         return self.ui_app("stopwatch", hold_s=2.5)
 
-    def round_handles(self, generation):
-        status = self.wait_for("round widgets", lambda: self.call("ui"),
-                               lambda s: s["generation"] == generation and s["widgets"] == 7 and s["pending"] == 0, 4)
-        if status["text_hash"] != fnv1a(DIALOG_TEXT):
-            raise DeviceError("last created widget is not the dialog; cannot derive handles")
-        dialog = status["last_widget"]
-        return status, {"color": dialog - 5, "level": dialog - 4, "list": dialog - 3,
-                        "slider": dialog - 2, "edge": dialog - 1, "dialog": dialog}
-
-    def inject(self, generation, operation, before, accept, what):
-        self.call("ui", f"{operation}")
-        return self.wait_for(what, lambda: (self.call("ui"), self.call("elf")),
-                             lambda pair: accept(before, pair[0], pair[1]), 4)
-
-    def s_round_dialog(self):
-        """PR #4: a dialog choice must reach the executor and change application state."""
-        self.leave_home()
-        started = self.start("round")
-        g = started["instance"]
-        ui0, h = self.round_handles(g)
-        rounds = []
-        problems = []
-        elf0 = self.call("elf")
-        for i in range(self.args.dialog_rounds):
-            level = 50 + i
-            u, e = self.call("ui"), self.call("elf")
-            u1, e1 = self.inject(g, f"VALUE {g} {h['slider']} {level}", (u, e),
-                                 lambda b, uu, ee, level=level: uu["text_hash"] == fnv1a(f"Level: {level}") and
-                                 ee["ui_events"] >= b[1]["ui_events"] + 1, "slider delivery")
-            u2, e2 = self.inject(g, f"PRESS {g} {h['edge']}", (u1, e1),
-                                 lambda b, uu, ee: ee["ui_events"] >= b[1]["ui_events"] + 1 and
-                                 uu["applied"] >= b[0]["applied"] + 1 and uu["pending"] == 0, "dialog shown")
-            u3, e3 = self.inject(g, f"VALUE {g} {h['dialog']} 1", (u2, e2),
-                                 lambda b, uu, ee: uu["text_hash"] == fnv1a("Level: 40") and
-                                 ee["ui_events"] >= b[1]["ui_events"] + 1, "dialog choice delivery")
-            entry = {"level": level, "ui_events": [e["ui_events"], e3["ui_events"]],
-                     "delivered": [u["delivered"], u3["delivered"]],
-                     "rejected": [e["rejected"], e3["rejected"]],
-                     "applied": [u["applied"], u3["applied"]],
-                     "latency_max_us": u3["input_latency_max_us"]}
-            if e3["rejected"] != e["rejected"]:
-                problems.append(f"round {i}: executor rejected {e3['rejected'] - e['rejected']} event(s)")
-            if e3["error"]:
-                problems.append(f"round {i}: application error {e3['error']!r}")
-            rounds.append(entry)
-        # Cancel: delivered, and the level stays.
-        u, e = self.call("ui"), self.call("elf")
-        self.inject(g, f"PRESS {g} {h['edge']}", (u, e),
-                    lambda b, uu, ee: ee["ui_events"] >= b[1]["ui_events"] + 1 and uu["pending"] == 0, "dialog shown")
-        u, e = self.call("ui"), self.call("elf")
-        uc, ec = self.inject(g, f"VALUE {g} {h['dialog']} 2", (u, e),
-                             lambda b, uu, ee: ee["ui_events"] >= b[1]["ui_events"] + 1, "cancel delivery")
-        if uc["text_hash"] != fnv1a("Level: 40") or ec["rejected"] != e["rejected"]:
-            problems.append("cancel changed the level or was rejected")
-        # Out of range: refused without delivery.
-        u, e = self.call("ui"), self.call("elf")
-        refused = False
-        try:
-            self.call("ui", f"VALUE {g} {h['slider']} 500")
-        except DeviceError:
-            refused = True
-        self.sleep(0.3)
-        u_oor, e_oor = self.call("ui"), self.call("elf")
-        if e_oor["ui_events"] != e["ui_events"]:
-            problems.append("an out-of-range slider value was delivered")
-        elf_end = self.call("elf")
-        stopped = self.stop()
-        ui_after = self.call("ui")
-        if not released(stopped, ui_after, g):
-            problems.append("widgets or resources left after unload")
-        details = {"generation": g, "handles": h, "created": ui0, "rounds": rounds,
-                   "rejected_total": elf_end["rejected"] - elf0["rejected"],
-                   "cancel": {"text_hash_level_40": uc["text_hash"] == fnv1a("Level: 40")},
-                   "out_of_range": {"refused_by_command": refused, "input_rejected": u_oor["input_rejected"]},
-                   "injected": u_oor["injected"], "physical": u_oor["physical"],
-                   "unloaded": stopped, "ui_after": ui_after, "problems": problems,
-                   "origin": "INJECTED through RE1 UI; not CST816S touch"}
-        return (FAIL if problems else PASS), details
-
     def s_bad_package(self):
         self.leave_home()
-        source = self.app_path("hello").read_bytes()
+        source = self.app_path("watch").read_bytes()
         broken = bytearray(source)
         broken[1:4] = b"BAD"
         path = self.out / "bad-magic.app.elf"
@@ -750,10 +634,11 @@ class Runner:
             details["unknown_digest_refused"] = True
         # Recovery: a good application still runs.
         self.leave_home()
-        hello = self.stage("hello")
-        result = self.run_once(hello["sha256"])
-        details["recovery_result"] = result["app_result"]
-        ok = details["refused"] and details["unknown_digest_refused"] and result["app_result"] == 42
+        recovered = self.start("watch")
+        unloaded = self.stop()
+        details["recovery"] = unloaded
+        ok = details["refused"] and details["unknown_digest_refused"] and not unloaded["error"] and \
+            unloaded["completed"] >= recovered["instance"] and unloaded["resources"][3] == 0
         if details.get("refused") is False and self.loaded is None:
             try:
                 self.stop()
@@ -767,7 +652,7 @@ class Runner:
         problems = []
         for cycle in range(self.args.cycles):
             self.leave_home()
-            started = self.start("round" if cycle % 2 == 0 else "ui")
+            started = self.start("watch" if cycle % 2 == 0 else "stopwatch")
             g = started["instance"]
             self.wait_for("widgets", lambda: self.call("ui"),
                           lambda s: s["generation"] == g and s["widgets"] > 0 and s["pending"] == 0, 4)
@@ -887,8 +772,8 @@ class Runner:
                                               "time_advance_s": advance, "host_elapsed_s": round(elapsed, 2),
                                               "home": home, "problems": problems}
 
-    SCENARIOS = ("core_status", "rtc", "launcher", "elf_hello", "elf_event", "elf_ui", "elf_watch",
-                 "elf_stopwatch", "round_dialog", "bad_package", "cycles", "screen", "light_sleep", "restart")
+    SCENARIOS = ("core_status", "rtc", "launcher", "elf_watch",
+                 "elf_stopwatch", "bad_package", "cycles", "screen", "light_sleep", "restart")
 
     def run_scenario(self, name):
         if self.disconnected:
@@ -898,7 +783,7 @@ class Runner:
         monitoring = self.report["monitoring"]
         faults_before = len(self.monitor.faults)
         resets_before = len(monitoring["unexpected_resets"])
-        evidence = "device protocol; UI input INJECTED" if name in ("round_dialog", "launcher") else "device protocol"
+        evidence = "device protocol; UI input INJECTED" if name == "launcher" else "device protocol"
         started = self.now()
         try:
             status, details = getattr(self, "s_" + name)()
@@ -1012,7 +897,6 @@ def parse_args(argv):
     parser.add_argument("--skip", nargs="+", choices=Runner.SCENARIOS, default=[], help="skip these steps")
     parser.add_argument("--cycles", type=int, default=20, help="load/unload cycles (default 20)")
     parser.add_argument("--warmup", type=int, default=3, help="cycles excluded from leak analysis")
-    parser.add_argument("--dialog-rounds", type=int, default=10, help="slider/dialog rounds in round_dialog")
     parser.add_argument("--no-rtc-sync", dest="rtc_sync", action="store_false", help="do not RT1 SET")
     parser.add_argument("--light-sleep", action="store_true", help="allow one timed light sleep (timer wake)")
     parser.add_argument("--sleep-seconds", type=int, default=5)
@@ -1024,8 +908,6 @@ def parse_args(argv):
         parser.error("--cycles 1..500 and --warmup below it")
     if not 1 <= args.sleep_seconds <= 60:
         parser.error("--sleep-seconds 1..60")
-    if not 1 <= args.dialog_rounds <= 200:
-        parser.error("--dialog-rounds 1..200")
     return args
 
 

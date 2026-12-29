@@ -63,7 +63,6 @@ class Abi4LoaderTests(unittest.TestCase):
                 if variant == 0:
                     info = roundie_elf.inspect(elf)
                     self.assertEqual(info["abi"], 4)
-                    self.assertEqual(info["imports"], 0)
                     symbols = subprocess.run([str(TOOLCHAIN / "xtensa-esp-elf-nm"), str(build / "probe.app.debug.elf")],
                                              capture_output=True, text=True, check=True).stdout.split("\n")
                     # The helper is inside the ELF, local, and nothing is undefined.

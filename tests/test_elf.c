@@ -9,9 +9,9 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#include "rep/rep_app.h"
 /* Compile actual manager, including private ownership checks, with a mocked
  * IDF/loader backend. No Xtensa code is executed on the host. */
+#include "roundie_audio.h"
 #include "../components/roundie_elf/manager.c"
 #include "roundie_elf_motion.h"
 #include "roundie_elf_audio.h"
@@ -263,31 +263,11 @@ bool roundie_audio_release_owner(uint32_t owner, uint32_t timeout_ms)
     return true;
 }
 
-/* ABI 1/2 regression executable does not own GUI resources. ABI 3 exercises
- * the real bridge and LVGL backend in the dedicated UI integration harness. */
+/* The manager only reads the bridge's status and closes admission; the UI
+ * integration harness (test_app_ui.c) links the real bridge. */
 #ifndef ROUNDIE_UI_INTEGRATION
 void roundie_ui_status(roundie_ui_status_t *out) { memset(out, 0, sizeof(*out)); }
 void roundie_ui_close_admission(uint32_t generation) { (void)generation; }
-static void (*ui_error_wake)(void); /* registered by the manager (E5b) */
-void roundie_ui_set_error_wake(void (*wake)(void)) { ui_error_wake = wake; }
-bool roundie_ui_open(uint32_t generation, roundie_ui_event_sink_t sink)
-{ (void)generation; (void)sink; return false; }
-bool roundie_ui_transition(uint32_t generation, roundie_ui_transition_t operation)
-{ (void)generation; (void)operation; return false; }
-bool roundie_ui_retire(uint32_t generation) { (void)generation; return false; }
-uint32_t roundie_ui_create(uint32_t generation, const rep_ui_widget_v2_t *widget)
-{ (void)generation; (void)widget; return 0; }
-bool roundie_ui_shadow(uint32_t generation, uint32_t widget, int32_t *committed,
-                       int32_t *requested, uint32_t *pending)
-{ (void)generation; (void)widget; (void)committed; (void)requested; (void)pending; return false; }
-int32_t roundie_ui_update(uint32_t generation, const rep_ui_update_t *update)
-{ (void)generation; (void)update; return -1; }
-int32_t roundie_ui_destroy(uint32_t generation, uint32_t view)
-{ (void)generation; (void)view; return -1; }
-bool roundie_ui_event_valid(uint32_t generation, uint32_t type, uint32_t widget, uint32_t payload)
-{ (void)generation; (void)type; (void)widget; (void)payload; return false; }
-void roundie_ui_delivered(uint32_t generation, uint32_t latency_us)
-{ (void)generation; (void)latency_us; }
 #endif
 
 static unsigned live_bytes;
@@ -1983,18 +1963,9 @@ int esp_elf_relocate(esp_elf_t *elf, const uint8_t *bytes, size_t size)
     (void)size;
     load_count++;
     assert(roundie_elf_crash_current_phase() == ROUNDIE_ELF_PHASE_LOAD);
-    if (status.abi_version == REP4_ABI) {
-        /* ABI 4 binds nothing (docs/device-services.md section 3.2). */
-        assert(resolve("rep_abi_v1") == 0 && resolve("rep_abi_v2") == 0 && resolve("rep_abi_v3") == 0);
-    } else {
-        assert(resolve(status.abi_version == 1 ? "rep_abi_v1" :
-            status.abi_version == 2 ? "rep_abi_v2" : "rep_abi_v3") ==
-            (status.abi_version == 1 ? (uintptr_t)rep_abi_v1 :
-             status.abi_version == 2 ? (uintptr_t)rep_abi_v2 : (uintptr_t)rep_abi_v3));
-    }
+    /* Nothing is bound (docs/device-services.md section 3.2). */
+    assert(resolve("rep_abi_v1") == 0 && resolve("rep_abi_v3") == 0);
     assert(resolve("malloc") == 0 && resolve("xTaskCreate") == 0 && resolve(NULL) == 0);
-    assert(resolve("rep_storage_v1") == (status.abi_version == 3 ? (uintptr_t)rep_storage_v1 : 0));
-    assert(resolve("rep_audio_v1") == (status.abi_version == 3 ? (uintptr_t)rep_audio_v1 : 0));
     elf->ptext = heap_caps_malloc(256, 0);
     if (elf->ptext == NULL) {
         return -12;
@@ -2304,7 +2275,7 @@ static void validation_tests(void)
     roundie_elf_info_t info;
     char error[ROUNDIE_ELF_ERROR_SIZE];
     assert(roundie_elf_validate(fixture, fixture_size, &info, error));
-    assert(info.imports == 0 && info.relocations > 0);
+    assert(info.relocations > 0);
     for (size_t size = 0; size < fixture_size; size++) {
         assert(!roundie_elf_validate(fixture, size, &info, error));
     }
@@ -2391,15 +2362,6 @@ static void validation_tests(void)
         }
     }
     assert(refused == 6);
-    assert(roundie_elf_import_allowed("rep_abi_v2"));
-    assert(roundie_elf_import_allowed("rep_abi_v3"));
-    assert(roundie_elf_import_allowed("rep_storage_v1"));
-    assert(roundie_elf_import_allowed("rep_audio_v1"));
-    const char *forbidden[] = {"malloc", "esp_restart", "xTaskCreate", "rep_abi_v4", "rep_abi_v1_suffix", "rep_storage_v2",
-                               "rep_audio_v2", "roundie_audio_stream_open", "", NULL};
-    for (unsigned i = 0; i < sizeof(forbidden) / sizeof(forbidden[0]); i++) {
-        assert(!roundie_elf_import_allowed(forbidden[i]));
-    }
     /* Deterministic bounded mutation corpus under ASan/UBSan. */
     uint32_t random = 12345;
     for (unsigned i = 0; i < 4000; i++) {
@@ -2489,7 +2451,7 @@ static void plain_dispatch(uint32_t cost_us)
 
 /* E5b: after a step, the executor's wait hint is the instance's next real
  * deadline, and none (wait for a wake) when nothing is due: suspended,
- * unloaded. A UI error wakes the executor. */
+ * unloaded. */
 static void wait_hint_tests(void)
 {
     int64_t saved_step = mock_step;
@@ -2503,12 +2465,6 @@ static void wait_hint_tests(void)
     /* Due: delivered at once, then the next period is the hint. */
     mock_clock += PLAIN_PERIOD_US - 100000;
     assert(roundie_elf_step(mock_clock) == PLAIN_PERIOD_US && abi4_calls[2] == 1);
-#ifndef ROUNDIE_UI_INTEGRATION
-    assert(ui_error_wake == roundie_elf_wake);
-    unsigned gives = wake_gives;
-    ui_error_wake();
-    assert(wake_gives == gives + 1U);
-#endif
     control_step(ROUNDIE_ELF_SUSPEND);
     assert(status.state == ROUNDIE_ELF_SUSPENDED && roundie_elf_step(mock_clock) == ROUNDIE_ELF_WAIT_NONE);
     plain_unload(generation);
@@ -4374,7 +4330,6 @@ static void abi4_runtime_tests(const char *path)
     assert(app_lines == lines_before + 2U && strcmp(app_line, expected_line) == 0);
     assert(status.abi_version == REP4_ABI && status.state == ROUNDIE_ELF_RUNNING && status.error[0] == '\0');
     assert(abi4_calls[0] == 1 && abi4_calls[1] == 1 && abi4_calls[2] == 0);
-    assert(roundie_elf_post(generation, 1) == ESP_ERR_INVALID_STATE); /* no ABI 2 mailbox */
     uint32_t timers_before = status.timers_delivered;
     roundie_elf_step(esp_timer_get_time());
     assert(abi4_calls[2] == 0);

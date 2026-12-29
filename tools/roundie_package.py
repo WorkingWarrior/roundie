@@ -120,18 +120,13 @@ def build(elf, output, app_id, name, version, target="esp32s3.rep1", resources=(
     payload = Path(elf).read_bytes()
     if len(payload) != info["size"] or hashlib.sha256(payload).hexdigest() != info["sha256"]:
         raise DeviceError("ELF changed while packaging")
-    # ABI 1-3: RPK1. ABI 4: RPK2, with a copy of the ELF's .rep.abi record
-    # between the manifest and the ELF (docs/package-format.md).
-    requirements = b""
-    if info["abi"] == 4:
-        requirements = payload[info["manifest_offset"]:info["manifest_offset"] + info["manifest_size"]]
-        if not 48 <= len(requirements) <= 544 or len(requirements) % 16:
-            raise DeviceError("ABI 4 ELF without a valid .rep.abi record")
-    magic, form = (b"RPK2", 2) if requirements else (b"RPK1", 1)
+    # RPK2 carries a copy of the ELF's .rep.abi record between the manifest
+    # and the ELF (docs/package-format.md).
+    requirements = payload[info["manifest_offset"]:info["manifest_offset"] + info["manifest_size"]]
+    if info["abi"] != 4 or not 48 <= len(requirements) <= 544 or len(requirements) % 16:
+        raise DeviceError("ELF is not an ABI 4 application with a valid .rep.abi record")
     section = encode_resources(list(resources))
-    if section and not requirements:
-        raise DeviceError("resources need an ABI 4 (RPK2) package")
-    header = struct.pack("<4sHHIIII32sI4x", magic, form, 64,
+    header = struct.pack("<4sHHIIII32sI4x", b"RPK2", 2, 64,
                          PREFIX + len(requirements) + len(payload) + len(section), 160,
                          len(payload), len(requirements), hashlib.sha256(payload).digest(), len(section))
     manifest = struct.pack("<64s64s3HH16sH6x", app_id.encode("ascii"), encoded_name,

@@ -85,26 +85,6 @@ class ElfToolTests(unittest.TestCase):
         with self.assertRaises(elf.TransportError):
             elf.parse_reply(line, "12345678")
 
-    def test_actual_result_and_instance(self):
-        with patch.object(elf, "request", side_effect=[status(), status()]) as request:
-            self.assertEqual(elf.run(object(), "a" * 64)["app_result"], 42)
-            self.assertEqual(request.call_count, 2)
-        changed = status()
-        changed["instance"] = 2
-        with patch.object(elf, "request", side_effect=[status(), changed]):
-            with self.assertRaisesRegex(elf.DeviceError, "identity changed"):
-                elf.run(object(), "a" * 64)
-
-    def test_timeout_never_unloads(self):
-        active = status()
-        active["state"] = 3
-        active["busy"] = 1
-        with patch.object(elf, "request", return_value=active) as request, \
-             patch.object(elf.time, "monotonic", side_effect=[0, 5]):
-            with self.assertRaisesRegex(elf.DeviceError, "no forced unload"):
-                elf.run(object(), "a" * 64)
-            self.assertEqual([call.args[1] for call in request.call_args_list], ["RUN " + "a" * 64, "STATUS"])
-
     def test_lost_begin_ack_aborts_without_data_retry(self):
         with patch.object(elf, "request", side_effect=[status(), elf.TransportError("lost ack"), status()]) as request:
             with self.assertRaises(elf.TransportError):

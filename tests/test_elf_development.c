@@ -126,7 +126,7 @@ void heap_caps_free(void *memory)
         free(memory);
     }
 }
-esp_err_t roundie_elf_submit(uint8_t *bytes, size_t size)
+esp_err_t roundie_elf_start(uint8_t *bytes, size_t size)
 {
     assert(allow && !app_busy && size == fixture_size && memcmp(bytes, fixture, size) == 0);
     submissions++;
@@ -145,18 +145,9 @@ void roundie_elf_storage4_bind(const char *directory)
 }
 static uint32_t storage4_pending;
 uint32_t roundie_elf_storage4_pending(void) { return storage4_pending; }
-esp_err_t roundie_elf_start(uint8_t *bytes, size_t size)
-{
-    return roundie_elf_submit(bytes, size);
-}
 esp_err_t roundie_elf_control(uint32_t instance, roundie_elf_control_t operation)
 {
     (void)operation;
-    return allow && instance == 42 ? ESP_OK : ESP_ERR_INVALID_STATE;
-}
-esp_err_t roundie_elf_post(uint32_t instance, uint32_t value)
-{
-    (void)value;
     return allow && instance == 42 ? ESP_OK : ESP_ERR_INVALID_STATE;
 }
 int usb_serial_jtag_write_bytes(const void *bytes, size_t length, TickType_t timeout)
@@ -195,7 +186,7 @@ static void send_file(const uint8_t *bytes, const char *hex)
 {
     assert(command("BEGIN 12345678 %zu %s", fixture_size, hex) == ESP_OK);
     assert(roundie_app_runtime_busy());
-    assert(command("RUN %s", hex) == ESP_ERR_INVALID_STATE);
+    assert(command("START %s", hex) == ESP_ERR_INVALID_STATE);
     assert(command("DATA 87654321 0 00") == ESP_ERR_INVALID_STATE);
     assert(command("DATA 12345678 1 00") == ESP_ERR_INVALID_SIZE);
     for (size_t i = 0; i < fixture_size; i += 512) {
@@ -239,13 +230,12 @@ int main(int argc, char **argv)
     assert(strcmp(response, "\n!RE1 12345678 0 {\"budget\":[42,9,1,2,3,2,1,150000,60000,8,2,1,3,4294967295],"
                   "\"boot\":[42,4294967295,1,2,3,2,1,150000,60000,8,2,1,3,4294967295]}\n") == 0);
     assert(command("BUDGET x") != ESP_OK); /* Only the exact command reads counters. */
-    assert(command("EVENT 42 4294967295") == ESP_OK);
-    assert(command("EVENT 42 4294967296") == ESP_ERR_INVALID_ARG);
-    assert(command("EVENT 4294967296 1") == ESP_ERR_INVALID_ARG);
-    assert(command("EVENT 0 1") == ESP_ERR_INVALID_ARG);
-    assert(command("EVENT 42 -1") == ESP_ERR_INVALID_ARG);
-    assert(command("EVENT 42 1 extra") == ESP_ERR_INVALID_ARG);
-    assert(command("EVENT  42 1") == ESP_ERR_INVALID_ARG);
+    /* Generation parsing of the lifecycle commands. */
+    assert(command("STOP 4294967296") == ESP_ERR_INVALID_ARG);
+    assert(command("STOP -1") == ESP_ERR_INVALID_ARG);
+    assert(command("STOP  42") == ESP_ERR_INVALID_ARG);
+    assert(command("STOP 42 extra") == ESP_ERR_INVALID_ARG);
+    assert(command("EVENT 42 1") != ESP_OK); /* removed with ABI 1-3 */
     assert(command("SUSPEND 42") == ESP_OK);
     assert(command("RESUME 42 ") == ESP_ERR_INVALID_ARG);
     assert(command("UNLOAD 0") == ESP_ERR_INVALID_ARG);
@@ -264,7 +254,7 @@ int main(int argc, char **argv)
     fire_timer();
     assert(holds == 0 && timers_created == 1);
     boot.safe = true;
-    assert(command("RUN %s", digest_hex) == ESP_ERR_INVALID_STATE && !allow);
+    assert(command("START %s", digest_hex) == ESP_ERR_INVALID_STATE && !allow);
     boot.safe = false;
     for (int state = ESP_OTA_IMG_NEW; state <= ESP_OTA_IMG_ABORTED; state++) {
         ota.running.state = state;
@@ -276,14 +266,14 @@ int main(int argc, char **argv)
     ota.running.state = ESP_OTA_IMG_VALID;
     for (int phase = ROUNDIE_OTA_RECEIVING; phase <= ROUNDIE_OTA_ACTIVATION_PENDING; phase++) {
         ota.phase = phase;
-        assert(command("RUN %s", digest_hex) == ESP_ERR_INVALID_STATE && !allow);
+        assert(command("START %s", digest_hex) == ESP_ERR_INVALID_STATE && !allow);
     }
     ota.phase = ROUNDIE_OTA_IDLE;
     mounted = false;
-    assert(command("RUN %s", digest_hex) == ESP_ERR_INVALID_STATE);
+    assert(command("START %s", digest_hex) == ESP_ERR_INVALID_STATE);
     mounted = true;
     ota.boot_passed = false;
-    assert(command("RUN %s", digest_hex) == ESP_ERR_INVALID_STATE);
+    assert(command("START %s", digest_hex) == ESP_ERR_INVALID_STATE);
     ota.boot_passed = true;
     app_busy = true;
     assert(command("BEGIN 12345678 %zu %s", fixture_size, digest_hex) == ESP_ERR_INVALID_STATE);
@@ -291,17 +281,17 @@ int main(int argc, char **argv)
     package_busy = true;
     assert(roundie_app_runtime_busy());
     assert(command("BEGIN 12345678 %zu %s", fixture_size, digest_hex) == ESP_ERR_INVALID_STATE);
-    assert(command("RUN %s", digest_hex) == ESP_ERR_INVALID_STATE && !allow);
+    assert(command("START %s", digest_hex) == ESP_ERR_INVALID_STATE && !allow);
     package_busy = false;
-    assert(command("RUN ../hello.elf") != ESP_OK);
+    assert(command("START ../hello.elf") != ESP_OK);
     assert(command("RESTART") != ESP_OK);
     assert(command("STATUS suffix") != ESP_OK);
     assert(command("BEGIN 12345678 65537 %s", digest_hex) == ESP_ERR_INVALID_SIZE);
     send_file(fixture, digest_hex);
     assert(command("END 12345678") == ESP_OK);
     assert_staged_original();
-    assert(command("RUN %s", digest_hex) == ESP_OK && submissions == 1);
-    assert(command("RUN %064d", 0) != ESP_OK && submissions == 1);
+    assert(command("START %s", digest_hex) == ESP_OK && submissions == 1);
+    assert(command("START %064d", 0) != ESP_OK && submissions == 1);
     assert(command("BEGIN 12345678 %zu %s", fixture_size, digest_hex) == ESP_OK);
     clock_us += 10000001;
     roundie_elf_poll(clock_us);
@@ -336,7 +326,7 @@ int main(int argc, char **argv)
     assert(submissions == 1 && heap_live == 0);
 #ifdef ROUNDIE_IO_READ
     /* Substituted VFS: EOF inside a 4 KiB chunk of read_candidate() (END reads
-     * the temporary file, RUN the staged one) is refused; the staged ELF is
+     * the temporary file, START the staged one) is refused; the staged ELF is
      * never replaced and nothing is submitted. Needs an ELF over one chunk. */
     assert(argc == 3);
     static uint8_t original[ROUNDIE_ELF_MAX_FILE];
@@ -369,13 +359,13 @@ int main(int argc, char **argv)
     unsigned before = submissions;
     for (unsigned i = 0; i < sizeof(eof_at) / sizeof(eof_at[0]); i++) {
         fake_vfs_eof_after(eof_at[i]);
-        assert(command("RUN %s", large_hex) != ESP_OK);
+        assert(command("START %s", large_hex) != ESP_OK);
         fake_vfs_disarm();
         assert(strcmp(last_error, "candidate-read-or-allocation") == 0);
         assert(submissions == before && heap_live == 0);
         assert_staged_original();
     }
-    assert(command("RUN %s", large_hex) == ESP_OK && submissions == before + 1 && heap_live == 0);
+    assert(command("START %s", large_hex) == ESP_OK && submissions == before + 1 && heap_live == 0);
 #endif
     printf("ELF production RE1 staging/policy PASS: Safe Mode, OTA, hash, bounds, timeout, preservation\n");
 }

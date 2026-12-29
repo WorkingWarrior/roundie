@@ -12,8 +12,8 @@ sends nothing anywhere else. Results and their meaning are in
   USB. It is found by its USB serial number under `/dev/serial/by-id`, never
   by `ttyACM` order.
 - The example applications built for the ESP32-S3 in one directory
-  (default `build-ci/m8-apps`): `hello`, `event`, `ui`, `round`, `watch` and
-  `stopwatch`, each as `<name>.app.elf`. Build them as described in
+  (default `build-ci/m8-apps`): `watch` and
+  `stopwatch` (ABI 4), each as `<name>.app.elf`. Build them as described in
   [docs/native-apps.md](../../docs/native-apps.md) and copy or link each
   `*.elf` to that name.
 - Python 3 and `pyserial`, as for the other tools in `tools/`.
@@ -52,7 +52,7 @@ Exit codes: 0 PASS, 1 FAIL, 2 BLOCKED, 130 interrupted.
 | BLOCKED | Not run, because a precondition failed (Safe Mode, no rollback image, an earlier fault, a missing file) |
 | PENDING | Needs a person or instrument: finger touch, what the panel shows, audio, BOOT, touch wake, current, battery |
 
-UI input in `launcher` and `round_dialog` is **injected** through the UI
+UI input in `launcher` is **injected** through the UI
 bridge, not finger touch. A PASS there says nothing about the touch panel.
 
 ## Safety

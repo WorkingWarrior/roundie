@@ -12,7 +12,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "lvgl.h"
-#include "rep/rep_app_v3.h"
+#include "roundie_ui_widgets.h"
 #include "roundie_app_ui.h"
 #include "roundie_fonts.h"
 #include "../components/roundie_app_ui/ui_private.h"
@@ -105,7 +105,6 @@ static struct {
     uint32_t widget;
     uint32_t payload;
     bool coalesce;
-    bool valid_at_post;
 } sunk;
 static bool sink_accepts = true;
 
@@ -124,7 +123,6 @@ static bool sink(uint32_t generation, uint32_t type, uint32_t widget, uint32_t p
     sunk.coalesce = coalesce;
     /* The executor may deliver before the bridge's sink call returns; the
      * event must already pass the delivery check (manager.c) here. */
-    sunk.valid_at_post = roundie_ui_event_valid(generation, type, widget, payload);
     return true;
 }
 
@@ -305,9 +303,7 @@ static void bridge_tests(void)
     touch_value(roller, 2);
     assert(sunk.type == REP3_EVENT_VALUE && sunk.widget == list && sunk.payload == 2 && sunk.coalesce);
     shadow(generation, list, 2, 2, 0);
-    assert(roundie_ui_event_valid(generation, REP3_EVENT_VALUE, list, 2));
     touch_value(roller, 0);
-    assert(!roundie_ui_event_valid(generation, REP3_EVENT_VALUE, list, 2));
 
     /* An app request outstanding during touch: the request wins once applied. */
     assert(set_value(generation, arc, REP_UI_VALUE, 11, NULL) == -1);
@@ -319,7 +315,6 @@ static void bridge_tests(void)
     pump();
     shadow(generation, arc, -7, -7, 0);
     assert(lv_arc_get_value(arc_object) == -7);
-    assert(!roundie_ui_event_valid(generation, REP3_EVENT_VALUE, arc, 9));
     assert(set_value(generation, edge, REP_UI_VALUE, 0, NULL) == -1);
     assert(set_value(generation, arc, REP_UI_TEXT, 0, "no") == -1);
     assert(set_value(generation, dialog, REP_UI_TEXT, 0, "Only") == -1); /* field count fixed */
@@ -344,10 +339,9 @@ static void bridge_tests(void)
     assert(!lv_obj_has_flag(dialog_object, LV_OBJ_FLAG_HIDDEN));
     assert(lv_obj_get_index(dialog_object) == (int32_t)lv_obj_get_child_count(root) - 1);
     click(secondary);
-    assert(sunk.widget == dialog && sunk.payload == 2 && !sunk.coalesce && sunk.valid_at_post);
+    assert(sunk.widget == dialog && sunk.payload == 2 && !sunk.coalesce);
     assert(lv_obj_has_flag(dialog_object, LV_OBJ_FLAG_HIDDEN));
     shadow(generation, dialog, 2, 2, 0);
-    assert(roundie_ui_event_valid(generation, REP3_EVENT_VALUE, dialog, 2));
     unsigned count = sunk.count;
     click(primary);
     assert(sunk.count == count); /* hidden: no further choice */
@@ -360,12 +354,11 @@ static void bridge_tests(void)
     sink_accepts = true;
     assert(roundie_ui_inject_value(generation, dialog, 1));
     pump();
-    assert(sunk.payload == 1 && sunk.valid_at_post && lv_obj_has_flag(dialog_object, LV_OBJ_FLAG_HIDDEN));
+    assert(sunk.payload == 1 && lv_obj_has_flag(dialog_object, LV_OBJ_FLAG_HIDDEN));
 
     /* Edge button reports BUTTON; slider injection goes through LVGL. */
     click(edge_object);
     assert(sunk.type == REP3_EVENT_BUTTON && sunk.widget == edge && sunk.payload == REP3_ORIGIN_TOUCH);
-    assert(roundie_ui_event_valid(generation, REP3_EVENT_BUTTON, edge, REP3_ORIGIN_TOUCH));
     unsigned injected = ui_status().injected;
     assert(roundie_ui_inject_value(generation, arc, 3));
     pump();
@@ -378,7 +371,6 @@ static void bridge_tests(void)
     /* Disabled widgets neither report nor deliver. */
     assert(set_value(generation, list, REP_UI_ENABLED, 0, NULL) == 0);
     pump();
-    assert(!roundie_ui_event_valid(generation, REP3_EVENT_VALUE, list, 1));
     count = sunk.count;
     touch_value(roller, 0);
     assert(sunk.count == count);

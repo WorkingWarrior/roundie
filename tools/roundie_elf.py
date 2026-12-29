@@ -196,25 +196,6 @@ def upload(port, path, info):
                 pass
 
 
-def run(port, digest):
-    if HEX64.fullmatch(digest) is None:
-        raise DeviceError("provide exact ELF file SHA-256")
-    submitted = request(port, f"RUN {digest}")
-    instance = submitted["instance"]
-    deadline = time.monotonic() + 4
-    while True:
-        result = request(port, "STATUS", timeout=1)
-        if result["instance"] != instance:
-            raise DeviceError("application identity changed")
-        if result["state"] == 0:
-            if not result["executed"] or result["error"] or result["over_budget"]:
-                raise DeviceError(f"application failed: {result}")
-            return result
-        if time.monotonic() >= deadline:
-            raise DeviceError("application still active; no forced unload attempted")
-        time.sleep(0.05)
-
-
 def wait_state(port, instance, state, control=None, timeout=4):
     deadline = time.monotonic() + timeout
     while True:
@@ -256,13 +237,9 @@ def main(argv=None):
     commands.add_parser("resources")
     for name in ("inspect", "upload"):
         commands.add_parser(name).add_argument("file", type=Path)
-    commands.add_parser("run").add_argument("--sha256", required=True)
     commands.add_parser("start").add_argument("--sha256", required=True)
-    for operation in ("suspend", "resume", "stop", "unload", "event"):
-        command = commands.add_parser(operation)
-        command.add_argument("--instance", type=int, required=True)
-        if operation == "event":
-            command.add_argument("--value", type=int, required=True)
+    for operation in ("suspend", "resume", "stop", "unload"):
+        commands.add_parser(operation).add_argument("--instance", type=int, required=True)
     commands.add_parser("abort").add_argument("--session", required=True)
     command = commands.add_parser("appdata", help="an ABI 4 application's private file (development builds)")
     command.add_argument("package_id")
@@ -279,16 +256,10 @@ def main(argv=None):
             if args.command == "upload":
                 result = upload(port, args.file, info)
                 result["artifact"] = info
-            elif args.command == "run":
-                result = run(port, args.sha256)
             elif args.command == "start":
                 result = start(port, args.sha256)
             elif args.command in ("suspend", "resume", "stop", "unload"):
                 result = control(port, args.command.upper(), args.instance)
-            elif args.command == "event":
-                if not 1 <= args.instance <= 0xffffffff or not 0 <= args.value <= 0xffffffff:
-                    raise DeviceError("invalid event instance/value")
-                result = request(port, f"EVENT {args.instance} {args.value}")
             elif args.command == "appdata":
                 data = appdata(port, args.package_id, args.name)
                 result = {"found": data is not None, "text": data.decode("utf-8", "replace") if data else ""}

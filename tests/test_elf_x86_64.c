@@ -197,7 +197,7 @@ static void targeted(void)
     char *name = memmem(work + strings, dynamic_entry(DT_STRSZ)->d_un.d_val, "rep_app_entry", 13);
     assert(name != NULL);
     name[0] = 'x';
-    expect("no entry symbol", "missing-entry-or-service-import");
+    expect("no entry symbol", "missing-entry");
     reset();
     ((Elf64_Ehdr *)work)->e_entry += 1;
     expect("entry address", "entry-symbol");

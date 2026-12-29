@@ -328,7 +328,7 @@ static void eof_cases(const char *path_elf)
     assert(roundie_packages_launch(id) == ESP_OK);
     unload();
     group("EOF mid-chunk: launch selection, hash loop and ELF load refused, still launchable");
-    /* App data: the 512 B REP_STORAGE_CAPACITY keeps firmware reads below one
+    /* App data: the 512 B ROUNDIE_PACKAGES_DATA_CAPACITY keeps firmware reads below one
      * chunk, but the function takes a capacity: 6000 B spans two chunks. */
     static uint8_t blob[6000];
     static uint8_t other[6000];
