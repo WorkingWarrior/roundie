@@ -3,6 +3,9 @@ project(roundie_ui_host C CXX ASM)
 set(CMAKE_C_STANDARD 23)
 add_compile_options(-g -fsanitize=address,undefined -fno-omit-frame-pointer)
 add_link_options(-fsanitize=address,undefined)
+# ABI 4 accepts pointers into the callback's real stack (section 4.4); ASan's
+# fake stack would move locals to the heap (as tests/test_elf.py).
+add_compile_options(--param=asan-use-after-return=0)
 set(LV_BUILD_CONF_PATH "${CMAKE_CURRENT_SOURCE_DIR}/lv_conf.h" CACHE PATH "" FORCE)
 set(CONFIG_LV_BUILD_DEMOS OFF CACHE BOOL "" FORCE)
 set(CONFIG_LV_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
@@ -63,8 +66,7 @@ add_executable(ui_tests ../test_app_ui.c
     "${ROOT}/components/roundie_elf/audio4.c"
     "${ROOT}/components/roundie_elf/audio4_state.c"
     "${ROOT}/components/roundie_elf/audio_in4.c"
-    "${ROOT}/components/roundie_elf/audio_in4_state.c"
-    "${ROOT}/examples/ui_elf/ui.c")
+    "${ROOT}/components/roundie_elf/audio_in4_state.c")
 target_compile_options(ui_tests PRIVATE -Wall -Wextra -Werror)
 # As tests/test_elf.py: small storage quotas, so the ELF regression reaches them.
 target_compile_definitions(ui_tests PRIVATE CONFIG_ROUNDIE_REP4_STORAGE_QUOTA_BYTES=10000

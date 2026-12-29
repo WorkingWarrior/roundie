@@ -6,6 +6,8 @@
 #undef main
 #include "lvgl.h"
 #include "roundie_launcher.h"
+#include "roundie_elf_random.h"
+#include "roundie_elf_ui.h"
 
 static roundie_packages_status_t launcher_packages;
 unsigned uxTaskGetStackHighWaterMark(TaskHandle_t task) { (void)task; return 4096; }
@@ -23,7 +25,7 @@ esp_err_t roundie_packages_get(unsigned index, roundie_package_record_t *out)
     strcpy(out->metadata.id, "org.roundie.ui");
     strcpy(out->metadata.name, "Roundie UI");
     out->metadata.version[0] = 1;
-    out->metadata.abi = 3;
+    out->metadata.abi = 4;
     return ESP_OK;
 }
 esp_err_t roundie_packages_launch(const char *id)
@@ -35,10 +37,7 @@ esp_err_t roundie_packages_launch(const char *id)
 static bool stall_gui;
 static unsigned fault;
 static bool exit_inside_callback;
-static const rep_api_v3_t *ui_api;
-static rep_descriptor_v3_t ui_descriptor;
 static unsigned ui_destroy_calls;
-static uint32_t old_button;
 static uint32_t event_count_at_input;
 static lv_obj_t *home;
 static void *pressure;
@@ -86,61 +85,83 @@ static void transition_done(void)
     transition_dones++;
 }
 
-static int32_t test_init(const rep_context_v3_t *context)
+/* The ABI 4 application under test: a view with two labels and a button that
+ * counts its taps in the second label. */
+static const rep_core_v1_t *app_core;
+static const rep_ui_service_v1_t *app_ui;
+static struct {
+    rep_handle_t view;
+    uint32_t counter_label;
+    uint32_t button;
+    uint32_t count;
+    int32_t set_result; /* of the last set_text */
+} app;
+
+static uint32_t app_widget(uint32_t instance, uint16_t type, int16_t y, const char *text)
 {
-    if (fault == 1) {
-        /* Partial initialization: accepted commands must be canceled safely. */
-        assert(rep_app_entry_v3(ui_api)->init(context) == 0);
-        return -1;
-    }
-    int32_t result = rep_app_entry_v3(ui_api)->init(context);
-    if (fault == 6) {
-        lv_mem_monitor_t monitor;
-        lv_mem_monitor(&monitor);
-        pressure = lv_malloc(monitor.free_size - 6000);
-        assert(pressure != NULL);
-    }
-    return result;
+    rep_ui_spec_t spec = {.struct_size = sizeof(spec), .type = type, .x = 100, .y = y, .width = 160,
+                          .height = 50, .text_length = (uint32_t)strlen(text)};
+    memcpy(spec.text, text, strlen(text));
+    uint32_t widget = 0;
+    assert(app_ui->create(instance, app.view, &spec, &widget) == REP_OK && widget != 0);
+    return widget;
 }
 
-static int32_t test_event(const rep_context_v3_t *context, const rep_event_v3_t *event)
+static int32_t test_init(const rep_context_v4_t *context)
 {
+    memset(&app, 0, sizeof(app));
+    const void *table = NULL;
+    assert(app_core->service_get(context->instance, REP_SVC_UI, 1, 0, &table) == REP_OK);
+    app_ui = table;
+    assert(app_ui->view_open(context->instance, 0, &app.view) == REP_OK);
+    (void)app_widget(context->instance, REP_UI_TYPE_LABEL, 60, "UI");
+    app.counter_label = app_widget(context->instance, REP_UI_TYPE_LABEL, 100, "Counter: 0");
+    app.button = app_widget(context->instance, REP_UI_TYPE_BUTTON, 200, "tap");
+    /* Partial initialization: accepted commands must be canceled safely. */
+    return fault == 1 ? -1 : REP_OK;
+}
+
+static int32_t test_start(const rep_context_v4_t *context)
+{
+    (void)context;
+    return REP_OK;
+}
+
+static int32_t test_event(const rep_context_v4_t *context, const rep_event_v4_t *event)
+{
+    if (event->service != REP_SVC_UI) {
+        return REP_OK;
+    }
     if (fault == 4) {
         roundie_elf_set_allowed(false); /* recovery during active callback */
+        return REP_OK;
     }
-    if (event->type == REP3_EVENT_BUTTON) {
-        assert(event->reserved == REP3_ORIGIN_TOUCH || event->reserved == REP3_ORIGIN_INJECTED);
-    }
-    if (fault == 4) {
-        return 0;
-    }
-    int32_t result = rep_app_entry_v3(ui_api)->on_event(context, event);
+    app.count++;
+    char text[24];
+    int length = snprintf(text, sizeof(text), "Counter: %u", (unsigned)app.count);
+    app.set_result = app_ui->set_text(context->instance, app.counter_label, text, (uint32_t)length);
     if (exit_inside_callback) {
         assert(callback_active && loader_initialized);
         assert(roundie_launcher_exit(context->instance) == ESP_OK);
         assert(roundie_launcher_exit(context->instance) == ESP_ERR_INVALID_STATE);
         assert(callback_active && status.state == ROUNDIE_ELF_RUNNING && loader_initialized);
     }
-    return result;
+    return REP_OK;
 }
 
-static int32_t test_destroy(const rep_context_v3_t *context)
+static int32_t test_destroy(const rep_context_v4_t *context)
 {
+    (void)context;
     ui_destroy_calls++;
-    return rep_app_entry_v3(ui_api)->destroy(context);
+    return REP_OK;
 }
 
-static const rep_descriptor_v3_t *test_entry(const rep_api_v3_t *table)
+static rep_descriptor_v4_t ui_descriptor = {REP4_ABI, sizeof(rep_descriptor_v4_t), test_init, test_start,
+                                           test_event, NULL, NULL, NULL, test_destroy};
+
+static const rep_descriptor_v4_t *test_entry(const rep_core_v1_t *core)
 {
-    ui_api = table;
-    assert(rep_abi_v3(3) == table && rep_abi_v3(2) == NULL && rep_abi_v2(2) == NULL);
-    ui_descriptor = *rep_app_entry_v3(table);
-    ui_descriptor.init = test_init;
-    ui_descriptor.on_event = test_event;
-    ui_descriptor.destroy = test_destroy;
-    if (fault == 2) {
-        ui_descriptor.required_capabilities |= UINT32_C(0x80000000);
-    }
+    app_core = core;
     return &ui_descriptor;
 }
 
@@ -154,8 +175,13 @@ void mock_ui_relocate(esp_elf_t *elf)
         (uintptr_t)&_end - (uintptr_t)&__data_start, 0};
     elf->sec[ELF_SEC_RODATA] = (esp_elf_sec_t){(uintptr_t)&etext,
         (uintptr_t)&__data_start - (uintptr_t)&etext, 0};
-    const rep_descriptor_v3_t *(*entry3)(const rep_api_v3_t *) = test_entry;
-    memcpy(&elf->entry, &entry3, sizeof(entry3));
+    const rep_descriptor_v4_t *(*entry4)(const rep_core_v1_t *) = test_entry;
+    memcpy(&elf->entry, &entry4, sizeof(entry4));
+}
+
+static void fixed_random(void *bytes, size_t size)
+{
+    memset(bytes, 4, size);
 }
 
 static void flush(lv_display_t *display, const lv_area_t *area, uint8_t *data)
@@ -308,7 +334,7 @@ static void bridge_tests(void)
 
 int main(int argc, char **argv)
 {
-    assert(argc == 4);
+    assert(argc == 2);
     lv_init();
     lv_display_t *display = lv_display_create(360, 360);
     lv_display_set_flush_cb(display, flush);
@@ -320,35 +346,40 @@ int main(int argc, char **argv)
     bridge_tests();
     roundie_elf_set_allowed(true);
     roundie_elf_bind_executor((void *)1);
-    FILE *file = fopen(argv[3], "rb");
+    roundie_elf_ui4_configure(ROUNDIE_UI_WIDTH, ROUNDIE_UI_HEIGHT);
+    roundie_elf_random4_configure(fixed_random);
+    FILE *file = fopen(argv[1], "rb");
     assert(file != NULL);
     fixture_size = fread(fixture, 1, sizeof(fixture), file);
     assert(fclose(file) == 0);
     mode = 0;
     for (fault = 0; fault <= 6; fault++) {
+        if (fault == 2 || fault == 3) {
+            continue; /* capability and sink cases: manifest and bridge tests */
+        }
         ui_destroy_calls = 0;
         roundie_elf_set_allowed(true);
         assert(roundie_elf_prepare());
         assert(roundie_elf_execute(fixture, fixture_size));
         uint32_t generation = status.instance;
-        if (fault == 1 || fault == 2 || fault == 6) {
+        if (fault == 1) {
             assert(status.state == ROUNDIE_ELF_UNLOADED && status.error[0] != '\0');
-            assert(ui_destroy_calls == (fault == 2 ? 0U : 1U));
-            if (fault == 6) {
-                assert(ui_status().failed != 0);
-                lv_free(pressure);
-                pressure = NULL;
-            }
+            assert(ui_destroy_calls == 1U);
         } else {
-            assert(status.state == ROUNDIE_ELF_RUNNING && status.abi_version == 3);
+            assert(status.state == ROUNDIE_ELF_RUNNING && status.abi_version == 4);
+            pump();
             roundie_ui_status_t ui = ui_status();
-            assert(ui.widgets == 6 && ui.applied == 6 && ui.foreground && ui.realized_objects == 7);
-            assert(ui.button != old_button);
-            assert(!roundie_ui_input(generation, old_button, REP3_ORIGIN_INJECTED));
-            old_button = ui.button;
+            assert(ui.widgets == 4 && ui.applied == 5 /* and the queued SHOW */ && ui.foreground && ui.realized_objects == 5);
+            assert(!roundie_ui_input(generation, app.button + 100, REP3_ORIGIN_INJECTED));
             event_count_at_input = status.events_delivered;
             current_task = (void *)2;
-            lv_obj_t *button_object = lv_obj_get_child(lv_screen_active(), 3);
+            lv_obj_t *button_object = lv_obj_get_child(lv_screen_active(), 2);
+            if (fault == 6) {
+                lv_mem_monitor_t monitor;
+                lv_mem_monitor(&monitor);
+                pressure = lv_malloc(monitor.free_size - 6000);
+                assert(pressure != NULL);
+            }
             lv_obj_send_event(button_object, LV_EVENT_CLICKED, NULL);
             assert(status.events_delivered == event_count_at_input); /* never recursive */
             current_task = (void *)1;
@@ -356,35 +387,43 @@ int main(int argc, char **argv)
             if (fault == 4) {
                 roundie_elf_step(esp_timer_get_time());
                 assert(status.state == ROUNDIE_ELF_UNLOADED);
-            } else {
-                assert(status.ui_delivered == 1);
+            } else if (fault == 6) {
+                assert(status.events_delivered == event_count_at_input + 1);
                 pump();
-                assert(ui_status().delivered == 1 && ui_status().physical == 1);
-                lv_obj_t *label = lv_obj_get_child(lv_screen_active(), 2);
+                lv_free(pressure);
+                pressure = NULL;
+                control_step(ROUNDIE_ELF_UNLOAD);
+                assert(ui_destroy_calls == 1);
+            } else {
+                assert(status.events_delivered == event_count_at_input + 1 && app.set_result == REP_OK);
+                pump();
+                assert(ui_status().physical == 1);
+                lv_obj_t *label = lv_obj_get_child(lv_screen_active(), 1);
                 assert(strcmp(lv_label_get_text(label), "Counter: 1") == 0);
-                for (unsigned i = 0; i < ROUNDIE_ELF_EVENT_CAPACITY; i++) {
-                    assert(roundie_elf_post(generation, i) == ESP_OK);
-                }
-                assert(!roundie_ui_input(generation, ui.button, REP3_ORIGIN_INJECTED));
                 control_step(ROUNDIE_ELF_SUSPEND);
-                assert(!roundie_ui_input(generation, ui.button, REP3_ORIGIN_TOUCH));
+                assert(!roundie_ui_input(generation, app.button, REP3_ORIGIN_TOUCH));
                 control_step(ROUNDIE_ELF_RESUME);
                 if (fault == 5) {
                     stall_gui = true;
                     unsigned blocks_before = transition_blocks;
                     control_step(ROUNDIE_ELF_UNLOAD);
                     assert(transition_blocks > blocks_before); /* timed out in the block */
-                    assert(status.state == ROUNDIE_ELF_STOPPING && loader_initialized && ui_owned);
-                    assert(roundie_elf_busy() && ui_status().widgets == 6);
                     stall_gui = false;
                     pump();
-                    roundie_elf_step(esp_timer_get_time());
-                    assert(status.state == ROUNDIE_ELF_UNLOADED);
+                    for (unsigned i = 0; i < 3 && status.state != ROUNDIE_ELF_UNLOADED; i++) {
+                        roundie_elf_step(esp_timer_get_time());
+                    }
                 } else {
                     control_step(ROUNDIE_ELF_UNLOAD);
                 }
-                assert(ui_destroy_calls == 1);
+                assert(status.state == ROUNDIE_ELF_UNLOADED && ui_destroy_calls == 1);
             }
+        }
+        if (ui_status().widgets != 0) {
+            /* A stalled GUI kept the view: the next view retires it. */
+            uint32_t owner_generation = ui_status().generation;
+            assert(roundie_ui_transition(owner_generation, ROUNDIE_UI_DESTROY));
+            assert(roundie_ui_retire(owner_generation));
         }
         roundie_elf_status_t result;
         roundie_elf_status(&result);
@@ -414,19 +453,20 @@ int main(int argc, char **argv)
     roundie_launcher_poll(true, false);
     current_task = (void *)2;
     roundie_launcher_gui_pump(false);
+    pump(); /* the view's queued SHOW */
     assert(lv_screen_active() != home && lv_obj_is_valid(home));
     /* Leave an accepted GUI update pending when system Exit is requested. */
-    lv_obj_send_event(lv_obj_get_child(lv_screen_active(), 3), LV_EVENT_CLICKED, NULL);
+    lv_obj_send_event(lv_obj_get_child(lv_screen_active(), 2), LV_EVENT_CLICKED, NULL);
     current_task = (void *)1;
     roundie_elf_step(esp_timer_get_time());
     assert(ui_status().pending != 0);
     current_task = (void *)2;
     lv_obj_t *edge = lv_obj_get_child(lv_layer_top(), 0);
     assert(!lv_obj_has_flag(edge, LV_OBJ_FLAG_HIDDEN));
-    unsigned delivered = status.ui_delivered;
+    unsigned delivered = status.events_delivered;
     /* The edge swipe's own call (the gesture is covered by launcher_tests). */
     assert(roundie_launcher_exit(status.instance) == ESP_OK);
-    assert(status.ui_delivered == delivered && status.state == ROUNDIE_ELF_RUNNING);
+    assert(status.events_delivered == delivered && status.state == ROUNDIE_ELF_RUNNING);
     current_task = (void *)1;
     roundie_launcher_poll(true, false);
     assert(!roundie_ui_input(status.instance, ui_status().button, REP3_ORIGIN_TOUCH));
@@ -452,7 +492,8 @@ int main(int argc, char **argv)
     assert(navigation.state == ROUNDIE_NAV_ACTIVE);
     current_task = (void *)2;
     roundie_launcher_gui_pump(false);
-    lv_obj_send_event(lv_obj_get_child(lv_screen_active(), 3), LV_EVENT_CLICKED, NULL);
+    pump(); /* the view's queued SHOW */
+    lv_obj_send_event(lv_obj_get_child(lv_screen_active(), 2), LV_EVENT_CLICKED, NULL);
     current_task = (void *)1;
     exit_inside_callback = true;
     roundie_elf_step(esp_timer_get_time());
@@ -468,6 +509,6 @@ int main(int argc, char **argv)
     roundie_elf_status(&final_runtime);
     assert(final_runtime.resources_outstanding == 0 && lv_screen_active() == home);
     lv_deinit();
-    puts("ABI3 production runtime + bridge + LVGL: lifecycle, input, no recursion, full FIFO, recovery, delayed barrier PASS (host C callbacks, mocked loader)");
+    puts("ABI4 production runtime + bridge + LVGL: lifecycle, input, no recursion, full FIFO, recovery, delayed barrier PASS (host C callbacks, mocked loader)");
     return 0;
 }

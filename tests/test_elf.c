@@ -1954,7 +1954,7 @@ static const rep_descriptor_v4_t *abi4_entry(const rep_core_v1_t *core)
     return &abi4_image.descriptor;
 }
 
-static void abi4_relocate(esp_elf_t *elf)
+__attribute__((unused)) static void abi4_relocate(esp_elf_t *elf)
 {
     const uintptr_t functions[] = {(uintptr_t)abi4_entry, (uintptr_t)abi4_init, (uintptr_t)abi4_start,
         (uintptr_t)abi4_event, (uintptr_t)abi4_suspend, (uintptr_t)abi4_resume, (uintptr_t)abi4_stop,
@@ -2003,19 +2003,17 @@ int esp_elf_relocate(esp_elf_t *elf, const uint8_t *bytes)
         return -22;
     }
     if (status.abi_version == REP4_ABI) {
+#ifdef ROUNDIE_UI_INTEGRATION
+        extern void mock_ui_relocate(esp_elf_t *elf);
+        mock_ui_relocate(elf); /* the UI tests run their own application */
+#else
         abi4_relocate(elf);
+#endif
         if (mode == 7) {
             roundie_elf_set_allowed(false);
         }
         return 0;
     }
-#ifdef ROUNDIE_UI_INTEGRATION
-    if (status.abi_version == 3) {
-        extern void mock_ui_relocate(esp_elf_t *elf);
-        mock_ui_relocate(elf);
-        return 0;
-    }
-#endif
     return -22;
 }
 void esp_elf_deinit(esp_elf_t *elf)
