@@ -42,6 +42,13 @@ static const char *string(const uint8_t *bytes, const Elf32_Shdr *strings, uint3
     return (const char *)bytes + strings->sh_offset + offset;
 }
 
+static bool initializer_section(const char *name)
+{
+    return strcmp(name, ".init") == 0 || strcmp(name, ".fini") == 0 ||
+        strcmp(name, ".ctors") == 0 || strncmp(name, ".ctors.", 7) == 0 ||
+        strcmp(name, ".dtors") == 0 || strncmp(name, ".dtors.", 7) == 0;
+}
+
 /* The ABI's own table, plus the storage and audio extensions for ABI 3. */
 static const char *const abi1_imports[] = {"rep_abi_v1", NULL};
 static const char *const abi2_imports[] = {"rep_abi_v2", NULL};
@@ -216,6 +223,9 @@ bool roundie_elf_validate_xtensa(const void *input, size_t size, roundie_elf_inf
               "unsupported-section-or-TLS");
         const char *name = string(bytes, &names, current.sh_name);
         CHECK(name != NULL, "section-name-bounds");
+        /* The loader runs no constructors or destructors; refuse the legacy
+         * forms by name, as the array section types above. */
+        CHECK(current.sh_size == 0 || !initializer_section(name), "unsupported-initializer-section");
         if (strcmp(name, ".rep.abi") == 0) {
             CHECK(current.sh_type == SHT_PROGBITS && current.sh_size >= 12 && current.sh_size % 4 == 0,
                   "ABI-metadata");

@@ -91,7 +91,9 @@ bool roundie_elf_loader_contains(const void *pointer, uint32_t bytes, roundie_el
         if ((i == ELF_SEC_TEXT) != code) {
             continue;
         }
-        if (region == ROUNDIE_ELF_REGION_WRITABLE && i == ELF_SEC_RODATA) {
+        /* .data.rel.ro lies in ordinary RAM, but it is constant once relocated
+         * (as PT_GNU_RELRO on the desktop). */
+        if (region == ROUNDIE_ELF_REGION_WRITABLE && (i == ELF_SEC_RODATA || i == ELF_SEC_DRLRO)) {
             continue;
         }
         const esp_elf_sec_t *part = &image.sec[i];

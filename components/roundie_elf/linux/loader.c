@@ -271,7 +271,8 @@ bool roundie_elf_loader_contains(const void *pointer, uint32_t bytes, roundie_el
             continue;
         }
         if (region == ROUNDIE_ELF_REGION_WRITABLE &&
-            ((part->flags & PF_W) == 0 || (address < relro.end && address + bytes > relro.begin))) {
+            ((part->flags & PF_W) == 0 || (address < relro.end &&
+             (address >= relro.begin || bytes > relro.begin - address)))) {
             continue;
         }
         if (address >= part->begin && address - part->begin <= part->end - part->begin &&

@@ -25,7 +25,11 @@ and at most one timer registration. The locked mailbox owns copied queue entries
 The system executor separately owns the submitted ELF input until teardown;
 its atomic reservation keeps `busy=1` until the actual buffer is freed.
 
-SDK slots store pointer, size and generation. Both ABIs retain the bounded
+ABI 4 has no allocation count limit: core `alloc()` is bounded by the per-instance
+heap quota (`CONFIG_ROUNDIE_REP4_HEAP_QUOTA_BYTES`, default 4096, including 16 bytes
+of bookkeeping per block; read it from core `limits()`).
+
+SDK slots store pointer, size and generation. ABI 1-3 retain the bounded
 allocator: at most **4 allocations / 4096 aggregate bytes**, zero-size returns
 NULL, oversize/overflow-safe remaining-budget checks return NULL. Release
 requires the current generation, exact live pointer and executor callback

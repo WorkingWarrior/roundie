@@ -22,7 +22,8 @@
  * of other memory, as long as the first write lands within the 64 KiB guard.
  * One SP drop beyond red zone plus guard (about 104 KiB, alloca/VLA) skips
  * the guard and is caught only by the monitor, possibly after writes. The
- * guard-access fault path (cache error panic) is not yet tested on a board.
+ * guard-access fault path (cache error panic) was tested on the 1.85B
+ * (docs/elf-runtime-hardening-m9-1.md section 3, "P0").
  *
  * Neither is memory isolation: the application still shares the address
  * space and can write anywhere through a pointer. */
