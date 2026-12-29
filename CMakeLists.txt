@@ -40,8 +40,23 @@ endif()
 # Extra defaults files appended last (CI rep-nodev: sdkconfig.nodev.defaults).
 # They only fill a fresh sdkconfig; an existing one keeps its values.
 set(ROUNDIE_EXTRA_DEFAULTS "" CACHE STRING "sdkconfig defaults files appended after the profile's")
+# Facts of one physical unit on this machine, such as its battery cell:
+# sdkconfig.unit.<board>.defaults, untracked, in this checkout or, for a git
+# worktree, in the main one. Applied when a build directory's sdkconfig is
+# generated; an existing sdkconfig keeps its values.
+set(ROUNDIE_UNIT_DEFAULTS "${CMAKE_SOURCE_DIR}/sdkconfig.unit.${ROUNDIE_BOARD}.defaults")
+if(NOT EXISTS "${ROUNDIE_UNIT_DEFAULTS}")
+    execute_process(COMMAND git -C "${CMAKE_SOURCE_DIR}" rev-parse --path-format=absolute --git-common-dir
+        OUTPUT_VARIABLE ROUNDIE_GIT_COMMON OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+    get_filename_component(ROUNDIE_MAIN_CHECKOUT "${ROUNDIE_GIT_COMMON}" DIRECTORY)
+    set(ROUNDIE_UNIT_DEFAULTS "${ROUNDIE_MAIN_CHECKOUT}/sdkconfig.unit.${ROUNDIE_BOARD}.defaults")
+endif()
 if(ROUNDIE_EXTRA_DEFAULTS)
     list(APPEND SDKCONFIG_DEFAULTS ${ROUNDIE_EXTRA_DEFAULTS})
+endif()
+if(EXISTS "${ROUNDIE_UNIT_DEFAULTS}")
+    message(STATUS "Unit settings: ${ROUNDIE_UNIT_DEFAULTS}")
+    list(APPEND SDKCONFIG_DEFAULTS "${ROUNDIE_UNIT_DEFAULTS}")
 endif()
 # Diagnostic tracing build (docs/performance-tracing.md): SEGGER SystemView
 # over JTAG. Off by default; production and CI builds contain none of it.

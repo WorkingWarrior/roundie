@@ -2,6 +2,7 @@
 /build-rep/
 /sdkconfig.rep
 /sdkconfig.rep.old
+/sdkconfig.unit.*.defaults
 /managed_components/
 /sdkconfig
 /sdkconfig.old
