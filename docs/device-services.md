@@ -2135,7 +2135,7 @@ of 1..16 bytes. The table lives in RTC no-init memory with a checksum and is
 timed by the RTC timer, so it survives a software restart, not a power loss.
 Removing a package, or installing another ELF digest, drops its records. A
 due record is fired by the GUI task (an `esp_timer` wakes it): a full-screen
-notification with an OK button and a 880 Hz tone of 1 s. The record is FIRED
+notification with an OK button and a 880 Hz tone of 3 s at the system cap. The record is FIRED
 until acknowledged. Every light sleep (menu "Uśpij", safety, diagnostics)
 sets its timer to the next armed deadline or alarm; the timer wake keeps the
 screen off and the notification then turns it on (2026-12-29; the first

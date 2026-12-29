@@ -21,7 +21,7 @@ Do zamrożenia ABI 4 zmienia się harmonogram egzekwowania kryteriów, nie same 
 | Smoke | po każdej istotnej zmianie | testy hosta dotkniętych modułów, build zmienionego wariantu; na płytce start, HEALTH i jeden cykl zmienionej usługi, jeśli zmiana dotyczy firmware |
 | Regresja funkcjonalna | po spójnym podetapie | pełne testy hosta, sześć wariantów firmware i desktop bez nowych ostrzeżeń, pełny runner REP4, zestawy usług, benchmarki dispatch i GUI |
 | Soak 8–12 h | po istotnej zmianie runtime'u, najlepiej w nocy | `soak_e5b2.py` z telemetrią; wynik to walidacja częściowa |
-| Soak 72 h | na stabilnym checkpoincie architektury i przed zamknięciem etapu, który go wymaga | jak wyżej, 72 h bez przerwy; obowiązkowy m.in. ze względu na niewyjaśnioną panikę LVGL po ~66 h (0.3.174) |
+| ~~Soak 72 h~~ | **zniesiony decyzją użytkownika 2026-12-29** („Nie będziemy robić żadnego soaka 72h, nie ma opcji.”): nie jest zaliczony ani odroczony, nie jest warunkiem żadnej bramki | — |
 | Pełna kwalifikacja | przed zamrożeniem ABI 4 i wydaniem stabilnym | wszystkie odroczone bramki wszystkich etapów, na jednym obrazie |
 
 **Unieważnienie wyników.** Wynik dotyczy obrazu, na którym go uzyskano. Zmiana unieważnia wcześniejsze wyniki tych prób, które obejmuje:
@@ -32,6 +32,8 @@ Do zamrożenia ABI 4 zmienia się harmonogram egzekwowania kryteriów, nie same 
 - narzędzia hosta, runnery i dokumentacja: żadnych wyników z płytki, o ile narzędzie nie zmieniło tego, co mierzy (wtedy tylko wyniki tego pomiaru).
 
 Długie próby planujemy tak, by nie blokowały implementacji: soak działa na płytce, a w tym czasie trwają prace hostowe i buildy; pomiary wymagające płytki kolejkujemy po soaku.
+
+**Zniesienie soaku 72 h (decyzja użytkownika 2026-12-29).** Wszystkie wcześniejsze zapisy w tym dokumencie, które wymagają soaku 72 h (E5b.2, zamrożenie ABI 4, pełna kwalifikacja), przestają go wymagać. Pozostałe bramki i kryteria bez zmian. **Ryzyko, które przez to zostaje, jest otwarte:** panic LVGL (spinner, firmware 0.3.174) po ok. 66 h pracy nie ma ustalonej przyczyny i nie ma już próby, która by go wykryła; tak samo niewykryte pozostają wycieki, fragmentacja sterty i inne błędy ujawniające się po wielu dniach.
 
 **Odroczone bramki (stan 2026-12-16):** E5b.2: soak 72 h (przebieg 20,6 h z 2026-12-16 to walidacja częściowa: 0 resetów, ale FAIL kroków audio i stosu `ipc0`), bramka dispatch `callback_max_us` (otwarta; obraz bazowy E5b.1 też przekracza 311 µs w 15 z 18 przebiegów), rozliczenie aktywności CPU, fizyczne próby dotyku i BOOT. Recovery QMI8658 na płytce: 16 PASS (2026-12-16).
 
@@ -148,6 +150,8 @@ Instalacja weryfikuje pełny SHA-256 i ELF w stagingu, zapisuje nowy artefakt i 
 **Zależności i nakład.** EABI, **M**. E2 jest opcjonalnym ulepszeniem widoku. Ryzyko dotyczy wyścigu anulowanie–wykonanie.
 
 ## E4b — termin ze snu i sygnał po wybudzeniu
+
+**Test 25 min na 1.85B (2026-12-29, 0.3.247-e4b, za zgodą użytkownika; `trace-archive/sleep25/`).** Komunikat: 17 ms po wybudzeniu (kryterium 500 ms spełnione), użytkownik widział go na ekranie. Czas wybudzenia: **niespełnione** (cel ±2 s): zegar RC we śnie spieszy o ok. 0,6 % (płytka obudziła się ok. 9 s przed terminem, zegar systemowy po śnie wyprzedzał PCF85063 o 9 s). Dźwięk: firmware go odtworzył (1 odtworzenie, 0 błędów), użytkownik go **nie usłyszał**; ton miał 1 s i głośność kodeka 20. Poprawka (0.3.248): 3 s na pełnym limicie systemu; mikrofon słyszy alarm bez usypiania. Dźwięk po wybudzeniu nie jest potwierdzony. Korekta czasu z PCF jest potrzebna i jeszcze niezrobiona.
 
 **Stan (2026-12-29):** każdy light sleep ustawia timer na najbliższy termin albo alarm. Jeden test na 1.85B za zgodą użytkownika (0.3.242, `trace-archive/sleep/`): alarm na pełną minutę, potem `SLEEP 600`; płytka obudziła się timerem po 79 991 ms, czyli w chwili alarmu, ekran był włączony (sam timer wake zostawia go zgaszonym). Log odpalenia przepadł z rozłączonym USB, obrazu nikt nie widział. Otwarte: sygnał po wybudzeniu z menu „Uśpij” palcem, pobór prądu, 1.75C. Kod (2026-12-29, test hosta, bez próby na płytce): wybudzenie na termin jest odróżniane od technicznego (licznik `deadline_wakes` w RW1), a log `deadline: notification N ms after the wake` mierzy kryterium 500 ms. Dokładność zegara RC przy 25 min i pierwszy słyszalny dźwięk po śnie wymagają pomiaru na płytce; wcześniejszego wybudzenia z korektą z PCF nie dodano przed tym pomiarem.
 

@@ -33,7 +33,7 @@ INCLUDE = os.path.join(os.path.dirname(os.path.dirname(HERE)), "include")
 HEADERS = [os.path.join(INCLUDE, "rep", name) for name in ("rep4.h", "rep4_storage.h", "rep4_power.h", "rep4_display.h",
                                                                     "rep4_motion.h", "rep4_audio_out.h",
                                                                     "rep4_audio_in.h")]
-ESP_TOOLS = os.path.expanduser("~/.espressif/tools")
+ESP_TOOLS = os.path.join(os.path.expanduser(os.environ.get("IDF_TOOLS_PATH", "~/.espressif")), "tools")
 
 FIELDS = [
     "magic", "pointer_size", "uint64_align",
