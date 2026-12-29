@@ -94,19 +94,19 @@ class ElfTests(unittest.TestCase):
                             str(ROOT / "components/roundie_elf/validate.c"),
                             str(ROOT / "components/roundie_ota/ota_protocol.c"), "-lcrypto"]
             subprocess.run([*staging_command, "-o", staging], check=True)
-            subprocess.run([staging, str(Path(example) / "hello.app.elf")], check=True, timeout=10)
+            subprocess.run([staging, str(Path(probe) / "probe.app.elf")], check=True, timeout=10)
             # Substituted VFS: the same harness with every bounded call cut to
             # SHORT_LIMIT bytes, then EOF inside a 4 KiB chunk of the
             # development ELF read (read_candidate) on a larger ELF.
-            stopwatch = str(Path(temporary) / "stopwatch")
-            subprocess.run(["cmake", "-S", str(ROOT / "examples/stopwatch_elf"), "-B", stopwatch], env=env,
+            diag = str(Path(temporary) / "diag")
+            subprocess.run(["cmake", "-S", str(ROOT / "examples/rep4_diag_elf"), "-B", diag], env=env,
                            check=True, capture_output=True)
-            subprocess.run(["cmake", "--build", stopwatch], env=env, check=True, capture_output=True)
+            subprocess.run(["cmake", "--build", diag], env=env, check=True, capture_output=True)
             vfs = str(Path(temporary) / "staging-vfs")
             subprocess.run([*staging_command, "-I" + str(ROOT / "tests"), "-DROUNDIE_IO_READ=fake_read",
                             "-DROUNDIE_IO_WRITE=fake_write", "-DFAKE_VFS_SHORT=" + str(SHORT_LIMIT),
                             str(ROOT / "tests/fake_vfs.c"), "-o", vfs], check=True)
-            subprocess.run([vfs, str(Path(example) / "hello.app.elf"), str(Path(stopwatch) / "stopwatch.app.elf")],
+            subprocess.run([vfs, str(Path(probe) / "probe.app.elf"), str(Path(diag) / "rep4_diag.app.elf")],
                            check=True, timeout=20)
             policy = str(Path(temporary) / "policy")
             subprocess.run(["cc", "-std=gnu2x", "-Wall", "-Wextra", "-Werror", "-g",

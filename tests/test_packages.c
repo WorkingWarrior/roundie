@@ -292,21 +292,26 @@ static void data_read_with_eof(const char *id, size_t bytes, size_t capacity, co
 static void eof_cases(const char *path_elf)
 {
     fixture(path_elf);
-    size_t elf_size = package_size - ROUNDIE_PACKAGE_PREFIX;
+    size_t elf_offset = ROUNDIE_PACKAGE_PREFIX + requirements_size();
+    size_t elf_size = package_size - elf_offset;
+    size_t record_size = requirements_size();
+    /* inspect() reads the whole file and the requirements record again;
+     * validate_file() then reads the ELF. */
+    size_t inspected = package_size + record_size;
     assert(elf_size > ROUNDIE_IO_CHUNK + 512);
     const char *id = "org.roundie.stopwatch";
     /* Install: the package hash loop (512 B blocks) and the ELF load (4 KiB
      * chunks) of validate_file() on the transfer file. */
     install_with_eof(20, "package-integrity-or-envelope");
     install_with_eof(ROUNDIE_PACKAGE_PREFIX + 512 + 100, "package-integrity-or-envelope");
-    install_with_eof(package_size + 2000, "package-ELF-read");
-    install_with_eof(package_size + ROUNDIE_IO_CHUNK + 100, "package-ELF-read");
+    install_with_eof(inspected + 2000, "package-ELF-read");
+    install_with_eof(inspected + ROUNDIE_IO_CHUNK + 100, "package-ELF-read");
     group("EOF mid-chunk: install hash loop and ELF load refused, nothing installed");
     assert(stage() == ESP_OK && install() == ESP_OK);
     /* launch: scan (selection + inspect), then validate_file (inspect + ELF). */
     fake_vfs_reset_read_total();
     assert(roundie_packages_launch(id) == ESP_OK);
-    assert(fake_vfs_read_total() == SELECTION_SIZE + 2 * package_size + elf_size);
+    assert(fake_vfs_read_total() == SELECTION_SIZE + 2 * inspected + elf_size);
     unload();
     roundie_package_record_t record;
     fake_vfs_eof_after(10);
@@ -315,10 +320,10 @@ static void eof_cases(const char *path_elf)
     assert(roundie_packages_find(id, &record) == ESP_OK && record.health == ROUNDIE_PACKAGE_CORRUPT);
     launch_with_eof(SELECTION_SIZE + ROUNDIE_PACKAGE_PREFIX + 512 + 100, ESP_ERR_INVALID_STATE,
                     "launch-unhealthy-package");
-    launch_with_eof(SELECTION_SIZE + package_size + ROUNDIE_PACKAGE_PREFIX + 512 + 100, ESP_ERR_INVALID_ARG,
+    launch_with_eof(SELECTION_SIZE + inspected + ROUNDIE_PACKAGE_PREFIX + 512 + 100, ESP_ERR_INVALID_ARG,
                     "package-integrity-or-envelope");
-    launch_with_eof(SELECTION_SIZE + 2 * package_size + 2000, ESP_ERR_INVALID_ARG, "package-ELF-read");
-    launch_with_eof(SELECTION_SIZE + 2 * package_size + ROUNDIE_IO_CHUNK + 100, ESP_ERR_INVALID_ARG,
+    launch_with_eof(SELECTION_SIZE + 2 * inspected + 2000, ESP_ERR_INVALID_ARG, "package-ELF-read");
+    launch_with_eof(SELECTION_SIZE + 2 * inspected + ROUNDIE_IO_CHUNK + 100, ESP_ERR_INVALID_ARG,
                     "package-ELF-read");
     assert(roundie_packages_launch(id) == ESP_OK);
     unload();
@@ -357,7 +362,7 @@ static void eof_cases(const char *path_elf)
 
 int main(int argc, char **argv)
 {
-    assert(argc == 5 || argc == 6); /* the last is the ABI 4 RPK2 package */
+    assert(argc == 5 || argc == 6); /* the last is the probe package */
     fixture(argv[1]);
     roundie_package_metadata_t decoded;
     char error[ROUNDIE_ELF_ERROR_SIZE];
@@ -452,13 +457,9 @@ int main(int argc, char **argv)
     put32(package + 8, (uint32_t)package_size);
     put32(package + 20, 0);
     assert(stage() != ESP_OK && strcmp(status.error, "package-incompatible") == 0);
-    fixture(argv[1]); /* and an ABI 1 ELF in an RPK2 envelope */
-    memcpy(package, "RPK2", 4);
-    package[4] = 2;
-    assert(!roundie_package_decode(package, package_size, package_size, &decoded, error)); /* no record_size */
     assert(roundie_packages_scan() == ESP_OK && status.count == 0 && submissions == 1);
     submissions = 0;
-    group("RPK2: tampered record, ABI 4 in RPK1 and RPK2 without a record rejected");
+    group("RPK2: tampered record and ABI 4 in RPK1 rejected");
     fixture(argv[1]);
     uint8_t digest[32];
     hash(package, package_size, digest);
@@ -501,9 +502,9 @@ int main(int argc, char **argv)
     package[24] ^= 1;
     assert(stage() != ESP_OK && submissions == 0);
     package[24] ^= 1;
-    package[198] = 2;
+    package[198] = 3; /* the manifest's ABI field */
     assert(stage() != ESP_OK && submissions == 0);
-    package[198] = 1;
+    package[198] = 4;
     package[200] = 'x';
     assert(stage() != ESP_OK);
     package[200] = 'e';
@@ -513,7 +514,7 @@ int main(int argc, char **argv)
     assert(install() == ESP_OK && !roundie_packages_busy());
     active_version(1);
     group("validated install and activation");
-    assert(roundie_packages_launch("org.roundie.hello") == ESP_OK && executed_abi == 1);
+    assert(roundie_packages_launch("org.roundie.hello") == ESP_OK && executed_abi == 4);
     assert(allocations == 1);
     /* All loaded states share the same reservation. Simulate RUNNING,
      * SUSPENDED and STOPPED ownership, not merely a RUNNING state check. */
@@ -562,14 +563,14 @@ int main(int argc, char **argv)
     group("non-executable failed replacement preserves original");
     fixture(argv[2]);
     assert(stage() == ESP_OK && install() == ESP_OK);
-    assert(roundie_packages_launch("org.roundie.events") == ESP_OK && executed_abi == 2);
+    assert(roundie_packages_launch("org.roundie.events") == ESP_OK && executed_abi == 4);
     unload();
     fixture(argv[3]);
     assert(stage() == ESP_OK && install() == ESP_OK);
-    assert(roundie_packages_launch("org.roundie.ui") == ESP_OK && executed_abi == 3);
+    assert(roundie_packages_launch("org.roundie.ui") == ESP_OK && executed_abi == 4);
     unload();
     assert(roundie_packages_scan() == ESP_OK && status.count == 3);
-    group("multiple packages/ABI 2 and 3 submission");
+    group("multiple packages");
     /* Reconstruct all metadata from disk with no persisted host cache. */
     memset(registry, 0, sizeof(registry));
     status.count = 0;
@@ -649,7 +650,7 @@ int main(int argc, char **argv)
     FILE *future = fopen(path, "r+b");
     assert(future != NULL);
     package_size = fread(package, 1, sizeof(package), future);
-    package[198] = 4;
+    package[198] = 5;
     rewind(future);
     assert(fwrite(package, 1, package_size, future) == package_size && fclose(future) == 0);
     hash(package, package_size, selection + 8);
@@ -730,25 +731,13 @@ int main(int argc, char **argv)
         assert(roundie_packages_remove(id) == ESP_OK);
     }
     group("bounded full registry/ninth application rejected");
+    /* The same production preflight runs inside package validation: an
+     * unsupported relocation is refused after resealing payload integrity.
+     * (ABI 4 import rejection is checked on the validator, test_abi4_loader.) */
     fixture(argv[1]);
-    /* Import rejection and relocation rejection exercise the same production
-     * preflight through package validation, after resealing payload integrity. */
-    const char *symbol = "rep_abi_v1";
-    uint8_t *import = NULL;
-    for (size_t i = ROUNDIE_PACKAGE_PREFIX; i + strlen(symbol) < package_size; i++) {
-        if (memcmp(package + i, symbol, strlen(symbol) + 1) == 0) {
-            import = package + i;
-            break;
-        }
-    }
-    assert(import != NULL);
-    import[0] = 'x';
-    hash(package + ROUNDIE_PACKAGE_PREFIX, package_size - ROUNDIE_PACKAGE_PREFIX, package + 24);
-    assert(stage() != ESP_OK && strstr(status.error, "import:") != NULL);
-    group("unsupported imports rejected inside package validation");
-    fixture(argv[1]);
+    size_t elf_offset = ROUNDIE_PACKAGE_PREFIX + requirements_size();
     /* ELF32 LE section table: replace an actual RELA type by unsupported 255. */
-    uint8_t *elf = package + ROUNDIE_PACKAGE_PREFIX;
+    uint8_t *elf = package + elf_offset;
     uint32_t sections;
     memcpy(&sections, elf + 32, 4);
     uint16_t section_count;
@@ -766,7 +755,7 @@ int main(int argc, char **argv)
         }
     }
     assert(changed);
-    hash(elf, package_size - ROUNDIE_PACKAGE_PREFIX, package + 24);
+    hash(elf, package_size - elf_offset, package + 24);
     assert(stage() != ESP_OK && strstr(status.error, "relocation") != NULL);
     group("unsupported relocations rejected inside package validation");
 #ifdef ROUNDIE_IO_READ

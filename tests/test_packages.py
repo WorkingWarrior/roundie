@@ -26,31 +26,25 @@ class PackageTests(unittest.TestCase):
             env = dict(os.environ, PATH=str(TOOLCHAIN) + os.pathsep + os.environ["PATH"])
             packages = []
             for example, stem, app_id, name in (
-                    ("hello_elf", "hello", "org.roundie.hello", "Hello"),
-                    ("event_elf", "event", "org.roundie.events", "Events"),
-                    ("ui_elf", "ui", "org.roundie.ui", 'UI "Próba"'),
-                    ("stopwatch_elf", "stopwatch", "org.roundie.stopwatch", "Stopwatch")):
+                    ("rep4_probe_elf", "probe", "org.roundie.hello", "Hello"),
+                    ("rep4_probe_elf", "probe", "org.roundie.events", "Events"),
+                    ("rep4_probe_elf", "probe", "org.roundie.ui", 'UI "Próba"'),
+                    ("rep4_diag_elf", "rep4_diag", "org.roundie.stopwatch", "Stopwatch"),
+                    ("rep4_probe_elf", "probe", "org.roundie.probe", "Probe")):
                 build = directory / example
-                subprocess.run(["cmake", "-S", str(ROOT / "examples" / example), "-B", str(build)],
-                               env=env, check=True, capture_output=True)
-                subprocess.run(["cmake", "--build", str(build)], env=env, check=True, capture_output=True)
-                package = directory / (stem + ".rpk")
+                if not build.exists():
+                    subprocess.run(["cmake", "-S", str(ROOT / "examples" / example), "-B", str(build)],
+                                   env=env, check=True, capture_output=True)
+                    subprocess.run(["cmake", "--build", str(build)], env=env, check=True, capture_output=True)
+                package = directory / (app_id + ".rpk")
                 first = roundie_package.build(build / (stem + ".app.elf"), package, app_id, name, "1.0.0")
-                repeat = directory / (stem + "-repeat.rpk")
+                repeat = directory / (app_id + "-repeat.rpk")
                 second = roundie_package.build(build / (stem + ".app.elf"), repeat, app_id, name, "1.0.0")
                 self.assertEqual(package.read_bytes(), repeat.read_bytes())
                 self.assertEqual(first, second)
+                self.assertEqual((first["format"], first["abi"]), (2, 4))
+                self.assertEqual(package.read_bytes()[:4], b"RPK2")
                 packages.append(str(package))
-            # An ABI 4 application packs as RPK2.
-            probe = directory / "rep4_probe_elf"
-            subprocess.run(["cmake", "-S", str(ROOT / "examples/rep4_probe_elf"), "-B", str(probe)],
-                           env=env, check=True, capture_output=True)
-            subprocess.run(["cmake", "--build", str(probe)], env=env, check=True, capture_output=True)
-            probe_package = directory / "probe.rpk"
-            checked = roundie_package.build(probe / "probe.app.elf", probe_package, "org.roundie.probe", "Probe",
-                                            "1.0.0")
-            self.assertEqual((checked["format"], checked["abi"]), (2, 4))
-            self.assertEqual(probe_package.read_bytes()[:4], b"RPK2")
             executable = directory / "tests"
             defines = []
             sources = []
@@ -74,7 +68,7 @@ class PackageTests(unittest.TestCase):
                             "-lcrypto", "-o", str(executable)], check=True)
             # The harness takes the first three packages; the fourth (ELF larger
             # than one 4 KiB chunk) is for the substituted-VFS cases only.
-            subprocess.run([str(executable), *(packages if vfs else packages[:3]), str(probe_package)],
+            subprocess.run([str(executable), *(packages if vfs else [*packages[:3], packages[4]])],
                            check=True, timeout=60)
 
     def test_production_transaction_registry_and_format(self):
