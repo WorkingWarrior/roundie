@@ -42,6 +42,7 @@
 #include "roundie_trace.h"
 #include "roundie_elf_power.h"
 #include "roundie_elf_motion.h"
+#include "roundie_elf_input.h"
 #include "roundie_motion_sampler.h"
 #include "watchdog_gap.h"
 #include "input_latency.h"
@@ -1767,6 +1768,9 @@ void app_main(void)
     };
     roundie_elf_display4_configure(&display4);
 #endif
+    /* ABI 4 input service (section 12.4): the launcher's application surface
+     * reports the pointer. */
+    roundie_elf_input4_configure(CANVAS_WIDTH, CANVAS_HEIGHT);
     if (!roundie_recovery_active() && !storage_mode) {
         motion4_start(board);
     }

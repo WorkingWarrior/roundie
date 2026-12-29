@@ -204,6 +204,13 @@ python3 tools/hardware_validation/run_rep4_diag.py --port /tmp/roundie.tty --log
   display and audio_out wait the same way), then does the reclaim checks
   after STOP + UNLOAD. The numbers form the performance baseline of
   device-services.md §12.9.
+- `rep4_input` (`examples/rep4_diag_elf/input.c`, docs/device-services.md
+  §12.4): not yet a runner mode. It checks describe, the arguments, one
+  subscription and a second `BUSY`, `latest()` before a gesture, then every
+  pointer event (gesture ids, previous gesture's end, start kept, `latest()`),
+  logs "DIAG input gesture <id> end=UP|CANCEL recognized=<n> x= y=" per
+  gesture and writes `input.txt` 20 s after the start. Touch the screen
+  during those 20 s to exercise gestures.
 - `audio_out`: the audio output service (docs/device-services.md §12.6),
   application `rep4_audio_out` (`examples/rep4_diag_elf/audio_out.c`), run
   `--cycles` times; it plays quiet tones on the speaker. It checks describe

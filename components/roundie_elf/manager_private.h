@@ -67,6 +67,10 @@ extern const rep_display_service_v1_t roundie_elf_display4_table;
  * is suspended (its on_suspend and on_resume hooks). */
 #include "rep/rep4_motion.h"
 extern const rep_motion_service_v1_t roundie_elf_motion4_table;
+/* ABI 4 input service v1 (input4.c). A gesture in progress is cancelled
+ * at suspend. */
+#include "rep/rep4_input.h"
+extern const rep_input_service_v1_t roundie_elf_input4_table;
 /* ABI 4 audio_out service v1 (audio4.c). Its hooks end the instance's
  * session (REP_AUDIO_OUT_END_STOPPED, _SUSPENDED) without waiting. */
 #include "rep/rep4_audio_out.h"

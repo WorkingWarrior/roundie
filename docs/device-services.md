@@ -1300,6 +1300,39 @@ is in the baseline; `F_BUTTONS` reports 0 buttons on both boards (BOOT is the
 system key; 1.85B PWR has no MCU signal; 1.75C PWR on GPIO3 is unused,
 PENDING).
 
+**Implementation, input 1.0 (E6, 2026-12-29; `include/rep/rep4_input.h`,
+`components/roundie_elf/input4.c`, `input4_state.c`).** EXPERIMENTAL until
+the ABI 4 freeze.
+
+- Table `{describe, subscribe(instance, flags, handle), latest}`; one
+  subscription per instance (`REP_ERR_BUSY` for a second), `flags` must be 0.
+  `describe` gives the view size (360 × 360 on both boards), 1 pointer,
+  0 buttons, `long_press_ms` 500 and `swipe_min` 60 logical px.
+- One event kind, `REP_INPUT_EVENT_POINTER`, as a **state record** of the
+  subscription: `correlation` is the gesture id (+1 per gesture), the payload
+  holds the position, the start, phase, recognition, duration and the
+  previous gesture's id and end (`UP`/`CANCEL`). MOVE is coalesced, and the
+  end of a gesture survives coalescing in the next gesture's payload; a
+  gesture that begins and ends between two deliveries shows only as a jump of
+  the id. **Decision taken for 1.0 (to confirm before the freeze):** MOVE is
+  not a stream record as the paragraph above says. Consequence under X1: the
+  stream FIFO (§9.2) still has no user and is removed before the freeze unless
+  another service takes it.
+- `LONG_PRESS` once on a MOVE after 500 ms within 12 px of the start, kept to
+  the end; `SWIPE_*` on UP for at least 60 px along one axis, twice the cross
+  travel, within 800 ms.
+- View: until ABI 4 has a `ui` view, the whole screen while an ABI 4
+  application runs in the foreground (launcher state ACTIVE, not Home). The
+  launcher's application surface feeds the service from the GUI task
+  (`roundie_elf_input4_pointer`, `_cancel`). The system edge strips lie on the
+  top layer above it, so a gesture that starts on an edge never reaches the
+  application; a gesture LVGL takes away (`PRESS_LOST`), the end of the
+  ACTIVE state, suspend and stop end the gesture with `CANCEL`. No event
+  starts while the instance is suspended.
+- Validation: host unit test `tests/test_rep4_units.py` (`input`); the diag
+  application `examples/rep4_diag_elf/input.c` (`rep4_input`, report
+  `input.txt`). Gesture delivery on the board needs touches: PENDING.
+
 ### 12.5 `draw`
 
 `canvas_attach(ui_canvas_widget, format, frames)`, `frame_acquire`,

@@ -24,6 +24,7 @@ UNITS = {
                "components/roundie_board/qmi8658.c", "components/roundie_elf/motion_sampler.c"),
     "audio": ("tests/test_rep4_audio.c", "components/roundie_elf/audio4_state.c"),
     "audio_in": ("tests/test_rep4_audio_in.c", "components/roundie_elf/audio_in4_state.c"),
+    "input": ("tests/test_rep4_input.c", "components/roundie_elf/input4_state.c"),
 }
 
 
@@ -69,6 +70,9 @@ class Rep4UnitTests(unittest.TestCase):
 
     def test_audio_in(self):
         self.run_unit("audio_in")
+
+    def test_input(self):
+        self.run_unit("input")
 
 
 if __name__ == "__main__":

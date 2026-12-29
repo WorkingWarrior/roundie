@@ -107,6 +107,11 @@ esp_err_t roundie_packages_launch(const char *id)
 void roundie_elf_status(roundie_elf_status_t *out) { *out = runtime; }
 void roundie_ui_status(roundie_ui_status_t *out) { *out = ui; }
 bool roundie_elf_busy(void) { return runtime.state != ROUNDIE_ELF_UNLOADED || input_busy; }
+/* ABI 4 input feed of the application surface (render.c). */
+static unsigned input4_pointers;
+static unsigned input4_cancels;
+void roundie_elf_input4_pointer(bool pressed, int32_t x, int32_t y) { (void)pressed; (void)x; (void)y; input4_pointers++; }
+void roundie_elf_input4_cancel(void) { input4_cancels++; }
 esp_err_t roundie_elf_control(uint32_t generation, roundie_elf_control_t operation)
 {
     assert(task == (void *)2 && generation == runtime.instance && operation == ROUNDIE_ELF_UNLOAD);
@@ -312,7 +317,7 @@ int main(int argc, char **argv)
         lv_free(pressure);
         assert(roundie_launcher_refresh() == ESP_OK);
         poll(true, false);
-        assert(nav.foreground && nav.gui_objects == 51);
+        assert(nav.foreground && nav.gui_objects == 52);
         lv_deinit();
         puts("launcher low-memory: safe refusal, boot independent");
         return 0;
@@ -322,7 +327,7 @@ int main(int argc, char **argv)
     poll(true, true);
     assert(scans == 0);
     poll(true, false);
-    assert(nav.state == ROUNDIE_NAV_LIST && nav.count == 0 && nav.gui_objects == 51);
+    assert(nav.state == ROUNDIE_NAV_LIST && nav.count == 0 && nav.gui_objects == 52);
     assert(roundie_launcher_select("org.roundie.hello", nav.revision, 2) != ESP_OK);
     packages.count = 1;
     entry(0, "org.roundie.hello", 1, ROUNDIE_PACKAGE_OK);

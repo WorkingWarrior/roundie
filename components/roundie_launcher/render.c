@@ -7,6 +7,7 @@
 #include "lvgl.h"
 #include "roundie_app_ui.h"
 #include "roundie_watchface.h"
+#include "roundie_elf_input.h"
 
 static roundie_thread_t gui_task;
 static lv_obj_t *screen;
@@ -19,6 +20,7 @@ static lv_obj_t *bottom;    /* bottom-edge swipe zone on the top layer, home onl
 static lv_obj_t *exit_pill; /* swipe feedback, then "Zamykanie..." */
 static lv_obj_t *top;       /* top-edge swipe zone on the top layer, home only */
 static lv_obj_t *quick;     /* quick settings panel on the top layer */
+static lv_obj_t *surface;   /* the running application's view: ABI 4 input */
 static lv_obj_t *quick_battery;
 static lv_obj_t *quick_brightness;
 static const roundie_launcher_quick_t *quick_actions;
@@ -342,6 +344,25 @@ static void edge_swiped(lv_event_t *event)
     }
 }
 
+/* The view of a running application (docs/device-services.md section 12.4).
+ * The edge strips lie on the top layer, so a system gesture never reaches it;
+ * a gesture LVGL takes away (PRESS_LOST) ends with CANCEL. */
+static void surface_touched(lv_event_t *event)
+{
+    lv_event_code_t code = lv_event_get_code(event);
+    lv_indev_t *indev = lv_indev_active();
+    if (code == LV_EVENT_PRESS_LOST) {
+        roundie_elf_input4_cancel();
+        return;
+    }
+    if (indev == NULL || (code != LV_EVENT_PRESSED && code != LV_EVENT_PRESSING && code != LV_EVENT_RELEASED)) {
+        return;
+    }
+    lv_point_t point;
+    lv_indev_get_point(indev, &point);
+    roundie_elf_input4_pointer(code != LV_EVENT_RELEASED, point.x, point.y);
+}
+
 static void refresh_clicked(lv_event_t *event)
 {
     (void)event;
@@ -461,7 +482,8 @@ static bool create(void)
     result_value = label(screen, 250, 55, 150);
     result_detail = label(screen, 270, 45, 205);
     back_button = lv_button_create(screen);
-    if (title == NULL || message == NULL || list == NULL || edge == NULL || bottom == NULL || top == NULL || quick == NULL || exit_pill == NULL || spinner == NULL ||
+    surface = lv_obj_create(screen);
+    if (surface == NULL || title == NULL || message == NULL || list == NULL || edge == NULL || bottom == NULL || top == NULL || quick == NULL || exit_pill == NULL || spinner == NULL ||
         result_value == NULL || result_detail == NULL || back_button == NULL) {
         return false;
     }
@@ -540,6 +562,7 @@ static bool create(void)
     if (exit_text == NULL || back_text == NULL ||
         lv_obj_add_event_cb(list, list_scrolled, LV_EVENT_SCROLL, NULL) == NULL ||
         lv_obj_add_event_cb(back_button, back_clicked, LV_EVENT_CLICKED, NULL) == NULL ||
+        lv_obj_add_event_cb(surface, surface_touched, LV_EVENT_ALL, NULL) == NULL ||
         lv_obj_add_event_cb(edge, edge_swiped, LV_EVENT_ALL, (void *)(uintptr_t)SWIPE_LEFT_EDGE) == NULL ||
         lv_obj_add_event_cb(bottom, edge_swiped, LV_EVENT_ALL, (void *)(uintptr_t)SWIPE_BOTTOM_EDGE) == NULL ||
         lv_obj_add_event_cb(top, edge_swiped, LV_EVENT_ALL, (void *)(uintptr_t)SWIPE_TOP_EDGE) == NULL ||
@@ -552,6 +575,13 @@ static bool create(void)
     lv_label_set_text(back_text, "Wstecz");
     lv_obj_center(back_text);
     lv_obj_add_flag(back_button, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_remove_style_all(surface);
+    lv_obj_set_pos(surface, 0, 0);
+    lv_obj_set_size(surface, ROUNDIE_UI_WIDTH, ROUNDIE_UI_HEIGHT);
+    lv_obj_remove_flag(surface, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(surface, LV_OBJ_FLAG_GESTURE_BUBBLE);
+    lv_obj_add_flag(surface, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(surface, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(result_value, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(result_detail, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(edge, LV_OBJ_FLAG_HIDDEN);
@@ -811,6 +841,13 @@ void roundie_launcher_gui_pump(bool safe)
         } else if ((model.state == ROUNDIE_NAV_LIST && model.home_available) || (model.home_face && idle)) {
             lv_obj_remove_flag(edge, LV_OBJ_FLAG_HIDDEN);
             lv_label_set_text(pill_text, LV_SYMBOL_HOME " Zegarek");
+        }
+        bool viewing = model.state == ROUNDIE_NAV_ACTIVE && model.generation != 0 && !model.home_active;
+        if (!viewing && !lv_obj_has_flag(surface, LV_OBJ_FLAG_HIDDEN)) {
+            roundie_elf_input4_cancel();
+            lv_obj_add_flag(surface, LV_OBJ_FLAG_HIDDEN);
+        } else if (viewing) {
+            lv_obj_remove_flag(surface, LV_OBJ_FLAG_HIDDEN);
         }
         if ((!running || idle) && !face) {
             lv_screen_load(screen);
