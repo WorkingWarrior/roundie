@@ -82,6 +82,17 @@ static int16_t word_at(const uint8_t *raw, uint32_t index)
     return (int16_t)(uint16_t)((uint16_t)raw[2U * index] | ((uint16_t)raw[2U * index + 1U] << 8));
 }
 
+bool qmi8658_gyro_fill(const uint8_t block[QMI8658_BLOCK_BYTES])
+{
+    const uint8_t *raw = block + QMI8658_BLOCK_DATA;
+    for (uint32_t i = 3U; i < 6U; i++) {
+        if (word_at(raw, i) != INT16_MIN) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static int16_t saturate(int32_t value)
 {
     if (value > INT16_MAX) {
@@ -329,6 +340,15 @@ static void log_run(const qmi8658_t *imu, const char *why)
                      why, imu->without_gyro, imu->first_without_gyro_read, imu->first_without_gyro_us,
                      (unsigned)(imu->first_without_gyro_status >> 8), (unsigned)(imu->first_without_gyro_status & 0xFFU));
         }
+        if (imu->gyro_fill > 0) {
+            const uint8_t *b = imu->first_gyro_fill_block;
+            ESP_LOGW(TAG, "QMI8658 run (%s): %" PRIu32 " outputs with gyro 0x8000, first at read %" PRIu32 ", %" PRId64
+                          " us after settling, held %" PRIu32 ", block %02x %02x %02x %02x %02x %02x %02x %02x"
+                          " %02x%02x %02x%02x %02x%02x %02x%02x %02x%02x %02x%02x",
+                     why, imu->gyro_fill, imu->first_gyro_fill_read, imu->first_gyro_fill_us, imu->gyro_held, b[0],
+                     b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[9], b[8], b[11], b[10], b[13], b[12], b[15], b[14],
+                     b[17], b[16], b[19], b[18]);
+        }
     }
 }
 
@@ -498,6 +518,7 @@ esp_err_t qmi8658_start(qmi8658_t *imu, bool gyro, uint32_t period_us)
     imu->gyro_started = !gyro;
     imu->gyro_held = 0;
     imu->without_gyro = 0;
+    imu->gyro_fill = 0;
     return error;
 }
 
@@ -581,6 +602,14 @@ esp_err_t qmi8658_read(qmi8658_t *imu, roundie_motion_reading_t *out)
             imu->first_without_gyro_status = (uint16_t)(((uint16_t)block[0] << 8) | block[1]);
         }
         imu->without_gyro++;
+    }
+    if (out->gyro_valid && qmi8658_gyro_fill(block)) {
+        if (imu->gyro_fill == 0) {
+            imu->first_gyro_fill_read = imu->reads;
+            imu->first_gyro_fill_us = esp_timer_get_time() - imu->settled_us;
+            memcpy(imu->first_gyro_fill_block, block, QMI8658_BLOCK_BYTES);
+        }
+        imu->gyro_fill++;
     }
     return ESP_OK;
 }

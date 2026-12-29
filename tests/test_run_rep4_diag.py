@@ -123,12 +123,12 @@ class MotionCycleLabelTests(unittest.TestCase):
 
     def test_checks_fail_by_default(self):
         self.assertEqual(self.run_cycle(), {"motion[0] checks": "FAIL", "motion[0] reclaim": "PASS",
-                                            "motion[0] gyro start": "INFO"})
+                                            "motion[0] gyro start": "INFO", "motion[0] gyro fill": "INFO"})
 
     def test_checks_are_informative_when_asked(self):
         self.assertEqual(self.run_cycle(label="motion_nack", informative=True),
                          {"motion_nack[0] checks": "INFO", "motion_nack[0] reclaim": "PASS",
-                          "motion_nack[0] gyro start": "INFO"})
+                          "motion_nack[0] gyro start": "INFO", "motion_nack[0] gyro fill": "INFO"})
 
     def test_gyro_start_counts_held_outputs_and_released_locks(self):
         driver_log = ("I (1) qmi8658: QMI8658 start: released a stale lock, STATUSINT 0x03 STATUS0 0x01 stamp 250\n"
@@ -140,6 +140,16 @@ class MotionCycleLabelTests(unittest.TestCase):
         self.run_cycle()
         step = [step for step in self.steps if step["step"] == "motion[0] gyro start"][0]
         self.assertEqual((step["held_outputs"], step["stale_locks_released"], step["passed"]), (0, 0, True))
+
+    def test_gyro_fill_records_the_driver_line(self):
+        line = "first at read 3, 120 us after settling, held 1, block 01 03 00 08 00 00 00 00 0000 0000 1000 8000 8000 8000"
+        driver_log = f"W (4) qmi8658: QMI8658 run (stop): 20 outputs with gyro 0x8000, {line}\n"
+        self.run_cycle(driver_log=driver_log)
+        step = [step for step in self.steps if step["step"] == "motion[0] gyro fill"][0]
+        self.assertEqual((step["fill_outputs"], step["fill_lines"], step["passed"]), (20, [line], False))
+        self.run_cycle()
+        step = [step for step in self.steps if step["step"] == "motion[0] gyro fill"][0]
+        self.assertEqual((step["fill_outputs"], step["fill_lines"], step["passed"]), (0, [], True))
 
 
 if __name__ == "__main__":

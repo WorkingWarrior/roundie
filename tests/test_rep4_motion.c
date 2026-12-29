@@ -163,6 +163,27 @@ static void put(uint8_t block[QMI8658_BLOCK_BYTES], uint32_t index, int16_t valu
     block[QMI8658_BLOCK_DATA + 2U * index + 1U] = (uint8_t)((uint16_t)value >> 8);
 }
 
+static void test_gyro_fill(void)
+{
+    uint8_t raw[QMI8658_BLOCK_BYTES];
+    memset(raw, 0, sizeof(raw));
+    assert(!qmi8658_gyro_fill(raw));
+    put(raw, 3, INT16_MIN);
+    put(raw, 4, INT16_MIN);
+    assert(!qmi8658_gyro_fill(raw));
+    put(raw, 5, INT16_MIN);
+    assert(qmi8658_gyro_fill(raw));
+    /* The accelerometer words do not matter; one other gyro word does. */
+    put(raw, 0, INT16_MIN);
+    put(raw, 2, 4096);
+    assert(qmi8658_gyro_fill(raw));
+    put(raw, 4, INT16_MIN + 1);
+    assert(!qmi8658_gyro_fill(raw));
+    put(raw, 4, INT16_MIN);
+    put(raw, 3, INT16_MAX);
+    assert(!qmi8658_gyro_fill(raw));
+}
+
 static void test_convert(void)
 {
     const qmi8658_axes_t identity = {{0, 1, 2}, {1, 1, 1}};
@@ -465,6 +486,7 @@ int main(void)
     test_demand_pause();
     test_sample();
     test_convert();
+    test_gyro_fill();
     test_rate_code();
     test_settle_and_timestamp();
     test_hold_for_gyro();

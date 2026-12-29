@@ -51,6 +51,11 @@ void qmi8658_convert(const uint8_t block[QMI8658_BLOCK_BYTES], bool gyro, const 
 /* Pure: the block's sample time stamp, the chip's output counter (24 bits,
  * circular, datasheet section 5.6). An unchanged value means no new output. */
 uint32_t qmi8658_timestamp(const uint8_t block[QMI8658_BLOCK_BYTES]);
+/* Pure: all three gyro words are 0x8000. That is the signature of the open
+ * E5b.2 `gyro-rest` failure (-5120 ddps on every axis and sample); whether
+ * the chip or the read path produces it is not established. Used only to
+ * record the raw block: the reading is still published (no masking). */
+bool qmi8658_gyro_fill(const uint8_t block[QMI8658_BLOCK_BYTES]);
 
 #ifdef ESP_PLATFORM
 #include "driver/i2c_master.h"
@@ -89,6 +94,13 @@ typedef struct {
     uint32_t first_without_gyro_read;
     int64_t first_without_gyro_us;
     uint16_t first_without_gyro_status;
+    /* gyro-rest diagnosis: published outputs whose gyro words are all
+     * 0x8000 (qmi8658_gyro_fill), and the first one's read index, time
+     * after settling and whole block. */
+    uint32_t gyro_fill;
+    uint32_t first_gyro_fill_read;
+    int64_t first_gyro_fill_us;
+    uint8_t first_gyro_fill_block[QMI8658_BLOCK_BYTES];
 } qmi8658_t;
 
 /* Board start: probes and resets; the configuration (power-down, sensors

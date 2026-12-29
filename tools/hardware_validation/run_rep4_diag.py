@@ -607,6 +607,11 @@ class Runner:
         released = len(re.findall(r"QMI8658 start: released a stale lock", driver_log))
         self.record(f"{label}[{index}] gyro start", held == 0, informative=True, held_outputs=held,
                     stale_locks_released=released)
+        # gyro-rest diagnosis (docs/progress.md): outputs whose gyro words were
+        # all 0x8000, with the driver's line for the first one. Not gated.
+        fill = re.findall(r"QMI8658 run \(\w+\): (\d+) outputs with gyro 0x8000, (.*)", driver_log)
+        self.record(f"{label}[{index}] gyro fill", not fill, informative=True,
+                    fill_outputs=sum(int(count) for count, _ in fill), fill_lines=[line for _, line in fill])
 
     def bench(self, seconds):
         """Dispatch benchmark (docs/performance-tracing.md): rep4_bench's
