@@ -667,12 +667,33 @@ evidence `trace-archive/e5b2/dispatch-v2/`, local, not in Git): PASS.**
 - Steady per-boot callback P99.9: 16 µs both images (one baseline boot
   24 µs); latency P99.9 120–128 µs baseline, 112–115 µs candidate.
 - **Reported, not gated:** the candidate's single-callback maximum is
-  1481–1651 µs in 7 of 10 boots, the baseline's at most 405 µs. It is
+  1481–1651 µs in 6 of 10 boots (15 of 40 runs; corrected from "7" after
+  a recount of `candidate.json`), the baseline's at most 405 µs. It is
   above the 1000 µs per-event value used for the first callback, and the
-  mean callback is about 2 µs (25 %) longer. Cause not investigated
-  (hypothesis: a rare slow path added between d251cb2 and EABI-F, such as
-  a Flash or cache-miss path in a callback); worth a trace before ABI 4
-  freezes.
+  mean callback is about 2 µs (25 %) longer.
+- **Outlier analysis (2026-12-29).** From the histograms (verified): every
+  run of both images has exactly one callback of 288–400 µs (the bench's
+  `on_start`, whose motion subscription wakes the sampler); the candidate's
+  1.5 ms callback is a second, separate one, at most one per run, and
+  clusters by boot (boots 0 and 9: 4 of 4 runs; boots 1, 6, 7, 8: none).
+  Source difference (verified, `git diff d251cb2 3c3f467`): EABI-F D1 added
+  `motion4_stopped`, a stop hook that notifies the motion sampler at once;
+  before, the sampler noticed the closed subscription at its next period.
+  The sampler runs at priority 4 on the executor's core (executor 2), so
+  its sensor stop preempts the executor's stop path.
+  Device measurement (0.3.220-cbdiag, scratch build of 5296bed with a log
+  line per lifecycle callback and around the stop hooks, not committed;
+  2 boots, 22 start/stop cycles; `trace-archive/e5b2/cbdiag*`): the sensor
+  stop, including its `QMI8658 run (stop)` log line, takes 1181–2368 µs.
+  It ran either inside the stop hooks (`stop hooks` 1.2–2.4 ms, before
+  `on_stop`; 13 cycles) or after `on_stop` (9 cycles); `on_stop` itself
+  took 39–75 µs, `on_start` 295–336 µs. The case where it lands inside
+  `on_stop` was not observed (0 of 22).
+  **Hypothesis (not verified):** the A/B outlier is that third case, the
+  sampler's stop work preempting the app's `on_stop`; its size matches.
+  It is system work charged to an app callback, not a slower dispatch or
+  application path. Not changed: moving the sensor stop or its log out of
+  the executor core's priority-4 task is a design decision.
 
 ## 11. E5b.2: audit of the event-driven architecture
 

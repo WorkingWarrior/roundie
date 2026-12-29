@@ -147,7 +147,7 @@ What this means:
   and 12 × 992).
 - The Kconfig help of `ROUNDIE_HEAP_AUDIT` records the hazard.
 
-## 7. Recovery proposals (none applied; each needs its check first)
+## 7. Recovery proposals (each needs its check first)
 
 Target: post-boot floor at least 64 KiB plus the measured 5.4 KiB transient
 plus a margin. That means recovering about **30 KiB** on `rep`.
@@ -166,6 +166,16 @@ plus a margin. That means recovering about **30 KiB** on `rep`.
    them.
 3. **USB storage import state, about 20 KiB.** Allocate it only when storage
    mode is entered. In that mode the GUI shows only the storage screen.
+   **Applied (5296bed).** The importer state and its status copies are
+   allocated from internal RAM when storage mode starts and never freed;
+   if that fails, the drive is not started and the screen says so.
+   Verified: six firmware variants build with 0 warnings; the 1.85B `rep`
+   map has no import `.bss` left (DIRAM 266,866 → 246,690 B static);
+   host tests 352 pass, 0 fail; free internal heap after boot 77,119 →
+   97,279 B (0.3.218, one boot). Device smoke 2026-12-29, 0.3.218: storage
+   mode entered over RS1, the volume mounted on Linux, a package copied to
+   `Inbox`, eject, `INSTALL` on the status port, result `installed`, return
+   to normal mode VALID with no application faults.
 4. **Worker stacks.** Apply the M9 rule (peak plus 25 % of the size).
    - system_worker 12,288 → 9,316 (about 2.9 KiB).
    - io_worker 12,288 → 10,180 (about 2.1 KiB).
@@ -259,6 +269,26 @@ the serial port is never shared.
 - Pool 64 → 48 KiB internal: +16 KiB, peak margin 14 KB (about 40 %);
   needs another 14 KiB from proposals 2–4.
 
-**Status (2026-12-29).** The PSRAM pool is implemented on branch
-`lvgl-psram-pool` (2ac96d2), not merged into `eabi`. The Flash-write GUI
-test above is **PENDING**: device tests are paused by the user.
+**Result (2026-12-29): FAIL, the pool stays internal.** Run with
+0.3.218-lvmem and 0.3.219-lvpsram (the images named above had been lost
+with the scratch directory; rebuilt from `eabi` 5296bed, the PSRAM one
+with 2ac96d2 applied, same options, heap audit on in both). Method and
+criterion unchanged; the OTA case uploads the other image's binary.
+Evidence: `trace-archive/heap-p1/flash-stall/report.json` (gitignored).
+A first start was stopped after one pass because the runner left the
+finished OTA session in READY, which refused the next upload and the
+package install; the runner now aborts that session after each OTA case
+(`flash-stall-abort1`, not evaluated).
+
+| Case | Internal max / mean (µs) | PSRAM max / mean (µs) | Max ratio | Mean ratio |
+|------|--------------------------|-----------------------|-----------|------------|
+| idle | 73,500 / 64,809 | 73,750 / 67,264 | 1.003 | 1.038 |
+| OTA write | 707,459 / 93,047 | 834,020 / 92,769 | **1.179** | 0.997 |
+| package install | 91,470 / 65,330 | 92,233 / 68,486 | 1.008 | 1.048 |
+
+Checks 1, 3 and 4 hold (all frames, 0 display errors, no panic, watchdog
+or unplanned reset; every upload and install succeeded). Check 2 fails in
+the OTA case. The OTA maxima vary widely between repetitions (internal
+527–707 ms, PSRAM 545–834 ms), so a single frame decides the ratio; under
+the recorded criterion that is still a failure, and the PSRAM pool is not
+merged. Branch `lvgl-psram-pool` keeps the implementation.
