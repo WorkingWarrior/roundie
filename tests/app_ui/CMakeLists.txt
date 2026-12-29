@@ -77,46 +77,12 @@ target_include_directories(ui_tests PRIVATE ../elf_mocks "${ROOT}/components/rou
 target_link_libraries(ui_tests PRIVATE roundie_watchface roundie_fonts lvgl m pthread crypto)
 add_executable(round_tests ../test_app_round.c
     "${ROOT}/components/roundie_app_ui/bridge.c"
-    "${ROOT}/components/roundie_app_ui/render.c"
-    "${ROOT}/components/roundie_elf/validate.c"
-    "${ROOT}/components/roundie_elf/storage4.c"
-    "${ROOT}/components/roundie_elf/power4.c"
-    "${ROOT}/components/roundie_elf/power4_state.c"
-    "${ROOT}/components/roundie_elf/power4_lease.c"
-    "${ROOT}/components/roundie_elf/display4.c"
-    "${ROOT}/components/roundie_elf/display4_state.c"
-    "${ROOT}/components/roundie_elf/random4.c"
-    "${ROOT}/components/roundie_elf/random4_state.c"
-    "${ROOT}/components/roundie_elf/deadline4.c"
-    "${ROOT}/components/roundie_elf/deadline4_state.c"
-    "${ROOT}/components/roundie_elf/motion4.c"
-    "${ROOT}/components/roundie_elf/motion4_state.c"
-    "${ROOT}/components/roundie_elf/input4.c"
-    "${ROOT}/components/roundie_elf/input4_state.c"
-    "${ROOT}/components/roundie_elf/draw4.c"
-    "${ROOT}/components/roundie_elf/draw4_state.c"
-    "${ROOT}/components/roundie_elf/ui4.c"
-    "${ROOT}/components/roundie_elf/ui4_state.c"
-    "${ROOT}/components/roundie_elf/audio4.c"
-    "${ROOT}/components/roundie_elf/audio4_state.c"
-    "${ROOT}/components/roundie_elf/audio_in4.c"
-    "${ROOT}/components/roundie_elf/audio_in4_state.c"
-    "${ROOT}/components/roundie_storage/bounded_io.c"
-    "${ROOT}/examples/round_elf/round.c"
-    "${ROOT}/examples/watch_elf/watch.c"
-    "${ROOT}/examples/stopwatch_elf/stopwatch.c"
-    "${ROOT}/examples/sound_elf/sound.c")
-# Four example applications in one host executable: rename the others' exports.
-set_source_files_properties("${ROOT}/examples/watch_elf/watch.c" PROPERTIES COMPILE_DEFINITIONS
-    "rep_app_entry_v3=watch_app_entry_v3;rep_abi_metadata=watch_abi_metadata")
-set_source_files_properties("${ROOT}/examples/stopwatch_elf/stopwatch.c" PROPERTIES COMPILE_DEFINITIONS
-    "rep_app_entry_v3=stopwatch_app_entry_v3;rep_abi_metadata=stopwatch_abi_metadata")
-set_source_files_properties("${ROOT}/examples/sound_elf/sound.c" PROPERTIES COMPILE_DEFINITIONS
-    "rep_app_entry_v3=sound_app_entry_v3;rep_abi_metadata=sound_abi_metadata")
+    "${ROOT}/components/roundie_app_ui/render.c")
 target_compile_options(round_tests PRIVATE -Wall -Wextra -Werror)
-target_include_directories(round_tests PRIVATE ../elf_mocks "${ROOT}/components/roundie_storage/include" "${ROOT}/components/roundie_platform/include" "${ROOT}/components/roundie_platform/idf" "${ROOT}/include"
-    "${ROOT}/components/roundie_fonts/include" "${ROOT}/components/roundie_app_ui/include" "${ROOT}/components/roundie_elf/include"
-    "${ROOT}/components/roundie_audio/include")
+target_include_directories(round_tests PRIVATE ../elf_mocks "${ROOT}/include"
+    "${ROOT}/components/roundie_platform/include" "${ROOT}/components/roundie_platform/idf"
+    "${ROOT}/components/roundie_fonts/include" "${ROOT}/components/roundie_app_ui/include"
+    "${ROOT}/components/roundie_elf/include")
 target_link_libraries(round_tests PRIVATE roundie_fonts lvgl m pthread)
 add_executable(launcher_tests ../test_launcher.c
     "${ROOT}/main/gui_diagnostics.c"

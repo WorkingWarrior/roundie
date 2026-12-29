@@ -28,7 +28,7 @@ class AppUiTests(unittest.TestCase):
             subprocess.run(["cmake", "--build", str(build / "host"), "-j", "8"],
                            check=True, capture_output=True)
             subprocess.run([str(build / "host/ui_tests"), *examples[:3]], check=True, timeout=20)
-            subprocess.run([str(build / "host/round_tests"), examples[3]], check=True, timeout=20)
+            subprocess.run([str(build / "host/round_tests")], check=True, timeout=20)
             subprocess.run([str(build / "host/launcher_tests")], check=True, timeout=20)
             subprocess.run([str(build / "host/launcher_tests"), "low-memory"], check=True, timeout=20)
             subprocess.run([str(build / "host/launcher_tests"), "face-boot"], check=True, timeout=20)

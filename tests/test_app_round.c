@@ -1,20 +1,47 @@
-/* Round UI: production manager, bridge, real LVGL 9.5 and the round example's
- * C callbacks on host. Loader/IDF and time are mocked. This does NOT execute
- * Xtensa instructions. */
-#define ROUNDIE_UI_INTEGRATION 1
-#define main elf_regression_main
-#include "test_elf.c"
-#undef main
+/* Round UI: the widget bridge, its renderer and real LVGL 9.5 on the host.
+ * The application path to these widgets is covered by test_rep4_ui.c and
+ * test_app_ui.c. */
+#include <assert.h>
+#include <inttypes.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "esp_heap_caps.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "lvgl.h"
+#include "rep/rep_app_v3.h"
+#include "roundie_app_ui.h"
 #include "roundie_fonts.h"
 #include "../components/roundie_app_ui/ui_private.h"
 
+static TaskHandle_t current_task;
+static int64_t mock_clock;
 static lv_obj_t *home;
 static uint16_t pixels[360 * 20];
-extern char __executable_start;
-extern char etext;
-extern char __data_start;
-extern char _end;
+
+TaskHandle_t xTaskGetCurrentTaskHandle(void)
+{
+    return current_task;
+}
+
+void *heap_caps_malloc(size_t size, uint32_t caps)
+{
+    (void)caps;
+    return malloc(size);
+}
+
+void heap_caps_free(void *memory)
+{
+    free(memory);
+}
+
+int64_t esp_timer_get_time(void)
+{
+    return mock_clock;
+}
 
 void vTaskDelay(TickType_t ticks)
 {
@@ -24,38 +51,6 @@ void vTaskDelay(TickType_t ticks)
     roundie_ui_gui_pump();
     current_task = saved;
     lv_tick_inc(ticks);
-}
-
-/* The watch and stopwatch examples are compiled with renamed exports
- * (tests/app_ui/CMakeLists.txt). */
-const rep_descriptor_v3_t *watch_app_entry_v3(const rep_api_v3_t *table);
-const rep_descriptor_v3_t *stopwatch_app_entry_v3(const rep_api_v3_t *table);
-const rep_descriptor_v3_t *sound_app_entry_v3(const rep_api_v3_t *table);
-static bool use_watch;
-static bool use_stopwatch;
-static bool use_sound;
-
-static const rep_descriptor_v3_t *test_entry(const rep_api_v3_t *table)
-{
-    if (use_stopwatch) {
-        return stopwatch_app_entry_v3(table);
-    }
-    if (use_sound) {
-        return sound_app_entry_v3(table);
-    }
-    return use_watch ? watch_app_entry_v3(table) : rep_app_entry_v3(table);
-}
-
-void mock_ui_relocate(esp_elf_t *elf)
-{
-    elf->sec[ELF_SEC_TEXT] = (esp_elf_sec_t){(uintptr_t)&__executable_start,
-        (uintptr_t)&etext - (uintptr_t)&__executable_start, 0};
-    elf->sec[ELF_SEC_DATA] = (esp_elf_sec_t){(uintptr_t)&__data_start,
-        (uintptr_t)&_end - (uintptr_t)&__data_start, 0};
-    elf->sec[ELF_SEC_RODATA] = (esp_elf_sec_t){(uintptr_t)&etext,
-        (uintptr_t)&__data_start - (uintptr_t)&etext, 0};
-    const rep_descriptor_v3_t *(*entry3)(const rep_api_v3_t *) = test_entry;
-    memcpy(&elf->entry, &entry3, sizeof(entry3));
 }
 
 static void flush(lv_display_t *display, const lv_area_t *area, uint8_t *data)
@@ -397,119 +392,6 @@ static void bridge_tests(void)
     puts("Round bridge + real LVGL: validation, geometry, shadow, stale values, dialog, injection, cleanup PASS");
 }
 
-static void drain(void)
-{
-    for (unsigned i = 0; i < 16 && mailbox.count != 0; i++) {
-        roundie_elf_step(esp_timer_get_time());
-    }
-    pump();
-}
-
-static void preview(const char *name);
-
-static void round_runtime_tests(void)
-{
-    roundie_elf_set_allowed(true);
-    assert(roundie_elf_prepare());
-    assert(roundie_elf_execute(fixture, fixture_size));
-    assert(status.state == ROUNDIE_ELF_RUNNING && status.abi_version == 3 && round_ui);
-    uint32_t generation = status.instance;
-    roundie_ui_status_t ui = ui_status();
-    assert(ui.widgets == 7 && ui.applied == 7 && ui.rejected == 2 && ui.foreground);
-    preview("round");
-    lv_obj_t *root = lv_screen_active();
-    lv_obj_t *color = lv_obj_get_child(root, 0);
-    lv_obj_t *level = lv_obj_get_child(root, 1);
-    lv_obj_t *roller = lv_obj_get_child(root, 2);
-    lv_obj_t *arc = lv_obj_get_child(root, 3);
-    lv_obj_t *edge = lv_obj_get_child(root, 4);
-    lv_obj_t *dialog = lv_obj_get_child(root, 5);
-    assert(lv_obj_has_flag(dialog, LV_OBJ_FLAG_HIDDEN));
-
-    /* A drag's successive values coalesce into one queued event. */
-    unsigned coalesced = mailbox.coalesced;
-    touch_value(roller, 2);
-    touch_value(arc, 10);
-    touch_value(arc, 20);
-    touch_value(arc, 30);
-    assert(mailbox.coalesced == coalesced + 2 && mailbox.count == 2);
-    drain();
-    assert(strcmp(lv_label_get_text(color), "Blue") == 0);
-    assert(strcmp(lv_label_get_text(level), "Level: 30") == 0);
-
-    /* A value superseded by an applied request is rejected at delivery. */
-    unsigned rejected = mailbox.rejected;
-    touch_value(arc, 55);
-    rep_ui_update_t update = {1, sizeof(update), 0, REP_UI_VALUE, 45, ""};
-    int32_t committed;
-    int32_t requested;
-    uint32_t pending;
-    uint32_t arc_handle = 0;
-    for (uint32_t handle = 1; handle <= 1000; handle++) { /* boot-unique handles */
-        if (roundie_ui_shadow(generation, handle, &committed, &requested, &pending) && committed == 55) {
-            arc_handle = handle;
-        }
-    }
-    assert(arc_handle != 0);
-    update.widget = arc_handle;
-    assert(roundie_ui_update(generation, &update) == 0);
-    pump();
-    drain();
-    assert(mailbox.rejected == rejected + 1);
-    assert(lv_arc_get_value(arc) == 45);
-
-    /* Edge button opens the dialog; Reset requests 40 and reads the shadow. */
-    click(edge);
-    drain();
-    assert(!lv_obj_has_flag(dialog, LV_OBJ_FLAG_HIDDEN));
-    click(lv_obj_get_child(dialog, 1));
-    assert(lv_obj_has_flag(dialog, LV_OBJ_FLAG_HIDDEN));
-    drain();
-    assert(lv_arc_get_value(arc) == 40 && strcmp(lv_label_get_text(level), "Level: 40") == 0);
-    assert(roundie_ui_shadow(generation, arc_handle, &committed, &requested, &pending));
-    assert(committed == 40 && requested == 40 && pending == 0);
-
-    /* Timer reconciles the label with the committed shadow value. */
-    unsigned timers = status.timers_delivered;
-    mock_clock += 1100000;
-    roundie_elf_step(esp_timer_get_time()); /* posts the due timer */
-    drain();
-    assert(status.timers_delivered > timers && status.state == ROUNDIE_ELF_RUNNING);
-    assert(strcmp(lv_label_get_text(level), "Level: 40") == 0);
-
-    /* The capability gates version-2 requests and shadow reads. */
-    /* Static: the runtime accepts only loaded data or SDK memory, not stacks. */
-    static rep_ui_widget_v2_t extra;
-    static rep_ui_result_v2_t result;
-    extra = round_widget(REP_UI_LIST, ui_status().view, "A");
-    extra.base.x = 120;
-    extra.base.y = 150;
-    extra.base.width = 120;
-    extra.base.height = 60;
-    result = (rep_ui_result_v2_t){{2, sizeof(result), 0, 0, 0, 0, 0, 0}, arc_handle, 0, 0, 0};
-    callback_active = true; /* as from inside a native callback */
-    round_ui = false;
-    assert(app_ui_create(generation, &extra.base) == 0);
-    assert(app_ui_result(generation, &result.base) == -1);
-    round_ui = true;
-    assert(app_ui_create(generation, &extra.base) != 0); /* eighth widget, gate open */
-    assert(app_ui_result(generation, &result.base) == 0);
-    assert(result.base.version == 2 && result.committed == 40 && result.pending == 0);
-    result.widget = UINT32_MAX;
-    assert(app_ui_result(generation, &result.base) == -1);
-    result.base = (rep_ui_result_t){1, sizeof(rep_ui_result_t), 0, 0, 0, 0, 0, 0};
-    assert(app_ui_result(generation, &result.base) == 0 && result.base.version == 1);
-    callback_active = false;
-
-    control_step(ROUNDIE_ELF_UNLOAD);
-    roundie_elf_status_t final_status;
-    roundie_elf_status(&final_status);
-    assert(status.state == ROUNDIE_ELF_UNLOADED && final_status.resources_outstanding == 0);
-    assert(ui_status().outstanding == 0 && ui_status().widgets == 0 && live_bytes == 0);
-    assert(lv_screen_active() == home);
-    puts("Round example + production runtime: coalescing, stale rejection, dialog, shadow, capability gate PASS (host C callbacks, mocked loader)");
-}
-
 static lv_obj_t *child(lv_obj_t *parent, unsigned index)
 {
     return lv_obj_get_child(parent, (int32_t)index);
@@ -598,6 +480,30 @@ static void clock_widget_tests(void)
     assert(lv_color_to_u32(lv_obj_get_style_text_color(text, LV_PART_MAIN)) == 0xff1aff80);
     assert(lv_color_to_u32(lv_obj_get_style_line_color(minute, LV_PART_MAIN)) == 0xff1aff80);
 
+    /* Regression, device 0.3.48: after about 9.7 hours the watch's UI charge
+     * crept past 16 KiB (about 28 B per minute) and an update failed. Updates
+     * must not drift the charge; 14 hours of minutes with rendering between. */
+    uint32_t charged = ui_status().lvgl_bytes;
+    uint32_t pool_free = 0;
+    for (unsigned passed = 0; passed < 14U * 60U; passed++) {
+        char time[8];
+        snprintf(time, sizeof(time), "%02u:%02u", passed / 60U % 12U, passed % 60U);
+        assert(set_value(generation, hands, REP_UI_VALUE, passed * 60U % REP_UI_CLOCK_HANDS_PERIOD,
+                         NULL) == 0);
+        assert(set_value(generation, label, REP_UI_TEXT, 0, time) == 0);
+        pump();
+        TaskHandle_t saved = current_task;
+        current_task = (void *)2;
+        lv_refr_now(NULL);
+        current_task = saved;
+        if (passed == 59U) {
+            pool_free = ui_status().pool_free; /* after the first hour's minutes */
+        }
+    }
+    assert(ui_status().failed == 0 && ui_status().error == 0);
+    assert(ui_status().lvgl_bytes == charged);
+    assert(ui_status().pool_free >= pool_free); /* no real growth over the next 13 hours */
+
     /* The dial passes touches through. */
     lv_point_t centre = {180, 120};
     lv_obj_t *found = lv_indev_search_obj(root, &centre);
@@ -607,454 +513,6 @@ static void clock_widget_tests(void)
     assert(roundie_ui_retire(generation));
     assert(ui_status().outstanding == 0 && ui_status().realized_objects == 0);
     puts("Clock hands, styled labels and colors + real LVGL: validation, needles, shadow, pass-through PASS");
-}
-
-static roundie_elf_clock_t test_clock;
-static bool test_clock_valid;
-static unsigned test_clock_reads;
-
-static bool clock_source_mock(roundie_elf_clock_t *out)
-{
-    test_clock_reads++;
-    if (!test_clock_valid) {
-        return false;
-    }
-    *out = test_clock;
-    out->monotonic_us = esp_timer_get_time();
-    return true;
-}
-
-static void step_after(int64_t microseconds)
-{
-    mock_clock += microseconds;
-    roundie_elf_step(esp_timer_get_time());
-    drain();
-}
-
-static void watch_runtime_tests(void)
-{
-    use_watch = true;
-    roundie_elf_set_clock_source(clock_source_mock);
-    test_clock_valid = false;
-    test_clock = (roundie_elf_clock_t){0, 20760, (12U * 3600U + 34U * 60U + 56U) * 1000U, 1};
-    roundie_elf_set_allowed(true);
-    assert(roundie_elf_prepare());
-    assert(roundie_elf_execute(fixture, fixture_size));
-    assert(status.state == ROUNDIE_ELF_RUNNING && clock_app && round_ui);
-    uint32_t generation = status.instance;
-    roundie_ui_status_t ui = ui_status();
-    assert(ui.widgets == 4 && ui.failed == 0 && ui.foreground);
-    lv_obj_t *root = lv_screen_active();
-    lv_obj_t *dial = child(root, 0);
-    lv_obj_t *date = child(root, 1);
-    lv_obj_t *time_text = child(root, 2);
-    assert(lv_obj_get_child_count(root) == 3); /* no buttons on the face */
-    assert(strcmp(lv_label_get_text(time_text), "--:--") == 0);
-    assert(strcmp(lv_label_get_text(date), "Ustaw czas") == 0);
-
-    /* No valid wall time: no clock event, the face waits. */
-    step_after(1100000);
-    assert(strcmp(lv_label_get_text(time_text), "--:--") == 0);
-    unsigned reads = test_clock_reads;
-    roundie_elf_step(esp_timer_get_time());
-    assert(test_clock_reads == reads); /* sampled at most once per second */
-
-    test_clock_valid = true;
-    step_after(1100000);
-    assert(strcmp(lv_label_get_text(time_text), "12:34") == 0);
-    assert(strcmp(lv_label_get_text(date), "WT 3 LIS") == 0);
-    uint32_t hands = 0;
-    int32_t committed = 0;
-    int32_t requested;
-    uint32_t pending;
-    for (uint32_t handle = 1; handle <= 2000 && hands == 0; handle++) {
-        if (roundie_ui_shadow(generation, handle, &committed, &requested, &pending) &&
-            committed >= 2096 && committed <= 2098) {
-            hands = handle;
-        }
-    }
-    assert(hands != 0); /* 12:34:56 is 2096 s into the 12-hour dial */
-
-    /* The timer advances the hands between minute events. */
-    step_after(2100000);
-    assert(roundie_ui_shadow(generation, hands, &committed, &requested, &pending));
-    assert(committed >= 2098 && committed <= 2101);
-
-    /* A zone change (new revision) is posted at the next check, not a minute later. */
-    test_clock.ms_of_day += 3600000U;
-    test_clock.revision++;
-    step_after(1100000);
-    assert(strcmp(lv_label_get_text(time_text), "13:35") == 0 ||
-           strcmp(lv_label_get_text(time_text), "13:34") == 0);
-
-    /* Queued clock samples coalesce into the newest one. */
-    unsigned count = mailbox.count;
-    assert(post_with_origin(generation, REP3_EVENT_CLOCK, 20761, 0, false, esp_timer_get_time()) == ESP_OK);
-    assert(post_with_origin(generation, REP3_EVENT_CLOCK, 20761, 1000, false, esp_timer_get_time()) == ESP_OK);
-    assert(mailbox.count == count + 1);
-    drain();
-    assert(strcmp(lv_label_get_text(date), "ŚR 4 LIS") == 0);
-    assert(strcmp(lv_label_get_text(time_text), "00:00") == 0);
-
-    /* A long press anywhere on the dial, including over the labels, cycles the
-     * theme through COLOR updates. A short tap does nothing. */
-    lv_point_t over_time = {180, 230};
-    lv_point_t over_date = {180, 118};
-    lv_obj_update_layout(root);
-    assert(lv_indev_search_obj(root, &over_time) == dial);
-    assert(lv_indev_search_obj(root, &over_date) == dial);
-    click(dial);
-    drain();
-    assert(lv_color_to_u32(lv_obj_get_style_bg_color(root, LV_PART_MAIN)) == 0xff021a0c);
-    send_input(dial, LV_EVENT_LONG_PRESSED);
-    drain();
-    assert(lv_color_to_u32(lv_obj_get_style_bg_color(root, LV_PART_MAIN)) == 0xff0b1220);
-    /* RP1 injection of the dial is a long press. */
-    assert(roundie_ui_inject_value(generation, hands, 0));
-    pump();
-    drain();
-    assert(lv_color_to_u32(lv_obj_get_style_bg_color(root, LV_PART_MAIN)) == 0xff000000);
-    assert(ui_status().failed == 0 && ui_status().error == 0);
-
-    /* Regression, device 0.3.48: after about 9.7 hours the watch's UI charge
-     * crept past 16 KiB (about 28 B per minute) and an update failed. Updates
-     * must not drift the charge; 14 hours of minutes with rendering between. */
-    uint32_t charged = ui_status().lvgl_bytes;
-    uint32_t pool_free = 0;
-    for (unsigned minute = 0; minute < 14U * 60U; minute++) {
-        test_clock.ms_of_day = (test_clock.ms_of_day + 60000U) % 86400000U;
-        test_clock.revision++;
-        step_after(1100000);
-        TaskHandle_t saved = current_task;
-        current_task = (void *)2;
-        lv_refr_now(NULL);
-        current_task = saved;
-        if (minute == 59U) {
-            pool_free = ui_status().pool_free; /* after the first hour's minutes */
-        }
-    }
-    printf("Watch over 14 h of minutes: UI charge %" PRIu32 " -> %" PRIu32 " B, LVGL pool free after 1 h %" PRIu32 ", after 14 h %" PRIu32 " B\n",
-           charged, ui_status().lvgl_bytes, pool_free, ui_status().pool_free);
-    assert(ui_status().failed == 0 && ui_status().error == 0 && status.state == ROUNDIE_ELF_RUNNING);
-    assert(ui_status().lvgl_bytes == charged);
-    assert(ui_status().pool_free >= pool_free); /* no real growth over the next 13 hours */
-
-    control_step(ROUNDIE_ELF_UNLOAD);
-    assert(status.state == ROUNDIE_ELF_UNLOADED && ui_status().outstanding == 0);
-    assert(lv_screen_active() == home && live_bytes == 0);
-    /* Launched without storage: rep_storage_v1 was NULL, nothing to save. */
-    uint8_t saved[REP_STORAGE_CAPACITY];
-    size_t saved_length;
-    assert(!roundie_elf_storage_take(saved, &saved_length));
-
-    /* With storage: the stored theme (blue) is applied at start; a long press
-     * stores the next one, kept in RAM until the worker takes it after unload. */
-    assert(roundie_elf_storage_set("\x01\x01", 2));
-    assert(roundie_elf_prepare());
-    assert(roundie_elf_execute(fixture, fixture_size));
-    assert(status.state == ROUNDIE_ELF_RUNNING);
-    generation = status.instance;
-    root = lv_screen_active();
-    dial = child(root, 0);
-    pump();
-    assert(lv_color_to_u32(lv_obj_get_style_bg_color(root, LV_PART_MAIN)) == 0xff0b1220);
-    assert(rep_storage_v1(REP_STORAGE_V1) == NULL); /* outside a callback */
-    assert(!roundie_elf_storage_set("", 0) && !roundie_elf_storage_take(saved, &saved_length));
-    send_input(dial, LV_EVENT_LONG_PRESSED);
-    drain();
-    assert(lv_color_to_u32(lv_obj_get_style_bg_color(root, LV_PART_MAIN)) == 0xff000000);
-    /* Argument checks, as from inside a native callback. */
-    static uint8_t app_buffer[REP_STORAGE_CAPACITY + 1];
-    uint8_t stack_buffer[4];
-    callback_active = true;
-    const rep_storage_v1_t *store = rep_storage_v1(REP_STORAGE_V1);
-    assert(store != NULL && store->capacity == REP_STORAGE_CAPACITY && rep_storage_v1(2) == NULL);
-    assert(store->read(generation, app_buffer, 1) == -1);             /* below the stored length */
-    assert(store->read(generation, stack_buffer, sizeof(stack_buffer)) == -1); /* not app memory */
-    assert(store->read(generation + 1, app_buffer, sizeof(app_buffer)) == -1);
-    assert(store->read(generation, app_buffer, sizeof(app_buffer)) == 2 &&
-           app_buffer[0] == 1 && app_buffer[1] == 2);
-    assert(store->write(generation, app_buffer, REP_STORAGE_CAPACITY + 1) == -1);
-    assert(store->write(generation, stack_buffer, 1) == -1);
-    callback_active = false;
-    control_step(ROUNDIE_ELF_UNLOAD);
-    assert(status.state == ROUNDIE_ELF_UNLOADED && !storage.available);
-    assert(!roundie_elf_storage_set("\x01\x00", 2)); /* the written blob is not taken yet */
-    assert(roundie_elf_storage_take(saved, &saved_length) && saved_length == 2 &&
-           saved[0] == 1 && saved[1] == 2);
-    assert(!roundie_elf_storage_take(saved, &saved_length));
-    /* A failed submission withdraws the blob from later instances. */
-    assert(roundie_elf_storage_set("\x01\x00", 2));
-    roundie_elf_storage_clear();
-    assert(!storage.available);
-    roundie_elf_set_clock_source(NULL);
-    use_watch = false;
-    puts("Watch example + production runtime: clock events, extrapolation, zone change, coalescing, themes, stored theme PASS (host C callbacks, mocked loader)");
-}
-
-/* With ROUNDIE_UI_PREVIEW=<dir>, writes the active screen as <dir>/<name>.ppm,
- * masked to the round panel: a host preview of what the device shows. */
-static void preview(const char *name)
-{
-    const char *directory = getenv("ROUNDIE_UI_PREVIEW");
-    if (directory == NULL) {
-        return;
-    }
-    /* Outside the 64 KiB LVGL pool, which cannot hold a full frame. */
-    LV_DRAW_BUF_DEFINE_STATIC(snapshot, 360, 360, LV_COLOR_FORMAT_RGB888);
-    LV_DRAW_BUF_INIT_STATIC(snapshot);
-    lv_draw_buf_t *frame = &snapshot;
-    assert(lv_snapshot_take_to_draw_buf(lv_screen_active(), LV_COLOR_FORMAT_RGB888, frame) == LV_RESULT_OK);
-    char path[512];
-    snprintf(path, sizeof(path), "%s/%s.ppm", directory, name);
-    FILE *file = fopen(path, "wb");
-    assert(file != NULL);
-    fprintf(file, "P6\n360 360\n255\n");
-    for (int32_t y = 0; y < 360; y++) {
-        const uint8_t *row = frame->data + y * frame->header.stride;
-        for (int32_t x = 0; x < 360; x++) {
-            int32_t dx = 2 * x + 1 - 360;
-            int32_t dy = 2 * y + 1 - 360;
-            bool inside = dx * dx + dy * dy <= 360 * 360;
-            uint8_t pixel[3] = {0, 0, 0};
-            if (inside) {
-                pixel[0] = row[3 * x + 2]; /* LVGL RGB888 is B, G, R */
-                pixel[1] = row[3 * x + 1];
-                pixel[2] = row[3 * x];
-            }
-            assert(fwrite(pixel, 1, 3, file) == 3);
-        }
-    }
-    assert(fclose(file) == 0);
-}
-
-static const char *button_text(lv_obj_t *button)
-{
-    return lv_label_get_text(lv_obj_get_child(button, 0));
-}
-
-static bool starts_with(const char *text, const char *prefix)
-{
-    return strncmp(text, prefix, strlen(prefix)) == 0;
-}
-
-static void stopwatch_runtime_tests(void)
-{
-    use_stopwatch = true;
-    roundie_elf_set_allowed(true);
-    assert(roundie_elf_prepare());
-    assert(roundie_elf_execute(fixture, fixture_size));
-    assert(status.state == ROUNDIE_ELF_RUNNING && round_ui);
-    uint32_t generation = status.instance;
-    roundie_ui_status_t ui = ui_status();
-    assert(ui.widgets == 5 && ui.failed == 0 && ui.foreground);
-    lv_obj_t *root = lv_screen_active();
-    lv_obj_t *dial = child(root, 0);
-    lv_obj_t *time_text = child(root, 1);
-    lv_obj_t *laps_text = child(root, 2);
-    lv_obj_t *lap = child(root, 3);
-    assert(lv_obj_get_child_count(root) == 4); /* no edge button */
-    assert(strcmp(lv_label_get_text(time_text), "00:00.0") == 0);
-    assert(strcmp(lv_label_get_text(laps_text), "Dotknij, aby uruchomić") == 0);
-    assert(strcmp(button_text(lap), "Okrążenie") == 0);
-    assert(lv_obj_has_state(lap, LV_STATE_DISABLED) && status.timer_handle == 0);
-    /* Taps anywhere on the face reach the dial, except on the lap button. */
-    lv_obj_update_layout(root);
-    lv_point_t over_time = {180, 166};
-    lv_point_t over_laps = {180, 250};
-    lv_point_t on_button = {180, 96};
-    assert(lv_indev_search_obj(root, &over_time) == dial);
-    assert(lv_indev_search_obj(root, &over_laps) == dial);
-    assert(lv_indev_search_obj(root, &on_button) == lap);
-    preview("stopwatch-zero");
-
-    /* A long press does nothing; a tap starts: the 100 ms timer runs. */
-    send_input(dial, LV_EVENT_LONG_PRESSED);
-    drain();
-    assert(status.timer_handle == 0);
-    click(dial);
-    drain();
-    assert(status.timer_handle != 0 && !lv_obj_has_state(lap, LV_STATE_DISABLED));
-    assert(strcmp(lv_label_get_text(laps_text), "") == 0);
-    step_after(1250000);
-    assert(starts_with(lv_label_get_text(time_text), "00:01."));
-    lv_obj_t *ring = lv_obj_get_child(dial, 0);
-    assert(lv_obj_check_type(ring, &lv_arc_class) && lv_arc_get_value(ring) == 1);
-    assert(!lv_obj_has_flag(ring, LV_OBJ_FLAG_CLICKABLE)); /* taps go to the dial */
-
-    /* Laps, newest first; five shown. */
-    click(lap);
-    drain();
-    assert(starts_with(lv_label_get_text(laps_text), "1.  00:01."));
-    step_after(2100000);
-    click(lap);
-    drain();
-    const char *laps = lv_label_get_text(laps_text);
-    assert(starts_with(laps, "2.  00:02.") && strstr(laps, "\n1.  00:01.") != NULL);
-    for (unsigned i = 0; i < 4; i++) {
-        step_after(300000);
-        click(lap);
-        drain();
-    }
-    laps = lv_label_get_text(laps_text);
-    assert(starts_with(laps, "6.  00:00.") && strstr(laps, "\n2.  00:02.") != NULL &&
-           strstr(laps, "1.  ") == NULL);
-    preview("stopwatch-running");
-
-    /* A tap stops: the timer is cancelled, time holds and turns amber, the
-     * button resets. */
-    click(dial);
-    drain();
-    assert(strcmp(button_text(lap), "Zeruj") == 0 && status.timer_handle == 0);
-    assert(lv_color_to_u32(lv_obj_get_style_text_color(time_text, LV_PART_MAIN)) == 0xffff9f0a);
-    char held[16];
-    snprintf(held, sizeof(held), "%s", lv_label_get_text(time_text));
-    assert(starts_with(held, "00:04."));
-    step_after(2000000);
-    assert(strcmp(lv_label_get_text(time_text), held) == 0);
-    preview("stopwatch-stopped");
-    click(lap);
-    drain();
-    assert(strcmp(lv_label_get_text(time_text), "00:00.0") == 0);
-    assert(strcmp(lv_label_get_text(laps_text), "Dotknij, aby uruchomić") == 0);
-    assert(lv_obj_has_state(lap, LV_STATE_DISABLED) && strcmp(button_text(lap), "Okrążenie") == 0);
-    assert(lv_color_to_u32(lv_obj_get_style_text_color(time_text, LV_PART_MAIN)) == 0xffffffff);
-
-    /* Backpressure (E0 A6 worst_stack): stop and reset handled before the GUI
-     * pumps once queue 13 updates into the 12-entry UI queue. The refused
-     * update is not an error: the app keeps running and the next tick redraws
-     * the whole state, then the retry timer stops. */
-    click(dial);
-    drain();
-    step_after(1250000);
-    click(lap);
-    drain();
-    uint32_t refused = ui_status().rejected_full;
-    click(dial);
-    click(lap);
-    drain();
-    assert(ui_status().rejected_full == refused + 1);
-    assert(status.state == ROUNDIE_ELF_RUNNING && ui_status().error == 0);
-    assert(status.timer_handle != 0); /* the redraw tick */
-    step_after(100000); /* one 100 ms tick */
-    assert(status.timer_handle == 0);
-    assert(strcmp(lv_label_get_text(time_text), "00:00.0") == 0);
-    assert(strcmp(lv_label_get_text(laps_text), "Dotknij, aby uruchomić") == 0);
-    assert(lv_obj_has_state(lap, LV_STATE_DISABLED) && strcmp(button_text(lap), "Okrążenie") == 0);
-    assert(lv_color_to_u32(lv_obj_get_style_text_color(time_text, LV_PART_MAIN)) == 0xffffffff);
-    assert(lv_arc_get_value(ring) == 0);
-
-    /* Past an hour: "H:MM:SS.d"; the dial's value is the elapsed seconds. An
-     * RP1 injection on the dial is a tap: it stops the stopwatch. */
-    click(dial);
-    drain();
-    step_after(INT64_C(3601000000));
-    assert(starts_with(lv_label_get_text(time_text), "1:00:0"));
-    uint32_t handle = 0;
-    int32_t committed = 0;
-    int32_t requested;
-    uint32_t pending;
-    for (uint32_t candidate = 1; candidate <= 3000 && handle == 0; candidate++) {
-        if (roundie_ui_shadow(generation, candidate, &committed, &requested, &pending) && committed >= 3600) {
-            handle = candidate;
-        }
-    }
-    assert(handle != 0 && committed >= 3600 && committed <= 3610);
-    assert(roundie_ui_inject_value(generation, handle, 0));
-    pump();
-    drain();
-    assert(status.timer_handle == 0 && strcmp(button_text(lap), "Zeruj") == 0);
-    assert(ui_status().failed == 0 && ui_status().error == 0);
-
-    control_step(ROUNDIE_ELF_UNLOAD);
-    assert(status.state == ROUNDIE_ELF_UNLOADED && ui_status().outstanding == 0);
-    assert(lv_screen_active() == home && live_bytes == 0);
-    use_stopwatch = false;
-    puts("Stopwatch example + production runtime: tap start/stop, laps, reset, hour format, dial PASS (host C callbacks, mocked loader)");
-}
-
-/* Sound example on rep_audio_v1: the timer feeds the stream until the tune is
- * written, then it closes with drain; the button stops it; stop and unload
- * release the stream; the table checks owner, handle and pointers. */
-static void sound_runtime_tests(void)
-{
-    /* 16 notes of 300 ms and 2 of 600 ms, each followed by 20 ms of silence, 16 kHz mono. */
-    const uint32_t tune_bytes = (16U * 300U * 16U + 2U * 600U * 16U + 18U * 320U) * 2U;
-    use_sound = true;
-    mock_audio.ready = true;
-    roundie_elf_set_allowed(true);
-    assert(roundie_elf_prepare());
-    assert(roundie_elf_execute(fixture, fixture_size));
-    assert(status.state == ROUNDIE_ELF_RUNNING && round_ui);
-    uint32_t generation = status.instance;
-    lv_obj_t *root = lv_screen_active();
-    lv_obj_t *title = child(root, 0);
-    lv_obj_t *play = child(root, 1);
-    assert(strcmp(lv_label_get_text(title), "Dźwięk") == 0 && strcmp(button_text(play), "Graj") == 0);
-    assert(!lv_obj_has_state(play, LV_STATE_DISABLED) && mock_audio.handle == 0);
-
-    /* Play to the end: the press fills the ring, each tick refills what was played. */
-    uint32_t releases = mock_audio.releases;
-    click(play);
-    drain();
-    assert(mock_audio.handle != 0 && mock_audio.owner == generation && mock_audio.rate == 16000 &&
-           mock_audio.channels == 1 && mock_audio.buffered == ROUNDIE_AUDIO_RING_BYTES);
-    assert(strcmp(button_text(play), "Stop") == 0 && status.timer_handle != 0);
-    for (unsigned tick = 0; tick < 40 && mock_audio.handle != 0; tick++) {
-        mock_audio.buffered = 0;
-        step_after(50000);
-    }
-    assert(mock_audio.handle == 0 && mock_audio.drained == 1 && mock_audio.total == tune_bytes);
-    assert(mock_audio.peak > 15000 && mock_audio.peak <= 16000);
-    assert(status.timer_handle == 0 && strcmp(button_text(play), "Graj") == 0);
-
-    /* The button stops at once (no drain). */
-    click(play);
-    drain();
-    assert(mock_audio.handle != 0);
-    click(play);
-    drain();
-    assert(mock_audio.handle == 0 && mock_audio.drained == 1 && mock_audio.closes == 2);
-    assert(status.timer_handle == 0 && strcmp(button_text(play), "Graj") == 0);
-
-    /* Table checks, as from inside a native callback, with a stream open. */
-    click(play);
-    drain();
-    uint32_t stream = mock_audio.handle;
-    static int16_t app_samples[4];
-    int16_t stack_samples[4] = {0};
-    callback_active = true;
-    const rep_audio_v1_t *sound = rep_audio_v1(REP_AUDIO_V1);
-    assert(sound != NULL && rep_audio_v1(2) == NULL && sound->buffer_bytes == ROUNDIE_AUDIO_RING_BYTES);
-    assert(sound->open(generation, 16000, 1, 100) == 0);              /* one stream per app */
-    assert(sound->writable(generation + 1, stream) == -1);             /* not the owner */
-    assert(sound->writable(generation, stream + 1) == -1);             /* stale handle */
-    assert(sound->write(generation, stream, stack_samples, sizeof(stack_samples)) == -1); /* stack */
-    assert(sound->write(generation, stream, NULL, 2) == -1);
-    assert(sound->write(generation, stream, app_samples, 0) == 0);
-    assert(sound->close(generation + 1, stream, 0) == -1);
-    callback_active = false;
-    assert(rep_audio_v1(REP_AUDIO_V1) == NULL); /* outside a callback */
-
-    /* Unload while playing: the system releases the stream after stop. */
-    control_step(ROUNDIE_ELF_UNLOAD);
-    assert(status.state == ROUNDIE_ELF_UNLOADED && ui_status().outstanding == 0);
-    assert(mock_audio.handle == 0 && mock_audio.releases == releases + 1);
-    assert(lv_screen_active() == home && live_bytes == 0);
-
-    /* No working audio: the table is NULL and the button disabled. */
-    mock_audio.ready = false;
-    assert(roundie_elf_prepare());
-    assert(roundie_elf_execute(fixture, fixture_size));
-    root = lv_screen_active();
-    title = child(root, 0);
-    play = child(root, 1);
-    assert(strcmp(lv_label_get_text(title), "Brak dźwięku") == 0 && lv_obj_has_state(play, LV_STATE_DISABLED));
-    control_step(ROUNDIE_ELF_UNLOAD);
-    assert(status.state == ROUNDIE_ELF_UNLOADED && live_bytes == 0);
-    mock_audio.ready = true;
-    use_sound = false;
-    puts("Sound example + rep_audio_v1: feed to drained end, stop, ownership and pointer checks, release at unload, no audio PASS (host C callbacks, mocked audio)");
 }
 
 /* Every generated font has the Polish letters, ASCII and an LVGL symbol. */
@@ -1078,9 +536,8 @@ static void font_tests(void)
     }
 }
 
-int main(int argc, char **argv)
+int main(void)
 {
-    assert(argc == 2);
     lv_init();
     lv_display_t *display = lv_display_create(360, 360);
     lv_display_set_flush_cb(display, flush);
@@ -1092,16 +549,6 @@ int main(int argc, char **argv)
     font_tests();
     bridge_tests();
     clock_widget_tests();
-    FILE *file = fopen(argv[1], "rb");
-    assert(file != NULL);
-    fixture_size = fread(fixture, 1, sizeof(fixture), file);
-    assert(fclose(file) == 0);
-    roundie_elf_bind_executor((void *)1);
-    mode = 0;
-    round_runtime_tests();
-    watch_runtime_tests();
-    stopwatch_runtime_tests();
-    sound_runtime_tests();
     lv_deinit();
     return 0;
 }
