@@ -314,6 +314,18 @@ static bool save_png(const char *path)
 
 /* ---- Touch: emulated panel coordinates to the canvas -------------------- */
 
+/* The wall time of the ABI 4 time service (as main.c's deadline_wall). */
+static bool desktop_wall(uint32_t *days, uint32_t *ms_of_day, int64_t *utc_seconds)
+{
+    roundie_elf_clock_t clock;
+    if (!roundie_local_time_sample(&clock, utc_seconds)) {
+        return false;
+    }
+    *days = clock.days;
+    *ms_of_day = clock.ms_of_day;
+    return true;
+}
+
 /* roundie_board_touch_read() of the virtual touch controller: the emulated
  * panel, or the lab's fault (vhw.h). Spurious points may lie off the panel,
  * as a controller's corrupted report may. */
@@ -1815,7 +1827,7 @@ static int run_core(SDL_Window *window, vk_present_t *present)
     roundie_elf_draw4_configure(ROUNDIE_UI_WIDTH, ROUNDIE_UI_HEIGHT);
     roundie_elf_random4_configure(desktop_random);
     static roundie_deadline_table_t deadline_table; /* not kept across runs */
-    static const roundie_elf_deadline_port_t deadline_port = {roundie_time_us, NULL, NULL, NULL, NULL};
+    static const roundie_elf_deadline_port_t deadline_port = {roundie_time_us, NULL, desktop_wall, NULL, NULL};
     roundie_elf_deadline4_configure(&deadline_port, &deadline_table);
     roundie_elf_power4_configure(REP_POWER_F_LEASE_KEEP_SCREEN_ON | REP_POWER_F_LEASE_BRIGHTNESS);
     roundie_power_gui_bind(gui.board, &brightness_percent, roundie_time_us());
