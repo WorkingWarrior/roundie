@@ -13,6 +13,7 @@ __pycache__/
 /examples/round_elf/build*/
 /examples/watch_elf/build*/
 /examples/stopwatch_elf/build*/
+/examples/sound_elf/build*/
 /examples/usb_mtp_probe/build*/
 /examples/usb_mtp_probe/managed_components/
 /examples/usb_mtp_probe/sdkconfig*

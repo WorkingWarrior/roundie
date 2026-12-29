@@ -42,7 +42,7 @@ from roundie_time import DeviceError, TransportError  # noqa: E402
 PACKAGE_ID = "org.roundie.eabiprobe"
 TIMEOUT_S = 3.0  # ROUNDIE_SAFE_TEARDOWN_TIMEOUT_US
 STALL_MS = 8000
-ELF = m8.ROOT / "examples/stopwatch4_elf/build/stopwatch.app.elf"
+ELF = m8.ROOT / "examples/stopwatch_elf/build/stopwatch.app.elf"
 
 
 def probe(device, operation="STATUS"):

@@ -39,7 +39,7 @@ BURN_MS = 6000
 CASES = (("idle", None), ("core1_p1", (1, 1)), ("both_p1", (2, 1)), ("core0_p2", (0, 2)), ("core1_p2", (1, 2)),
          ("both_p2", (2, 2)))
 PACKAGE_ID = "org.roundie.p1prio"
-ELF = m8.ROOT / "examples/stopwatch4_elf/build/stopwatch.app.elf"
+ELF = m8.ROOT / "examples/stopwatch_elf/build/stopwatch.app.elf"
 
 
 def rs1(device, operation, timeout=4.0):

@@ -58,9 +58,9 @@ FAULT_CC = ("--cc", "cc -Wno-infinite-recursion -fno-optimize-sibling-calls")
 ENTRY = "rep_app_entry_v4"
 NATIVE_APPS = (
     ("coin", "coin_elf/coin.c", ENTRY, "org.roundie.coin", "Moneta", ()),
-    ("watch", "watch4_elf/watch.c", ENTRY, "org.roundie.watch", "Zegarek", ()),
-    ("stopwatch", "stopwatch4_elf/stopwatch.c", ENTRY, "org.roundie.stopwatch", "Stoper", ()),
-    ("sound", "sound4_elf/sound.c", ENTRY, "org.roundie.sound", "Dźwięk", ()),
+    ("watch", "watch_elf/watch.c", ENTRY, "org.roundie.watch", "Zegarek", ()),
+    ("stopwatch", "stopwatch_elf/stopwatch.c", ENTRY, "org.roundie.stopwatch", "Stoper", ()),
+    ("sound", "sound_elf/sound.c", ENTRY, "org.roundie.sound", "Dźwięk", ()),
     ("rep4-diag", "rep4_diag_elf/diag.c", ENTRY, "org.roundie.rep4diag", "ABI4 Diagnostics", ()),
     ("hang", FAULT_SOURCE, ENTRY, "org.roundie.hang", "Hang", ("-DFAULT_KIND=1",)),
     # Faults the desktop attributes (docs/native-apps.md, N7): load, store, call, stack.

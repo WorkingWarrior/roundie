@@ -17,8 +17,8 @@ from roundie_time import DeviceError
 from xtensa_toolchain import TOOLCHAIN
 
 # (directory, source) of the ABI 4 examples.
-EXAMPLES = (("coin_elf", "coin"), ("timer_elf", "timer"), ("watch4_elf", "watch"),
-            ("stopwatch4_elf", "stopwatch"), ("sound4_elf", "sound"), ("rep4_diag_elf", "diag"))
+EXAMPLES = (("coin_elf", "coin"), ("timer_elf", "timer"), ("watch_elf", "watch"),
+            ("stopwatch_elf", "stopwatch"), ("sound_elf", "sound"), ("rep4_diag_elf", "diag"))
 ENTRY = "rep_app_entry_v4"
 
 # Each source is a valid ABI 4 application plus one forbidden construct.
