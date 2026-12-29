@@ -9,7 +9,15 @@
 #include "roundie_watchface.h"
 #include "roundie_elf_input.h"
 #include "roundie_elf_draw.h"
+#include <stdatomic.h>
 #include <stdlib.h>
+#ifdef ESP_PLATFORM
+#include "esp_async_memcpy.h"
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#endif
 
 static roundie_thread_t gui_task;
 static lv_obj_t *screen;
@@ -369,8 +377,144 @@ static void surface_touched(lv_event_t *event)
 
 #define VIEW_STRIDE (ROUNDIE_UI_WIDTH * 2)
 
+static bool (*_Atomic view_wake_from_isr)(void); /* roundie_launcher_set_gui_wake_from_isr() */
+
+void roundie_launcher_set_gui_wake_from_isr(bool (*wake)(void))
+{
+    atomic_store(&view_wake_from_isr, wake);
+}
+
+#ifdef ESP_PLATFORM
+/* ABI 4 draw: a submitted band of whole rows is copied into the view by GDMA
+ * (PSRAM to PSRAM), so the GUI task does not run the copy itself. The frame
+ * stays the system's (hold and no FRAME_DONE) until the copy completes; the
+ * GUI then invalidates the rectangle and reports it. LVGL may redraw the view
+ * while the copy runs: that refresh can show part of the new frame, and the
+ * invalidation after it shows the whole. Other rectangles use memcpy. */
+#define VIEW_ALIGNMENT 64U  /* view buffer: a multiple of the GDMA burst and cache line */
+#define VIEW_DMA_BURST 16U  /* a row (720 B) is a multiple: PSRAM RX needs aligned bursts */
+#define VIEW_DMA_WAIT_TICKS 100U
+static const char *VIEW_TAG = "launcher";
+static async_memcpy_handle_t view_copier;
+static bool view_copier_failed;
+static bool view_copying;           /* GUI: a GDMA copy of view_frame was started */
+static atomic_bool view_copied;     /* GDMA interrupt: that copy completed */
+static roundie_elf_draw_frame_t view_frame;
+static int64_t view_copy_started;
+/* GUI time spent presenting frames (copy or GDMA start), logged per view. */
+static uint32_t view_presents;
+static uint32_t view_dma_presents;
+static uint32_t view_block_max_us;
+static uint64_t view_block_sum_us;
+static int view_checked; /* first GDMA copy of a view compared with its source: 0 not yet, 1 equal, -1 differs */
+
+static void view_block(int64_t started)
+{
+    uint32_t spent = elapsed_us(roundie_time_us(), started);
+    view_presents++;
+    view_block_sum_us += spent;
+    if (spent > view_block_max_us) {
+        view_block_max_us = spent;
+    }
+}
+
+static bool view_copy_complete(async_memcpy_handle_t copier, async_memcpy_event_t *event, void *context)
+{
+    (void)copier;
+    (void)event;
+    (void)context;
+    atomic_store(&view_copied, true);
+    bool (*wake)(void) = atomic_load(&view_wake_from_isr);
+    return wake != NULL && wake();
+}
+
+static bool view_copy_start(const roundie_elf_draw_frame_t *frame, int64_t started)
+{
+    if (frame->x != 0 || frame->width != ROUNDIE_UI_WIDTH || frame->stride != VIEW_STRIDE ||
+        atomic_load(&view_wake_from_isr) == NULL) {
+        return false;
+    }
+    size_t offset = (size_t)frame->y * VIEW_STRIDE;
+    size_t length = (size_t)frame->height * VIEW_STRIDE;
+    const uint8_t *source = frame->pixels + offset;
+    if (((uintptr_t)source % VIEW_DMA_BURST) != 0 || (length % VIEW_DMA_BURST) != 0) {
+        return false;
+    }
+    if (view_copier == NULL && !view_copier_failed) {
+        async_memcpy_config_t config = ASYNC_MEMCPY_DEFAULT_CONFIG();
+        config.backlog = 1;
+        config.dma_burst_size = VIEW_DMA_BURST;
+        esp_err_t error = esp_async_memcpy_install_gdma_ahb(&config, &view_copier);
+        if (error != ESP_OK) {
+            view_copier = NULL;
+            view_copier_failed = true;
+            ESP_LOGE(VIEW_TAG, "view copy GDMA install: %s; memcpy instead", esp_err_to_name(error));
+        }
+    }
+    if (view_copier == NULL) {
+        return false;
+    }
+    view_frame = *frame;
+    view_copy_started = started;
+    atomic_store(&view_copied, false);
+    view_copying = true;
+    esp_err_t error = esp_async_memcpy(view_copier, view_pixels + offset, (void *)source, length, view_copy_complete,
+                                       NULL);
+    if (error != ESP_OK) {
+        view_copying = false;
+        ESP_LOGE(VIEW_TAG, "view copy GDMA start: %s; memcpy instead", esp_err_to_name(error));
+        return false;
+    }
+    return true;
+}
+
+/* GUI: after view_copied; the view still exists. */
+static void view_copy_finish(void)
+{
+    view_copying = false;
+    if (view_checked == 0 && view_pixels != NULL && atomic_load(&view_copied)) {
+        /* Once per view: the copy as the CPU reads it (cache coherence check). */
+        size_t offset = (size_t)view_frame.y * VIEW_STRIDE;
+        size_t length = (size_t)view_frame.height * VIEW_STRIDE;
+        view_checked = memcmp(view_pixels + offset, view_frame.pixels + offset, length) == 0 ? 1 : -1;
+        if (view_checked < 0) {
+            ESP_LOGE(VIEW_TAG, "view copy GDMA: the view differs from the frame");
+        }
+    }
+    if (view != NULL) {
+        lv_area_t area = {view_frame.x, view_frame.y, view_frame.x + view_frame.width - 1,
+                          view_frame.y + view_frame.height - 1};
+        lv_obj_invalidate_area(view, &area);
+    }
+    roundie_elf_draw4_done(&view_frame, elapsed_us(roundie_time_us(), view_copy_started));
+}
+#endif
+
 static void view_delete(void)
 {
+#ifdef ESP_PLATFORM
+    if (view_copying) {
+        /* GDMA writes view_pixels and reads the frame: neither goes before it ends. */
+        for (uint32_t waited = 0; waited < VIEW_DMA_WAIT_TICKS && !atomic_load(&view_copied); waited++) {
+            vTaskDelay(1);
+        }
+        if (!atomic_load(&view_copied)) {
+            ESP_LOGE(VIEW_TAG, "view copy GDMA did not complete; view buffer kept");
+            view_pixels = NULL; /* never freed under the DMA */
+        }
+        view_copy_finish();
+    }
+    if (view_presents != 0) {
+        ESP_LOGI(VIEW_TAG, "view presents=%" PRIu32 " gdma=%" PRIu32 " checked=%d gui_us_avg=%" PRIu32
+                 " gui_us_max=%" PRIu32, view_presents, view_dma_presents, view_checked,
+                 (uint32_t)(view_block_sum_us / view_presents), view_block_max_us);
+    }
+    view_checked = 0;
+    view_presents = 0;
+    view_dma_presents = 0;
+    view_block_max_us = 0;
+    view_block_sum_us = 0;
+#endif
     if (view != NULL) {
         lv_obj_delete(view);
         view = NULL;
@@ -383,6 +527,14 @@ static void view_delete(void)
  * the rest, so a partial submit updates only its rectangle. */
 static void view_present(void)
 {
+#ifdef ESP_PLATFORM
+    if (view_copying) {
+        if (!atomic_load(&view_copied)) {
+            return;
+        }
+        view_copy_finish();
+    }
+#endif
     roundie_elf_draw_frame_t frame;
     if (!roundie_elf_draw4_take(&frame)) {
         return;
@@ -396,7 +548,12 @@ static void view_present(void)
         return;
     }
     if (view == NULL) {
+#ifdef ESP_PLATFORM
+        view_pixels = heap_caps_aligned_calloc(VIEW_ALIGNMENT, ROUNDIE_UI_HEIGHT, VIEW_STRIDE,
+                                               MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+#else
         view_pixels = calloc(ROUNDIE_UI_HEIGHT, VIEW_STRIDE);
+#endif
         view = view_pixels != NULL ? lv_canvas_create(surface) : NULL;
         if (view == NULL) {
             view_delete();
@@ -407,6 +564,13 @@ static void view_present(void)
         }
     }
     if (view != NULL && frame.x + frame.width <= ROUNDIE_UI_WIDTH && frame.y + frame.height <= ROUNDIE_UI_HEIGHT) {
+#ifdef ESP_PLATFORM
+        if (view_copy_start(&frame, started)) {
+            view_dma_presents++;
+            view_block(started);
+            return;
+        }
+#endif
         for (uint32_t row = 0; row < frame.height; row++) {
             uint32_t y = (uint32_t)frame.y + row;
             memcpy(view_pixels + y * VIEW_STRIDE + (uint32_t)frame.x * 2U,
@@ -414,6 +578,9 @@ static void view_present(void)
         }
         lv_area_t area = {frame.x, frame.y, frame.x + frame.width - 1, frame.y + frame.height - 1};
         lv_obj_invalidate_area(view, &area);
+#ifdef ESP_PLATFORM
+        view_block(started);
+#endif
     }
     roundie_elf_draw4_done(&frame, elapsed_us(roundie_time_us(), started));
 }

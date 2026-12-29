@@ -127,6 +127,20 @@ static void gui_wake(void)
     }
 }
 
+#if CONFIG_ROUNDIE_APP_RUNTIME
+/* Interrupt context, nothing else recorded: the launcher's frame copy
+ * completion. Returns whether a task was woken (the caller yields). */
+static bool gui_wake_isr(void)
+{
+    SemaphoreHandle_t semaphore = gui_wake_semaphore;
+    BaseType_t woken = pdFALSE;
+    if (semaphore != NULL) {
+        (void)xSemaphoreGiveFromISR(semaphore, &woken);
+    }
+    return woken == pdTRUE;
+}
+#endif
+
 /* Interrupt context: the board's touch and BOOT interrupts (E5b.1). */
 static void gui_wake_from_isr(void)
 {
@@ -1961,6 +1975,7 @@ void app_main(void)
     roundie_ui_set_transition_wait(transition_block, transition_done);
 #if CONFIG_ROUNDIE_APP_RUNTIME
     roundie_launcher_set_gui_wake(gui_wake);
+    roundie_launcher_set_gui_wake_from_isr(gui_wake_isr);
     roundie_watchface_set_gui_wake(gui_wake);
     roundie_elf_power4_set_gui_wake(gui_wake);
     roundie_elf_draw4_set_gui_wake(gui_wake);

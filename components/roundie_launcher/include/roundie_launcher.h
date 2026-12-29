@@ -109,6 +109,10 @@ void roundie_launcher_set_wake(void (*wake)(void));
 /* Called once, at start: `wake` runs (from the worker, no lock held) after
  * roundie_launcher_poll() changed the status the GUI shows (E5b). */
 void roundie_launcher_set_gui_wake(void (*wake)(void));
+/* Called once, at start: `wake` runs in an interrupt (the GDMA completion of
+ * an ABI 4 draw frame copy) and returns whether it woke a task. Without it
+ * the GUI copies frames itself. */
+void roundie_launcher_set_gui_wake_from_isr(bool (*wake)(void));
 /* Quick settings, opened by a swipe down from the top edge of the home
  * application (docs/quick-settings.md). The actions run on the GUI task and
  * must not block. battery returns false without a valid charge reading;

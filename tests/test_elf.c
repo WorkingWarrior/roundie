@@ -354,6 +354,12 @@ void *heap_caps_malloc(size_t bytes, unsigned caps)
     allocations_live++;
     return (char *)allocation + sizeof(max_align_t);
 }
+/* Same accounting; the host does not check the alignment. */
+void *heap_caps_aligned_alloc(size_t alignment, size_t bytes, unsigned caps)
+{
+    (void)alignment;
+    return heap_caps_malloc(bytes, caps);
+}
 void heap_caps_free(void *pointer)
 {
     if (pointer != NULL) {

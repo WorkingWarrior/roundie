@@ -1477,6 +1477,30 @@ EXPERIMENTAL until the ABI 4 freeze.
   (PENDING), and presenting straight from the frame or copying only the dirty
   rectangle is the first candidate if it fails the gate. Not checked: the
   picture itself (no camera), the 1.75C, PSRAM bandwidth with XIP.
+- **GDMA copy (2026-12-29, 0.3.235-gdma).** The launcher copies a submitted
+  band of whole rows (`x` 0, full width, the view's stride) into the view by
+  GDMA (`esp_async_memcpy`, AHB, 16 B bursts, PSRAM to PSRAM); other
+  rectangles, and any GDMA error, use `memcpy` in the GUI task as before. The
+  GUI task starts the copy and goes on; the completion interrupt wakes it, and
+  it then invalidates the rectangle and posts `FRAME_DONE`. The frame stays
+  the system's (instance hold, no `FRAME_DONE`) until the copy ends, so the
+  contract and frame ownership are unchanged; leaving the view waits for a
+  running copy (bounded, 1 s; the buffer is kept, never freed, if the copy
+  does not end). Frames and the view buffer are allocated 64 B aligned. LVGL
+  may redraw the view while a copy runs; that refresh can mix two frames
+  until the invalidation that follows. Not chosen: presenting straight from
+  the frame, which would change the contract (frames keep their content and
+  the view keeps what lies outside the rectangle). Measured on the 1.85B with
+  the same `rep4_draw` smoke (`trace-archive/e6/gdma/`): before (0.3.232, CPU
+  copy) the GUI spent 19.9 ms per frame (max 23.1) copying, 33.9 fps,
+  application render 15.0 ms; after, the GUI spends 0.5 ms per frame (max
+  8.8, the first copy with the driver installation; launcher log line
+  `view presents=… gui_us_avg=… gui_us_max=…`), 40.1 fps, application render
+  12.3 ms, the copy itself 20.8 ms (`copy_us`, now the GDMA time; PSRAM
+  bandwidth bound), submit to present 23.2 ms. The first copy of each view is
+  compared with its source by the CPU (`checked=1`: equal). Internal heap
+  2.3 KB lower after the first copy (the GDMA driver stays installed).
+  Not checked: the picture on the panel, navigation during drawing, the 1.75C.
 - **Measured, resources (1.85B, 0.3.226-res, one 12 s `rep4_sprite` smoke,
   2026-12-29; `trace-archive/e6/sprite/`):** 618 checks pass, 0 fail.
   Package 80 520 B with 4 resources (73 432 B section: I4 360 × 360

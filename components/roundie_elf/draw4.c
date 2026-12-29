@@ -261,7 +261,8 @@ static bool frames_allocate(uint32_t instance, uint32_t bytes, uint32_t count)
         if (held[i] != NULL) {
             continue;
         }
-        added[i] = heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        /* 64: GDMA bursts and cache lines (the launcher copies whole rows by GDMA). */
+        added[i] = heap_caps_aligned_alloc(64, bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         if (added[i] == NULL) {
             for (uint32_t j = 0; j < i; j++) {
                 heap_caps_free(added[j]);
