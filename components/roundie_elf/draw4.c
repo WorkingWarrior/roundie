@@ -17,6 +17,7 @@
 #include "roundie_elf_draw.h"
 
 #define CANVAS_TOPIC 1U
+#define UI_VIEW_TOPIC 1U /* ui4.c VIEW_TOPIC */
 
 static roundie_lock_t draw_lock = ROUNDIE_LOCK_INITIALIZER;
 static rep4_draw_t draw;
@@ -274,6 +275,9 @@ static int32_t draw_attach(uint32_t instance, uint32_t widget, uint32_t format, 
     roundie_unlock(&draw_lock);
     if (result != REP_OK) {
         return result;
+    }
+    if (roundie_elf_sub_count(REP_SVC_UI, UI_VIEW_TOPIC) != 0) {
+        return REP_ERR_BUSY; /* a ui view covers the view until ui has a CANVAS widget */
     }
     if (!frames_allocate(instance, bytes)) {
         return REP_ERR_NO_MEMORY;

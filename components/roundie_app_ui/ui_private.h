@@ -1,5 +1,7 @@
 #pragma once
 #include "roundie_app_ui.h"
+/* roundie_ui_command_t.operation of a queued SHOW (roundie_ui_show_queued). */
+#define ROUNDIE_UI_COMMAND_SHOW UINT32_C(0x100)
 typedef struct {
     uint32_t generation;
     uint32_t handle;

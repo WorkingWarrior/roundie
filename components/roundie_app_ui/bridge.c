@@ -44,6 +44,9 @@ static uint32_t requested;
 static uint32_t completed;
 static bool transition_result;
 static bool closed;
+/* A HIDE transition ran: a queued SHOW command (roundie_ui_show_queued) does
+ * not show the view; the SHOW transition clears it. */
+static bool show_suppressed;
 static int64_t last_pump_us; /* start of the GUI task's latest pump; diagnostics */
 
 static void maximum(uint32_t *value, uint32_t sample)
@@ -319,6 +322,7 @@ bool roundie_ui_open(uint32_t generation, roundie_ui_event_sink_t sink)
         status.admitting = true;
         event_sink = sink;
         closed = false;
+        show_suppressed = false;
         requested = 0;
         completed = 0;
         transition = 0;
@@ -558,6 +562,40 @@ bool roundie_ui_transition(uint32_t generation, roundie_ui_transition_t operatio
             roundie_sleep_ms(10); /* no signal registered: poll */
         }
     }
+}
+
+bool roundie_ui_show_queued(uint32_t generation)
+{
+    roundie_lock(&lock);
+    roundie_ui_reject_t refusal = admission_refusal(generation);
+    bool valid = refusal == ROUNDIE_UI_REJECT_NONE && status.view != 0;
+    if (valid) {
+        roundie_ui_command_t command = {
+            .generation = generation, .handle = status.view, .operation = ROUNDIE_UI_COMMAND_SHOW,
+        };
+        valid = enqueue(&command);
+        refusal = ROUNDIE_UI_REJECT_FULL;
+    }
+    if (!valid) {
+        reject(refusal == ROUNDIE_UI_REJECT_NONE ? ROUNDIE_UI_REJECT_REQUEST : refusal);
+    }
+    roundie_unlock(&lock);
+    wake_gui();
+    return valid;
+}
+
+bool roundie_ui_release_unused(uint32_t generation)
+{
+    roundie_lock(&lock);
+    bool valid = generation != 0 && generation == status.generation && status.widgets == 0 &&
+        status.view == 0 && count == 0 && completed == requested;
+    if (valid) {
+        status.generation = 0;
+        status.admitting = false;
+        event_sink = NULL;
+    }
+    roundie_unlock(&lock);
+    return valid;
 }
 
 bool roundie_ui_retire(uint32_t generation)
@@ -816,6 +854,7 @@ void roundie_ui_gui_pump(void)
                 head = 0;
             }
             bool healthy = status.error == 0 && status.view != 0;
+            show_suppressed = control == ROUNDIE_UI_HIDE;
             roundie_unlock(&lock);
             int64_t started = roundie_time_us();
             bool success = true;
@@ -867,9 +906,16 @@ void roundie_ui_gui_pump(void)
         head = (head + 1) % ROUNDIE_UI_QUEUE_CAPACITY;
         count--;
         bool valid = command.generation == status.generation && !closed && status.error == 0;
+        bool show = command.operation == ROUNDIE_UI_COMMAND_SHOW;
+        bool suppressed = show_suppressed;
         roundie_unlock(&lock);
         int64_t started = roundie_time_us();
-        bool success = valid && roundie_ui_render(&command);
+        bool success = false;
+        if (valid && show) {
+            success = suppressed || roundie_ui_render_show(true);
+        } else if (valid) {
+            success = roundie_ui_render(&command);
+        }
         uint32_t elapsed = (uint32_t)(roundie_time_us() - started);
         uint32_t bytes = roundie_ui_render_bytes();
         uint32_t pool_before;
@@ -882,6 +928,9 @@ void roundie_ui_gui_pump(void)
         status.pool_free = pool_free;
         status.realized_objects = objects;
         status.released++;
+        if (success && show && !suppressed) {
+            status.foreground = true;
+        }
         if (success) {
             status.applied++;
             int index = find(command.handle);

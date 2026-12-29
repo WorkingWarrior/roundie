@@ -226,6 +226,13 @@ python3 tools/hardware_validation/run_rep4_diag.py --port /tmp/roundie.tty --log
   directly). It loads four resources and a missing index, checks the
   refusals (`REP_ERR_IO`, `REP_ERR_INVALID`, `REP_ERR_STALE`), draws a scene
   only with `resource_draw`, and writes `sprite.txt` 12 s after the start.
+- `rep4_ui` (`examples/rep4_diag_elf/ui.c`, docs/device-services.md §12.2):
+  not yet a runner mode. It opens a view, creates seven widgets, checks the
+  refusals (a second view, a `draw` canvas while the view is open, the widget
+  limit, malformed specs and properties, closed handles), then logs
+  `DIAG ui ready gen=G button=B list=L slider=S edge=E`. The smoke injects
+  `UI PRESS` and `UI VALUE` for those ids (`tools/roundie_ui.py`, one
+  injection at a time; not touch) and reads `ui.txt` 10 s after the start.
 - `audio_out`: the audio output service (docs/device-services.md §12.6),
   application `rep4_audio_out` (`examples/rep4_diag_elf/audio_out.c`), run
   `--cycles` times; it plays quiet tones on the speaker. It checks describe

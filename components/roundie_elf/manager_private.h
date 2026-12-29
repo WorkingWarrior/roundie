@@ -71,6 +71,9 @@ extern const rep_motion_service_v1_t roundie_elf_motion4_table;
  * at suspend. */
 #include "rep/rep4_input.h"
 extern const rep_input_service_v1_t roundie_elf_input4_table;
+/* ABI 4 ui service v1 (ui4.c). The view hides at suspend and goes at stop. */
+#include "rep/rep4_ui.h"
+extern const rep_ui_service_v1_t roundie_elf_ui4_table;
 /* ABI 4 draw service v1 (draw4.c). Frames are freed in its ended hook. */
 #include "rep/rep4_draw.h"
 extern const rep_draw_service_v1_t roundie_elf_draw4_table;

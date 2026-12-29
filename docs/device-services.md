@@ -1217,6 +1217,46 @@ is acceptance, not existence, REP §12.4). `ui_update` coalesces per widget and
 property (recorded decision, roadmap P2); non-coalescible requests return
 `REP_ERR_BUSY` when the command queue is full.
 
+**Implementation, ui 1.0 widgets (ABI 4 ui, 2026-12-29;
+`include/rep/rep4_ui.h`, `components/roundie_elf/ui4.c`, `ui4_state.c`).**
+EXPERIMENTAL until the ABI 4 freeze; the contract choices below are
+recorded here for confirmation, not frozen.
+
+- Features `WIDGETS | ROUND`. The service reuses the ABI 3 widget bridge
+  (`components/roundie_app_ui`): the instance is the bridge generation, the
+  GUI task realises the widgets, and ABI 4 adds no second widget tree.
+- `view_open(instance, 0, &view)`: one view per application; the view is a
+  subscription handle and the input events arrive on it. A second view is
+  `REP_ERR_BUSY`. The view is shown when its creation command is applied.
+  `handle_close(view)` removes the view and its widgets without blocking the
+  callback; the bridge finishes at the next `ui` call or at stop.
+- The view and a `draw` canvas exclude each other (`REP_ERR_BUSY` either way)
+  until `ui` has the `CANVAS` widget (not implemented).
+- `create(instance, view, &spec, &widget)` with `rep_ui_spec_t`
+  (LABEL, BUTTON, LIST, ARC_SLIDER, EDGE_BUTTON, DIALOG, CLOCK_HANDS); at most
+  `REP_UI_VIEW_WIDGETS` (7) widgets, then `REP_ERR_LIMIT`. Widget ids are the
+  bridge's (32-bit, never reused while the firmware runs), not core handles;
+  there is no per-widget destroy in 1.0.
+- `set` (VISIBLE, ENABLED, VALUE, COLOR; widget 0 is the view, COLOR only),
+  `set_text` (UTF-8, at most 95 bytes), `widget_state` (committed, requested,
+  pending, activations). A full bridge queue (12 commands) is
+  `REP_ERR_BUSY`; a request the bridge refuses is `REP_ERR_INVALID`; a
+  widget that is not the caller's is `REP_ERR_STALE`.
+- Input: `REP_UI_EVENT_INPUT` (ACTIVATED for buttons, VALUE for sliders and
+  lists) is a state record and coalesces; each widget's `activations` counter
+  rises with every activation, so coalescing loses no count.
+- Lifecycle: suspend hides the view, resume shows it, stop closes admission
+  and destroys the view before the ELF is unloaded.
+
+**Measured (1.85B, firmware 0.3.228-ui, `rep4_ui` diagnostic, 2026-12-29;
+injected input through the bridge diagnostics, not touch):** 52 checks pass,
+0 fail; 3 injected button activations and 1 edge-button activation counted,
+slider and list values committed (60, 2); input-to-delivery latency at most
+210 µs; callback maximum 923 µs; internal heap 112647 bytes before and after,
+UI bridge empty after unload (no widgets, no outstanding objects).
+**PENDING:** real touch, a visual check, suspend/resume with a view, the
+1.75C board, the `CANVAS` widget.
+
 ### 12.3 `display`
 
 `describe`: logical size, shape, visible radius, safe inset, baseline pixel
@@ -1346,8 +1386,9 @@ XIP, frame time on both boards.
 `components/roundie_elf/draw4.c`, `draw4_state.c`, launcher `render.c`).**
 EXPERIMENTAL until the ABI 4 freeze.
 
-- `canvas_attach(instance, widget, format, frames, &handle)`: until ABI 4 has
-  `ui`, `widget` must be 0 and the canvas is the whole application view
+- `canvas_attach(instance, widget, format, frames, &handle)`: until `ui` has
+  a `CANVAS` widget, `widget` must be 0, an open `ui` view makes it
+  `REP_ERR_BUSY` (§12.2), and the canvas is the whole application view
   (`describe()`: 360 × 360 logical pixels, RGB565, stride 720). One canvas per
   instance (a second is `REP_ERR_BUSY`); the handle is a subscription handle,
   so `handle_close` detaches it.

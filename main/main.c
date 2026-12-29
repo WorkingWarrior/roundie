@@ -43,6 +43,7 @@
 #include "roundie_elf_power.h"
 #include "roundie_elf_motion.h"
 #include "roundie_elf_input.h"
+#include "roundie_elf_ui.h"
 #include "roundie_elf_draw.h"
 #include "roundie_packages.h"
 #include "roundie_motion_sampler.h"
@@ -1773,6 +1774,8 @@ void app_main(void)
     /* ABI 4 input service (section 12.4): the launcher's application surface
      * reports the pointer. */
     roundie_elf_input4_configure(CANVAS_WIDTH, CANVAS_HEIGHT);
+    /* ABI 4 ui service (section 12.2): widgets through the app UI bridge. */
+    roundie_elf_ui4_configure(CANVAS_WIDTH, CANVAS_HEIGHT);
     /* Package resources (resource_load): io_worker reads them. */
     roundie_elf_draw4_set_resource_reader(roundie_packages_resource_read);
     roundie_elf_draw4_configure(CANVAS_WIDTH, CANVAS_HEIGHT);

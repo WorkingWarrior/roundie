@@ -26,6 +26,7 @@ UNITS = {
     "audio_in": ("tests/test_rep4_audio_in.c", "components/roundie_elf/audio_in4_state.c"),
     "input": ("tests/test_rep4_input.c", "components/roundie_elf/input4_state.c"),
     "draw": ("tests/test_rep4_draw.c", "components/roundie_elf/draw4_state.c"),
+    "ui": ("tests/test_rep4_ui.c", "components/roundie_elf/ui4_state.c"),
 }
 
 
@@ -77,6 +78,9 @@ class Rep4UnitTests(unittest.TestCase):
 
     def test_draw(self):
         self.run_unit("draw")
+
+    def test_ui(self):
+        self.run_unit("ui")
 
 
 if __name__ == "__main__":

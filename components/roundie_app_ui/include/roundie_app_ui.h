@@ -106,6 +106,14 @@ void roundie_ui_close_admission(uint32_t generation);
  * ownership intact. DESTROY can be retried; success is the GUI deletion barrier. */
 bool roundie_ui_transition(uint32_t generation, roundie_ui_transition_t operation);
 bool roundie_ui_retire(uint32_t generation);
+/* ABI 4 (no lifecycle SHOW barrier): queues a SHOW after the requests already
+ * queued, so the view shows once they are realised, without closing
+ * admission. A HIDE transition that ran since overrides it. False when
+ * refused (counted as a refusal). */
+bool roundie_ui_show_queued(uint32_t generation);
+/* Gives up ownership that never got a view (no widget, nothing queued, no
+ * transition in flight). False otherwise. */
+bool roundie_ui_release_unused(uint32_t generation);
 void roundie_ui_status(roundie_ui_status_t *out);
 /* Shadow state copy under the bridge lock; never waits for the GUI. */
 bool roundie_ui_shadow(uint32_t generation, uint32_t widget, int32_t *committed,
