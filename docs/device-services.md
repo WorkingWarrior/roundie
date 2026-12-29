@@ -783,6 +783,13 @@ hold, remove it, or record why it stays.
 and `input` are designed and tested (E6), whose lent buffers are the expected
 first holders. If E6 needs no hold, it is removed before the ABI 4 freeze.
 
+**Decision (user, 2026-12-29, X2 closed).** The hold and `T_ack` stay, without
+extension. `draw` is the first production holder: the launcher holds a
+submitted frame while it copies it, and unload waits for the release. `input`
+needs no hold (it copies). Restart scheduling from `UNLOAD_BLOCKED` is not
+added until something needs it. The hold is internal, not part of the public
+ABI.
+
 ### 8.5 Faults (SPECIFIED, from V8)
 
 - An exception or stack-guard fault in application code restarts the device; a

@@ -240,7 +240,7 @@ Użytkownik przyjął wnioski [przeglądu zgodności architektury](architecture-
 - opcjonalne callbacki z jednoznacznym zestawem wymaganych (D7);
 - negocjacja zakresu wersji major w manifeście; zakres odpowiada wersjom faktycznie obsługiwanym przez aplikację, z jednoznaczną semantyką minor (D2);
 - SUSPEND zostaje, a jego rzeczywiste zastosowanie w systemie jest do znalezienia (D4);
-- HOLD zostaje do oceny po zaprojektowaniu i przetestowaniu `draw` oraz `input` (X2); FIFO strumieni usunięte 2026-12-29 (X1, decyzja użytkownika: MOVE jako bieżąca pozycja);
+- HOLD zostaje bez rozbudowy (X2 zamknięte 2026-12-29, decyzja użytkownika; pierwszym użytkownikiem jest `draw`); FIFO strumieni usunięte 2026-12-29 (X1, decyzja użytkownika: MOVE jako bieżąca pozycja);
 - kierunek grafiki z §14.4: powierzchnia zarządzana przez system, bufory w PSRAM, rasteryzacja w aplikacji, LVGL jako warstwa prezentacji; przed implementacją `draw` eksperymenty E6;
 - zgoda użytkownika na mikrofon, wskaźnik nagrywania i skuteczne odbieranie dostępu są wymagane przed udostępnieniem `audio_in` użytkownikom.
 

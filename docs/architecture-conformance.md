@@ -475,6 +475,8 @@ All of these are small; none is a framework.
 - **X2. Holds and T_ack with no production holder.** They are used only by
   `RE1 HOLD` (`main/elf_diagnostics.c:266`); F4 already says "remove or
   justify".
+  **Closed 2026-12-29:** the user kept holds without extension; `draw` is the
+  first production holder (§8.4 of `device-services.md`).
 - **X3. Three extension mechanisms per service:** minor, table `struct_size`
   (`REP_HAS`) and 64 feature bits. Feature bits duplicate motion's sensor
   bits (`REP_MOTION_F_ACCEL` vs `REP_MOTION_SENSOR_ACCEL`).
@@ -788,7 +790,8 @@ board validation of the firmware changes PENDING):
    chunk sizes in `describe()`, the rest labelled informative.
 7. **X1, X2:** stream FIFO and holds: remove, or record their first user.
    **DECIDED** (user, 2026-12-10): kept until draw and input (E6) are
-   evaluated; removed before the freeze if still unused.
+   evaluated; removed before the freeze if still unused. **CLOSED** (user,
+   2026-12-29): the stream FIFO is removed; holds stay, used by `draw`.
 8. **D1:** per-service ops at registration. This is not ABI, but it fixes the
    teardown and suspend order the freeze certifies, and motion's lazy release.
    **IMPLEMENTED** (§8 D1 status).
