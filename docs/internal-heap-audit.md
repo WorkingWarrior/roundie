@@ -258,3 +258,7 @@ the serial port is never shared.
   depends on the Flash-write test above.
 - Pool 64 → 48 KiB internal: +16 KiB, peak margin 14 KB (about 40 %);
   needs another 14 KiB from proposals 2–4.
+
+**Status (2026-12-29).** The PSRAM pool is implemented on branch
+`lvgl-psram-pool` (2ac96d2), not merged into `eabi`. The Flash-write GUI
+test above is **PENDING**: device tests are paused by the user.
