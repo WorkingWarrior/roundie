@@ -112,7 +112,7 @@ int main(void) {
     else:
         raise AssertionError("Python accepted error as success")
     (OUTPUT / "vectors.json").write_text(json.dumps(dict(requests=vectors, responses=[good.hex(), error.hex()])))
-    print(f"Production reference: {len(vectors)} request vectors, 2 Python-validated responses, firmware transfer parser PASS; real RPK1 {len(data)} B")
+    print(f"Production reference: {len(vectors)} request vectors, 2 Python-validated responses, firmware transfer parser PASS; real RPK2 {len(data)} B")
 
 
 if __name__ == "__main__":

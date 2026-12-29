@@ -49,6 +49,8 @@ bool roundie_package_decode(const void *prefix, size_t available, size_t total,
                             roundie_package_metadata_t *out,
                             char error[ROUNDIE_ELF_ERROR_SIZE]);
 bool roundie_package_compatible(const roundie_package_metadata_t *metadata);
+/* The error of a package roundie_package_compatible() refused. */
+const char *roundie_package_refusal(const roundie_package_metadata_t *metadata);
 /* RPK2: the requirements record is the validated ELF's .rep.abi section byte
  * for byte, so the package and the ELF cannot disagree. RPK1: the ELF has no
  * such section. */

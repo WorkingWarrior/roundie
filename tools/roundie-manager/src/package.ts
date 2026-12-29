@@ -77,9 +77,11 @@ export function inspectMetadata(bytes: Uint8Array): PackageMetadata {
   const target = text(200, 16);
   const abi = view.getUint16(198, true);
   const api = view.getUint16(216, true);
-  // ABI 1-3 stay RPK1; ABI 4 needs RPK2 and RPK2 is ABI 4.
-  const abiValid = rpk1 ? abi >= 1 && abi <= 3 : abi === 4;
-  if (!validId(id) || !abiValid || api !== 1 || target !== 'esp32s3.rep1') { fail(); }
+  if (rpk1 && abi >= 1 && abi <= 3) {
+    throw new Error(`This package uses ABI ${abi}, which Roundie no longer runs. Rebuild it with the ABI 4 SDK.`);
+  }
+  // ABI 4 needs RPK2 and RPK2 is ABI 4.
+  if (!validId(id) || rpk1 || abi !== 4 || api !== 1 || target !== 'esp32s3.rep1') { fail(); }
   const elfOffset = 224 + requirements;
   return { id, name, target, abi, api, version: [192, 194, 196].map(at => view.getUint16(at, true)).join('.'),
     elfSize, elfDigest: hex(bytes.subarray(24, 56)), size: bytes.length,

@@ -174,7 +174,7 @@ static uint8_t *validate_file(const char *path, const uint8_t digest[32],
         goto done;
     }
     if (!roundie_package_compatible(metadata)) {
-        failed(ESP_ERR_NOT_SUPPORTED, "package-incompatible");
+        failed(ESP_ERR_NOT_SUPPORTED, roundie_package_refusal(metadata));
         goto done;
     }
     int file = roundie_io_open(path, O_RDONLY, 0);

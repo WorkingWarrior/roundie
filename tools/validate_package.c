@@ -29,7 +29,7 @@ int main(int argc, char **argv)
         okay = roundie_package_decode(bytes, size, size, &metadata, error);
     }
     if (okay && !roundie_package_compatible(&metadata)) {
-        snprintf(error, sizeof(error), "package-incompatible");
+        snprintf(error, sizeof(error), "%s", roundie_package_refusal(&metadata));
         okay = false;
     }
     if (okay) {

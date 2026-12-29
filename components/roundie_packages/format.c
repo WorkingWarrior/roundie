@@ -152,16 +152,16 @@ failed:
     return false;
 }
 
+const char *roundie_package_refusal(const roundie_package_metadata_t *metadata)
+{
+    /* RPK1 with ABI 1-3 was a supported application: say what happened. */
+    return metadata->format == 1 && metadata->abi < 4 ? "package-abi-removed" : "package-incompatible";
+}
+
 bool roundie_package_compatible(const roundie_package_metadata_t *metadata)
 {
-    /* ABI 1-3 stay RPK1, byte for byte; ABI 4 needs RPK2 and RPK2 is ABI 4. */
-    bool abi_valid = false;
-    if (metadata->format == 1) {
-        abi_valid = metadata->abi >= 1 && metadata->abi <= 3;
-    } else if (metadata->format == 2) {
-        abi_valid = metadata->abi == 4;
-    }
-    return abi_valid && metadata->api == ROUNDIE_PACKAGE_API &&
+    /* Only ABI 4, which needs RPK2 (and RPK2 is ABI 4). */
+    return metadata->format == 2 && metadata->abi == 4 && metadata->api == ROUNDIE_PACKAGE_API &&
         strcmp(metadata->target, ROUNDIE_PACKAGE_TARGET) == 0;
 }
 

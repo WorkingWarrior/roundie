@@ -457,6 +457,10 @@ int main(int argc, char **argv)
     put32(package + 8, (uint32_t)package_size);
     put32(package + 20, 0);
     assert(stage() != ESP_OK && strcmp(status.error, "package-incompatible") == 0);
+    for (uint8_t abi = 1; abi <= 3; abi++) { /* a package of a removed ABI */
+        package[198] = abi;
+        assert(stage() != ESP_OK && strcmp(status.error, "package-abi-removed") == 0);
+    }
     assert(roundie_packages_scan() == ESP_OK && status.count == 0 && submissions == 1);
     submissions = 0;
     group("RPK2: tampered record and ABI 4 in RPK1 rejected");

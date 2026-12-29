@@ -118,7 +118,7 @@ test('command injection and overlong frames are rejected before write', () => {
   assert.throws(() => encodeFrame('RP1', '12345678', 'A'.repeat(1100)));
 });
 
-test('RPK1 matches existing builder and C inspector metadata / SHA-256', async () => {
+test('RPK2 matches existing builder and C inspector metadata / SHA-256', async () => {
   const pkg = await fixturePackage();
   const reference = JSON.parse(readFileSync(new URL('./generated/package.json', import.meta.url), 'utf-8')).metadata;
   assert.equal(pkg.id, reference.id); assert.equal(pkg.version, reference.version);
@@ -129,27 +129,35 @@ test('RPK1 matches existing builder and C inspector metadata / SHA-256', async (
   assert.equal((await inspectFile(file)).digest, pkg.digest);
 });
 for (const [label, offset, value] of [
-  ['magic', 0, 0], ['revision', 4, 2], ['header size', 7, 255], ['total', 8, 0],
+  ['magic', 0, 0], ['revision', 4, 1], ['header size', 7, 255], ['total', 8, 0],
   ['manifest size', 12, 0], ['ELF size', 16, 0], ['reserved header', 20, 1],
   ['identifier grammar', 64, 47], ['malformed UTF8', 128, 255], ['control', 128, 1],
-  ['ABI', 198, 4], ['target', 200, 88], ['API', 216, 2], ['padding', 223, 1]
+  ['ABI', 198, 5], ['target', 200, 88], ['API', 216, 2], ['padding', 223, 1]
 ] as const) {
   test(`package rejects ${label}`, async () => {
     const pkg = await fixturePackage(); const bytes = pkg.bytes.slice(); bytes[offset] = value;
     assert.throws(() => inspectMetadata(bytes));
   });
 }
-// RPK2 envelope around the fixture's ELF: the record's contents are checked
-// by the device and the C inspector, the envelope here.
+// The fixture's ELF behind a record of another size: the record's contents are
+// checked by the device and the C inspector, the envelope here.
 async function rpk2(record: number, abi = 4): Promise<Uint8Array> {
   const pkg = await fixturePackage();
-  const bytes = new Uint8Array(pkg.bytes.length + record);
-  bytes.set(pkg.bytes.subarray(0, 224)); bytes.set(pkg.bytes.subarray(224), 224 + record);
+  const elf = pkg.bytes.subarray(pkg.elfOffset);
+  const bytes = new Uint8Array(224 + record + elf.length);
+  bytes.set(pkg.bytes.subarray(0, 224)); bytes.set(elf, 224 + record);
   const view = new DataView(bytes.buffer);
-  bytes.set(new TextEncoder().encode('RPK2')); view.setUint16(4, 2, true);
   view.setUint32(8, bytes.length, true); view.setUint32(20, record, true); view.setUint16(198, abi, true);
   return bytes;
 }
+// An RPK1 envelope, as packages of the removed ABI 1-3 were built.
+test('a package of a removed ABI is refused by name', async () => {
+  for (const abi of [1, 2, 3]) {
+    const bytes = await rpk2(0, abi);
+    bytes.set(new TextEncoder().encode('RPK1')); new DataView(bytes.buffer).setUint16(4, 1, true);
+    assert.throws(() => inspectMetadata(bytes), new RegExp(`ABI ${abi}, which Roundie no longer runs`));
+  }
+});
 test('RPK2 carries ABI 4 with its requirement record before the ELF', async () => {
   const pkg = await fixturePackage();
   const bytes = await rpk2(64);
@@ -157,7 +165,7 @@ test('RPK2 carries ABI 4 with its requirement record before the ELF', async () =
   assert.equal(metadata.format, 2); assert.equal(metadata.abi, 4); assert.equal(metadata.elfOffset, 288);
   assert.equal(metadata.elfSize, pkg.elfSize);
   assert.equal((await inspectFile(new File([Uint8Array.from(bytes)], 'abi4.rpk'))).elfDigest, pkg.elfDigest);
-  assert.equal(pkg.format, 1); assert.equal(pkg.elfOffset, 224);
+  assert.equal(pkg.format, 2); assert.ok(pkg.elfOffset > 224);
   for (const [record, abi] of [[0, 4], [32, 4], [56, 4], [560, 4], [64, 3]]) {
     const bad = await rpk2(record, abi);
     assert.throws(() => inspectMetadata(bad), `record ${record}, ABI ${abi}`);
@@ -208,24 +216,21 @@ test('RPK2 carries a resource section after the ELF', async () => {
   view.setUint32(56, 63, true); view.setUint32(8, small.length - 1, true);
   assert.throws(() => inspectMetadata(small.subarray(0, small.length - 1)), 'S below 64');
 });
-// The ELF size bounds of the device decoder (52..65536), in both formats.
-function envelope(magic: 'RPK1' | 'RPK2', record: number, elf: number, header: Uint8Array): Uint8Array {
+// The ELF size bounds of the device decoder (52..65536).
+function envelope(record: number, elf: number, header: Uint8Array): Uint8Array {
   const bytes = new Uint8Array(224 + record + elf);
   bytes.set(header.subarray(0, 224));
   const view = new DataView(bytes.buffer);
-  bytes.set(new TextEncoder().encode(magic)); view.setUint16(4, magic === 'RPK2' ? 2 : 1, true);
   view.setUint32(8, bytes.length, true); view.setUint32(16, elf, true); view.setUint32(20, record, true);
-  view.setUint16(198, magic === 'RPK2' ? 4 : 3, true);
   return bytes;
 }
 test('ELF sizes outside 52..65536 are rejected as on the device', async () => {
   const header = (await fixturePackage()).bytes;
-  for (const [magic, record, elf] of [['RPK2', 48, 4], ['RPK2', 544, 0], ['RPK1', 0, 51], ['RPK1', 0, 65537],
-                                      ['RPK2', 48, 65537]] as const) {
-    assert.throws(() => inspectMetadata(envelope(magic, record, elf, header)), `${magic} ELF ${elf}`);
+  for (const [record, elf] of [[48, 4], [544, 0], [48, 51], [48, 65537]] as const) {
+    assert.throws(() => inspectMetadata(envelope(record, elf, header)), `ELF ${elf}`);
   }
-  for (const [magic, record, elf] of [['RPK1', 0, 52], ['RPK1', 0, 65536], ['RPK2', 544, 65536]] as const) {
-    assert.equal(inspectMetadata(envelope(magic, record, elf, header)).elfSize, elf, `${magic} ELF ${elf}`);
+  for (const [record, elf] of [[48, 52], [544, 65536]] as const) {
+    assert.equal(inspectMetadata(envelope(record, elf, header)).elfSize, elf, `ELF ${elf}`);
   }
 });
 test('truncated / oversized packages rejected before reading file contents', async () => {
@@ -234,7 +239,7 @@ test('truncated / oversized packages rejected before reading file contents', asy
   await assert.rejects(inspectFile({ name: 'huge.rpk', size: MAX_PACKAGE + 1, arrayBuffer: () => assert.fail('must not allocate') } as unknown as File));
 });
 test('mismatched embedded digest rejected', async () => {
-  const pkg = await fixturePackage(); pkg.bytes[224] ^= 1;
+  const pkg = await fixturePackage(); pkg.bytes[pkg.elfOffset] ^= 1;
   await assert.rejects(inspectFile(new File([Uint8Array.from(pkg.bytes)], 'bad.rpk')), /digest mismatch/);
 });
 
