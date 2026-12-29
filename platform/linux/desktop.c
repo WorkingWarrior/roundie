@@ -1795,6 +1795,7 @@ static int run_core(SDL_Window *window, vk_present_t *present)
     const roundie_elf_display_config_t display4 = {ROUNDIE_UI_WIDTH, ROUNDIE_UI_HEIGHT, true, false, true};
     roundie_elf_display4_configure(&display4);
     roundie_elf_input4_configure(ROUNDIE_UI_WIDTH, ROUNDIE_UI_HEIGHT);
+    roundie_elf_draw4_set_resource_reader(roundie_packages_resource_read);
     roundie_elf_draw4_configure(ROUNDIE_UI_WIDTH, ROUNDIE_UI_HEIGHT);
     roundie_elf_power4_configure(REP_POWER_F_LEASE_KEEP_SCREEN_ON | REP_POWER_F_LEASE_BRIGHTNESS);
     roundie_power_gui_bind(gui.board, &brightness_percent, roundie_time_us());

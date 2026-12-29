@@ -21,7 +21,7 @@ are rejected. All reserved bytes and unused string padding must be zero.
 | 16 | 4 | ELF length, 52..65536 |
 | 20 | 4 | Reserved zero |
 | 24 | 32 | SHA-256 of exact ELF bytes |
-| 56 | 8 | Reserved zero |
+| 56 | 8 | Reserved zero (RPK2: 56..59 is the resource section length, below) |
 
 The manifest begins at file offset 64. Fixed field positions eliminate duplicate
 keys, contradictory aliases, variable parser allocation and extraction paths.
@@ -108,6 +108,66 @@ Verified on host: `tests/test_packages.py` (an ABI 4 example packed as RPK2,
 staged, installed, launched, refused at staging and launch when unsupported,
 a tampered record, ABI 4 in RPK1, RPK2 without a record),
 `tools/roundie-manager` tests. Not verified on a board.
+
+### Resources (RPK2; EXPERIMENTAL)
+
+**Architectural decision (E6, 2026-12-29, reversible until the ABI 4
+freeze).** An RPK2 package may end with a resource section: palette images
+outside the ELF, loaded by the draw service's `resource_load`
+(docs/device-services.md §12.5). Envelope offset 56 (4 bytes, reserved zero
+until now) holds the section length S; bytes 60..63 stay reserved zero. The
+total file length is 224 + R + ELF + S and the section starts right after the
+ELF. S is 0 (no section) or 64..196608; RPK1 requires S = 0. Firmware older
+than this change refuses a package with S != 0 (`package-integrity-or-envelope`:
+reserved bytes not zero), never misreads it. Maximum package size is
+66304 + 196608 bytes.
+
+Section layout, little endian, decoded bytewise
+(`components/roundie_packages/resources.c`):
+
+| Offset | Bytes | Meaning |
+|---|---:|---|
+| 0 | 4 | ASCII `RRS1` |
+| 4 | 2 | N: resource count, 1..64 |
+| 6 | 2 | Reserved zero |
+| 8 | 4 | Table length = 16 + 48 N |
+| 12 | 4 | Reserved zero |
+| 16 | 48 N | Entries, in index order |
+
+| Entry offset | Bytes | Meaning |
+|---|---:|---|
+| 0 | 1 | Format: 1 = I4, 2 = I8 |
+| 1 | 1 | Reserved zero |
+| 2 | 2 | Palette count: 1..16 (I4), 1..256 (I8) |
+| 4 | 2 | Width, 1..65535 |
+| 6 | 2 | Height, 1..65535 |
+| 8 | 4 | Data offset from the section start, after the table |
+| 12 | 4 | Data length = 4 × palette count + rows |
+| 16 | 32 | SHA-256 of the data |
+
+Data: the palette (per entry RGB565 u16, alpha u8 with 0 transparent and 255
+opaque, a zero byte), then the rows of pixel indices. An I8 row is `width`
+bytes; an I4 row is ceil(width / 2) bytes, the first pixel in the high nibble,
+and the last low nibble of an odd row is zero padding. Every index is below
+the palette count.
+
+Checks: decoding checks S against the envelope and the total. Staging,
+installation and every launch check the section header and every table entry
+(`package-resources`); the whole-file SHA-256 already covers the data. Each
+resource's own SHA-256, its palette padding and its pixel indices are checked
+when it is loaded (on the storage worker, `resource_read.c`), so a corrupt
+resource is refused at `resource_load` (`REP_ERR_IO`) without refusing the
+package. The host builder (`tools/roundie_package.py build --resource
+image.json`, `encode_resources()`) and validator (`tools/validate_package.c`)
+check everything, digests included. While the application runs its package is
+pinned: install, remove and upload are refused while the runtime is busy.
+
+Verified on host: `tests/test_packages.py` `test_resources` (a section built by
+the tool, read back by the device-side reader, a flipped pixel refused by
+digest, malformed headers and entries, an unknown index, the envelope length
+in the total). Verified on the 1.85B board (2026-12-29, firmware
+0.3.226-res): see docs/device-services.md §12.5. Not done: Roundie Manager
+(`tools/roundie-manager/src/package.ts`) still refuses a package with S != 0.
 
 ## Offline tools and reproducibility
 

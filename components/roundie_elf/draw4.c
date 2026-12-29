@@ -5,10 +5,12 @@
  * ended hook), so a late application write can never reach freed memory. The
  * GUI task copies a submitted rectangle under a hold (section 8.4 step 6):
  * unload waits for that copy before the instance's last code runs. */
+#include <inttypes.h>
 #include <stdatomic.h>
 #include <string.h>
 #include "draw4_state.h"
 #include "esp_heap_caps.h"
+#include "esp_log.h"
 #include "manager_private.h"
 #include "rep4_struct.h"
 #include "roundie_elf.h"
@@ -23,6 +25,44 @@ static rep4_draw_t draw;
 static uint8_t *frame_memory[REP4_DRAW_FRAMES_MAX];
 static uint32_t frame_instance;
 static void (*_Atomic gui_wake)(void);
+
+/* ---- Resources (resource_load): one slot a load, executor to worker ----
+ *
+ * A slot is QUEUED by resource_load (executor), RUNNING while the storage
+ * worker reads it, DONE once it holds a verified copy in PSRAM. A DONE slot
+ * belongs to the operation's handle: only the executor frees it (released
+ * when the handle closes or the instance stops; ended as a backstop), so
+ * resource_draw reads its data without the lock. A load that did not finish
+ * REP_OK is freed by the worker at once. */
+#define RESOURCE_PATH_MAX 96U
+#define RESOURCE_SLOTS 8U
+#define RESOURCE_BYTES_MAX (192U * 1024U) /* PSRAM an instance's resources may hold */
+
+typedef enum {
+    SLOT_FREE,
+    SLOT_QUEUED,
+    SLOT_RUNNING,
+    SLOT_DONE,
+} slot_state_t;
+
+typedef struct {
+    uint8_t state;
+    uint32_t token;
+    uint32_t serial;
+    uint32_t index;
+    rep4_draw_image_t image;
+    uint8_t *memory;
+    uint32_t bytes;
+} resource_slot_t;
+
+static roundie_elf_resource_reader_t _Atomic resource_reader;
+static resource_slot_t slots[RESOURCE_SLOTS];
+static uint32_t slot_serial;
+static uint32_t resource_bytes; /* held by DONE and RUNNING slots */
+/* The running package's resource section (bound before it starts). */
+static char bound_path[RESOURCE_PATH_MAX];
+static uint32_t bound_offset;
+static uint32_t bound_length;
 
 void roundie_elf_draw4_set_gui_wake(void (*wake)(void))
 {
@@ -117,14 +157,47 @@ static void draw4_ended(void)
         frame_memory[i] = NULL;
     }
     frame_instance = 0;
+    /* Every handle is closed by now; a DONE slot left is freed here. A
+     * RUNNING one is the worker's: its finish fails and it frees it. */
+    uint8_t *resources[RESOURCE_SLOTS];
+    for (uint32_t i = 0; i < RESOURCE_SLOTS; i++) {
+        resources[i] = NULL;
+        if (slots[i].state == SLOT_DONE || slots[i].state == SLOT_QUEUED) {
+            resources[i] = slots[i].memory;
+            resource_bytes -= slots[i].bytes;
+            memset(&slots[i], 0, sizeof(slots[i]));
+        }
+    }
+    bound_path[0] = '\0';
+    bound_offset = 0;
+    bound_length = 0;
     roundie_unlock(&draw_lock);
     for (uint32_t i = 0; i < REP4_DRAW_FRAMES_MAX; i++) {
         heap_caps_free(freed[i]);
     }
+    for (uint32_t i = 0; i < RESOURCE_SLOTS; i++) {
+        heap_caps_free(resources[i]);
+    }
 }
 
-static const roundie_elf_service_ops_t draw4_ops = {draw4_stopped, draw4_suspended, draw4_resumed, NULL,
-                                                     draw4_ended};
+/* Executor, outside the runtime lock: a resource_load handle is gone. */
+static void draw4_released(uint32_t token)
+{
+    uint8_t *memory = NULL;
+    roundie_lock(&draw_lock);
+    for (uint32_t i = 0; i < RESOURCE_SLOTS; i++) {
+        if (slots[i].state == SLOT_DONE && slots[i].token == token) {
+            memory = slots[i].memory;
+            resource_bytes -= slots[i].bytes;
+            memset(&slots[i], 0, sizeof(slots[i]));
+        }
+    }
+    roundie_unlock(&draw_lock);
+    heap_caps_free(memory);
+}
+
+static const roundie_elf_service_ops_t draw4_ops = {draw4_stopped, draw4_suspended, draw4_resumed,
+                                                     draw4_released, draw4_ended};
 
 void roundie_elf_draw4_configure(uint16_t width, uint16_t height)
 {
@@ -133,7 +206,11 @@ void roundie_elf_draw4_configure(uint16_t width, uint16_t height)
     }
     rep4_draw_t configured;
     rep4_draw_configure(&configured, width, height);
-    if (roundie_elf_service_add(REP_SVC_DRAW, 0, REP_DRAW_F_CANVAS, &roundie_elf_draw4_table, &draw4_ops)) {
+    uint32_t features = REP_DRAW_F_CANVAS;
+    if (atomic_load(&resource_reader) != NULL) {
+        features |= REP_DRAW_F_RESOURCES;
+    }
+    if (roundie_elf_service_add(REP_SVC_DRAW, 0, features, &roundie_elf_draw4_table, &draw4_ops)) {
         roundie_lock(&draw_lock);
         draw = configured;
         roundie_unlock(&draw_lock);
@@ -290,10 +367,239 @@ static int32_t draw_submit(uint32_t instance, rep_handle_t canvas, uint32_t inde
     return result;
 }
 
+void roundie_elf_draw4_set_resource_reader(roundie_elf_resource_reader_t reader)
+{
+    atomic_store(&resource_reader, reader);
+}
+
+void roundie_elf_draw4_bind_resources(const char *path, uint32_t offset, uint32_t length)
+{
+    roundie_lock(&draw_lock);
+    bound_path[0] = '\0';
+    bound_offset = 0;
+    bound_length = 0;
+    if (path != NULL && length != 0 && strlen(path) < sizeof(bound_path)) {
+        memcpy(bound_path, path, strlen(path) + 1U);
+        bound_offset = offset;
+        bound_length = length;
+    }
+    roundie_unlock(&draw_lock);
+}
+
+static int32_t draw_resource_load(uint32_t instance, uint32_t index, rep_handle_t *out_operation)
+{
+    if (!roundie_elf_app_range(instance, out_operation, sizeof(*out_operation), true) ||
+        ((uintptr_t)out_operation & 3U) != 0) {
+        return REP_ERR_INVALID;
+    }
+    *out_operation = 0;
+    int32_t result = roundie_elf_caller_check(instance);
+    if (result != REP_OK) {
+        return result;
+    }
+    if (atomic_load(&resource_reader) == NULL) {
+        return REP_ERR_UNSUPPORTED;
+    }
+    resource_slot_t *slot = NULL;
+    roundie_lock(&draw_lock);
+    if (bound_length == 0) {
+        result = REP_ERR_INVALID; /* the package has no resources */
+    } else {
+        result = REP_ERR_BUSY;
+        for (uint32_t i = 0; i < RESOURCE_SLOTS; i++) {
+            if (slots[i].state == SLOT_FREE) {
+                slot = &slots[i];
+                memset(slot, 0, sizeof(*slot));
+                slot->state = SLOT_QUEUED; /* reserved; token 0 until submitted */
+                break;
+            }
+        }
+    }
+    roundie_unlock(&draw_lock);
+    if (slot == NULL) {
+        return result;
+    }
+    uint32_t handle = 0;
+    uint32_t token = 0;
+    result = roundie_elf_op_submit(instance, REP_SVC_DRAW, &handle, &token);
+    roundie_lock(&draw_lock);
+    if (result == REP_OK) {
+        slot->token = token;
+        slot->serial = ++slot_serial;
+        slot->index = index;
+    } else {
+        memset(slot, 0, sizeof(*slot));
+    }
+    roundie_unlock(&draw_lock);
+    if (result != REP_OK) {
+        return result;
+    }
+    roundie_elf_worker_wake();
+    *out_operation = handle;
+    return REP_OK;
+}
+
+static void *resource_allocate(size_t size)
+{
+    return heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+}
+
+static void resource_free(void *memory)
+{
+    heap_caps_free(memory);
+}
+
+bool roundie_elf_draw4_poll(void)
+{
+    resource_slot_t *slot = NULL;
+    char path[RESOURCE_PATH_MAX];
+    uint32_t offset = 0;
+    uint32_t length = 0;
+    roundie_lock(&draw_lock);
+    for (uint32_t i = 0; i < RESOURCE_SLOTS; i++) {
+        if (slots[i].state == SLOT_QUEUED && slots[i].token != 0 &&
+            (slot == NULL || slots[i].serial < slot->serial)) {
+            slot = &slots[i];
+        }
+    }
+    if (slot != NULL) {
+        slot->state = SLOT_RUNNING;
+        memcpy(path, bound_path, sizeof(path));
+        offset = bound_offset;
+        length = bound_length;
+    }
+    roundie_unlock(&draw_lock);
+    if (slot == NULL) {
+        return false;
+    }
+    roundie_elf_resource_reader_t reader = atomic_load(&resource_reader);
+    rep_draw_resource_t completion;
+    memset(&completion, 0, sizeof(completion));
+    roundie_elf_resource_t loaded;
+    memset(&loaded, 0, sizeof(loaded));
+    bool detached = false;
+    int32_t result = roundie_elf_op_begin(slot->token, &detached);
+    if (result == REP_OK && detached) {
+        result = REP_ERR_STOPPING; /* nobody can draw it */
+    } else if (result == REP_OK && (reader == NULL || path[0] == '\0')) {
+        result = REP_ERR_UNAVAILABLE; /* the instance ended before it ran */
+    } else if (result == REP_OK) {
+        result = reader(path, offset, length, slot->index, resource_allocate, resource_free, &loaded);
+    } else if (result != REP_ERR_CANCELLED) {
+        result = REP_ERR_STOPPING;
+    }
+    uint32_t token = slot->token;
+    uint32_t resource_index = slot->index;
+    roundie_lock(&draw_lock);
+    if (result == REP_OK) {
+        if (resource_bytes + loaded.length > RESOURCE_BYTES_MAX) {
+            result = REP_ERR_LIMIT;
+        } else {
+            resource_bytes += loaded.length;
+            slot->memory = loaded.data;
+            slot->bytes = loaded.length;
+            slot->image.format = loaded.format;
+            slot->image.palette_count = loaded.palette_count;
+            slot->image.width = loaded.width;
+            slot->image.height = loaded.height;
+            slot->image.data = loaded.data;
+            slot->state = SLOT_DONE; /* before op_finish publishes it */
+            loaded.data = NULL;
+        }
+    }
+    roundie_unlock(&draw_lock);
+    resource_free(loaded.data);
+    if (result == REP_OK) {
+        completion.width = slot->image.width;
+        completion.height = slot->image.height;
+        completion.palette_count = slot->image.palette_count;
+        completion.format = slot->image.format;
+        completion.bytes = slot->bytes;
+    }
+    int32_t finished = roundie_elf_op_finish(token, result, 0, &completion, sizeof(completion));
+    uint8_t *memory = NULL;
+    roundie_lock(&draw_lock);
+    /* Not published: nobody draws it or releases it. A DONE slot still
+     * holding this token has not been released. */
+    bool owned = result != REP_OK || (finished != REP_OK && slot->state == SLOT_DONE && slot->token == token);
+    if (owned) {
+        memory = slot->memory;
+        resource_bytes -= slot->bytes;
+        memset(slot, 0, sizeof(*slot));
+    }
+    roundie_unlock(&draw_lock);
+    heap_caps_free(memory);
+    if (result != REP_OK && result != REP_ERR_STOPPING) {
+        ESP_LOGW("draw4", "resource %" PRIu32 " refused: %" PRId32, resource_index, result);
+    }
+    roundie_lock(&draw_lock);
+    bool more = false;
+    for (uint32_t i = 0; i < RESOURCE_SLOTS; i++) {
+        if (slots[i].state == SLOT_QUEUED && slots[i].token != 0) {
+            more = true;
+        }
+    }
+    roundie_unlock(&draw_lock);
+    return more;
+}
+
+static int32_t draw_resource_draw(uint32_t instance, rep_handle_t canvas, uint32_t index, rep_handle_t resource,
+                                  int32_t x, int32_t y)
+{
+    int32_t result = roundie_elf_caller_check(instance);
+    if (result != REP_OK) {
+        return result;
+    }
+    uint32_t token = 0;
+    bool finished = false;
+    result = roundie_elf_op_find(instance, REP_SVC_DRAW, resource, &token, &finished);
+    if (result != REP_OK) {
+        return REP_ERR_STALE;
+    }
+    if (!finished) {
+        return REP_ERR_BUSY;
+    }
+    rep4_draw_image_t image;
+    uint16_t *pixels = NULL;
+    uint32_t stride = 0;
+    uint16_t width = 0;
+    uint16_t height = 0;
+    roundie_lock(&draw_lock);
+    result = canvas_check(instance, canvas);
+    if (result == REP_OK && (index >= draw.frames || draw.state[index] != REP4_FRAME_ACQUIRED)) {
+        result = REP_ERR_INVALID;
+    }
+    if (result == REP_OK) {
+        result = REP_ERR_STALE;
+        for (uint32_t i = 0; i < RESOURCE_SLOTS; i++) {
+            if (slots[i].state == SLOT_DONE && slots[i].token == token) {
+                image = slots[i].image;
+                result = REP_OK;
+            }
+        }
+    }
+    if (result == REP_OK) {
+        pixels = (uint16_t *)frame_memory[index];
+        stride = draw.info.stride;
+        width = draw.info.width;
+        height = draw.info.height;
+    }
+    roundie_unlock(&draw_lock);
+    if (result != REP_OK) {
+        return result;
+    }
+    /* The executor: the frame stays ACQUIRED and the slot DONE meanwhile
+     * (only this task submits the one or releases the other). */
+    rep4_draw_blit(pixels, stride, width, height, x, y, &image);
+    return REP_OK;
+}
+
 const rep_draw_service_v1_t roundie_elf_draw4_table = {
     {REP_SVC_DRAW, 1, 0, sizeof(rep_draw_service_v1_t), 0},
     draw_describe,
     draw_attach,
     draw_acquire,
     draw_submit,
+    draw_resource_load,
+    draw_resource_draw,
 };

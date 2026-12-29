@@ -53,14 +53,31 @@ int main(int argc, char **argv)
             okay = false;
         }
     }
+    /* Resources: the table, every digest and every pixel index (the device
+     * checks the table at installation and each resource when it loads). */
+    uint16_t resources = 0;
+    if (okay && metadata.resources_size != 0) {
+        const uint8_t *section = bytes + metadata.resources_offset;
+        okay = roundie_resources_header(section, metadata.resources_size, &resources);
+        for (uint16_t i = 0; okay && i < resources; i++) {
+            roundie_resource_entry_t entry;
+            okay = roundie_resources_entry(section + ROUNDIE_RESOURCES_HEADER + i * ROUNDIE_RESOURCE_ENTRY,
+                                           metadata.resources_size, resources, &entry) &&
+                SHA256(section + entry.offset, entry.length, digest) != NULL &&
+                memcmp(digest, entry.sha256, 32) == 0 && roundie_resource_data_valid(&entry, section + entry.offset);
+        }
+        if (!okay) {
+            snprintf(error, sizeof(error), "package-resources");
+        }
+    }
     free(bytes);
     if (!okay) {
         fprintf(stderr, "Package rejected: %s\n", error);
         return 3;
     }
     printf("{\"format\":%u,\"size\":%zu,\"elf_size\":%u,\"abi\":%u,\"code\":%u,\"data\":%u,"
-           "\"requirements_size\":%u}\n",
+           "\"requirements_size\":%u,\"resources_size\":%u,\"resources\":%u}\n",
            metadata.format, size, metadata.elf_size, elf.abi_version, elf.code_bytes, elf.data_bytes,
-           metadata.requirements_size);
+           metadata.requirements_size, metadata.resources_size, resources);
     return 0;
 }

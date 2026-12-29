@@ -23,6 +23,7 @@
 #include "roundie_launcher.h"
 #include "roundie_watchface.h"
 #include "roundie_elf.h"
+#include "roundie_elf_draw.h"
 #include "roundie_storage_io.h"
 #include "storage_import.h"
 #include "time_protocol.h"
@@ -236,6 +237,7 @@ static void io_worker(void *argument)
         importing = roundie_storage_import_poll(esp_timer_get_time());
         roundie_launcher_poll(roundie_app_runtime_allowed(), roundie_app_runtime_upload_busy());
         more = roundie_elf_storage4_poll();
+        more = roundie_elf_draw4_poll() || more;
         more = roundie_elf_log_poll() || more;
         more = received || more; /* another line may be queued */
         roundie_storage_claim_io_leave();

@@ -9,6 +9,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "roundie_packages.h"
+#include "roundie_elf_draw.h"
 #include "roundie_elf_manifest.h"
 #include "psa/crypto.h"
 #ifdef ROUNDIE_IO_READ
@@ -143,6 +144,12 @@ bool roundie_elf_manifest_supported(const void *bytes, size_t size, char error[R
         return false;
     }
     return true;
+}
+
+/* None of the harness's packages has resources: launch binds none. */
+void roundie_elf_draw4_bind_resources(const char *path, uint32_t offset, uint32_t length)
+{
+    assert(path == NULL && offset == 0 && length == 0);
 }
 
 int roundie_packages_execute(const char *id, uint8_t *bytes, size_t size, uint16_t abi,

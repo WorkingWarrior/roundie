@@ -11,6 +11,7 @@
 #include "psa/crypto.h"
 #include "roundie_bounded_io.h"
 #include "roundie_elf.h"
+#include "roundie_elf_draw.h"
 
 #ifndef PACKAGES_DIRECTORY
 #define PACKAGES_DIRECTORY "/storage/packages"
@@ -135,6 +136,33 @@ static bool requirements_supported(const char *path, const roundie_package_metad
 
 /* Validation returns a separately owned ELF buffer. It never retains package
  * bytes or passes a pointer into an envelope to the executor. */
+/* RPK2 resources: the section header and every table entry are well formed
+ * (each resource's digest and pixels are checked when it is loaded). */
+static bool resources_valid(const char *path, const roundie_package_metadata_t *metadata)
+{
+    if (metadata->resources_size == 0) {
+        return true;
+    }
+    int file = roundie_io_open(path, O_RDONLY, 0);
+    if (file < 0) {
+        return false;
+    }
+    uint8_t header[ROUNDIE_RESOURCES_HEADER];
+    uint8_t entry[ROUNDIE_RESOURCE_ENTRY];
+    uint16_t count = 0;
+    bool valid = roundie_io_lseek(file, (off_t)metadata->resources_offset, SEEK_SET) ==
+            (off_t)metadata->resources_offset &&
+        roundie_io_read_exact(file, header, sizeof(header)) &&
+        roundie_resources_header(header, metadata->resources_size, &count);
+    for (uint16_t i = 0; valid && i < count; i++) {
+        roundie_resource_entry_t decoded;
+        valid = roundie_io_read_exact(file, entry, sizeof(entry)) &&
+            roundie_resources_entry(entry, metadata->resources_size, count, &decoded);
+    }
+    int closed = roundie_io_close(file);
+    return valid && closed == 0;
+}
+
 static uint8_t *validate_file(const char *path, const uint8_t digest[32],
                               roundie_package_metadata_t *metadata)
 {
@@ -183,6 +211,9 @@ static uint8_t *validate_file(const char *path, const uint8_t digest[32],
     } else if (metadata->format == 2 &&
                !roundie_elf_manifest_supported(requirements, metadata->requirements_size, status.error)) {
         /* Section 3.5: refused at installation and at every launch alike. */
+        valid = false;
+    } else if (!resources_valid(path, metadata)) {
+        failed(ESP_ERR_INVALID_ARG, "package-resources");
         valid = false;
     }
     if (!valid) {
@@ -530,8 +561,15 @@ esp_err_t roundie_packages_launch(const char *id)
     if (elf == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
+    /* ABI 4 resource_load reads this package's section (section 12.5). */
+    if (metadata.resources_size != 0) {
+        roundie_elf_draw4_bind_resources(path, metadata.resources_offset, metadata.resources_size);
+    } else {
+        roundie_elf_draw4_bind_resources(NULL, 0, 0);
+    }
     result = roundie_packages_execute(id, elf, metadata.elf_size, metadata.abi, metadata.elf_digest);
     if (result != ESP_OK) {
+        roundie_elf_draw4_bind_resources(NULL, 0, 0);
         roundie_packages_free(elf);
     }
     status.launch_us = (uint32_t)(roundie_packages_clock() - started);

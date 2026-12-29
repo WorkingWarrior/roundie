@@ -1371,10 +1371,32 @@ EXPERIMENTAL until the ABI 4 freeze.
   canvas of at most two frames per instance. Alternatives: raise the quota for
   draw applications, or count frames against a separate declared lent-buffer
   quota.
-- Not yet implemented: `resource_load`, package resource sections, I4/I8
-  palettes (next E6 piece).
-- Validation: host unit tests (`tests/test_rep4_draw.c`); `rep4_draw` diag app
-  (`examples/rep4_diag_elf/draw.c`).
+- Resources (`REP_DRAW_F_RESOURCES`, offered when the firmware registers a
+  reader; both boards and the desktop do): `resource_load(instance, index,
+  &operation)` is an operation (section 8.2) on the application's own package
+  (bound at launch to its RPK2 resource section, docs/package-format.md
+  "Resources"). The storage worker (io_worker; the desktop's app thread)
+  reads the entry through the bounded VFS calls, checks its SHA-256, palette
+  padding and pixel indices, and keeps a copy in PSRAM owned by the system.
+  Completion: REP_OK with `rep_draw_resource_t` (size, format, palette count,
+  bytes), `REP_ERR_INVALID` (no such index or malformed), `REP_ERR_IO`
+  (unreadable or digest mismatch: the resource is refused),
+  `REP_ERR_LIMIT` (192 KiB of resources per instance), `REP_ERR_NO_MEMORY`.
+  At most 8 loads at a time (`REP_ERR_BUSY`). The operation handle is the
+  resource handle: the copy is freed on `handle_close`, on stop (the
+  operation's release) or at `ended` at the latest; a load still running
+  when the instance stops is freed by the worker.
+- `resource_draw(instance, canvas, frame, resource, x, y)`: the executor
+  draws a loaded resource into an acquired frame (`draw4_state.c`
+  `rep4_draw_blit`), clipped to the frame; palette alpha 0 leaves the pixel,
+  255 replaces it, other values blend. The application never reads resource
+  memory. `REP_ERR_STALE` for anything but a loaded resource of the caller
+  (a failed or closed load, another handle), `REP_ERR_BUSY` before the load
+  finished, `REP_ERR_INVALID` for a frame not acquired.
+- Validation: host unit tests (`tests/test_rep4_draw.c`, blit included;
+  `tests/test_packages.py` `test_resources`); diag apps `rep4_draw`
+  (`examples/rep4_diag_elf/draw.c`) and `rep4_sprite` (`sprite.c`, resources
+  from `tools/hardware_validation/rep4_sprite_resources.py`).
 - **Measured (1.85B, 0.3.225-draw, one 12 s smoke, 2026-12-29;
   `trace-archive/e6/draw/`):** 1248 checks pass, 0 fail; 408 full frames at
   34.1 fps; application full-frame render 15.0 ms (max 15.2); the GUI copy of
@@ -1386,6 +1408,22 @@ EXPERIMENTAL until the ABI 4 freeze.
   (PENDING), and presenting straight from the frame or copying only the dirty
   rectangle is the first candidate if it fails the gate. Not checked: the
   picture itself (no camera), the 1.75C, PSRAM bandwidth with XIP.
+- **Measured, resources (1.85B, 0.3.226-res, one 12 s `rep4_sprite` smoke,
+  2026-12-29; `trace-archive/e6/sprite/`):** 618 checks pass, 0 fail.
+  Package 80 520 B with 4 resources (73 432 B section: I4 360 × 360
+  background, I8 64 × 64 sprite twice, I4 16 × 16 tile), installed in 7.3 s.
+  Five loads (four resources and a missing index) completed in 66 ms; the
+  corrupted copy was refused with `REP_ERR_IO` and the missing index with
+  `REP_ERR_INVALID`; 69 112 B held. 395 frames submitted in about 12 s
+  (about 33 fps); one render (background, three tiles, sprite, all through
+  `resource_draw`) 27.2 ms (max 29.5) on the executor; GUI copy 17.9 ms;
+  `callback_max_us` 57 124 (one FRAME_DONE callback draws up to two frames:
+  the diag's pacing, not a service limit). Internal heap unchanged
+  (112 775 B before and after); PSRAM 869 KB lower while running, back to the
+  exact pre-launch value after unload. Not checked: the picture, the 1.75C,
+  navigation during drawing, PSRAM bandwidth with XIP. The 27 ms per-pixel
+  palette blit is the first optimisation candidate if the gate needs a
+  faster scene.
 
 ### 12.6 `audio_out`
 

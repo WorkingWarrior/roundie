@@ -218,6 +218,14 @@ python3 tools/hardware_validation/run_rep4_diag.py --port /tmp/roundie.tty --log
   double buffered and paced by `FRAME_DONE`, and writes `draw.txt` 12 s after
   the start (frames, fps, application draw time, submit-to-present and copy
   times).
+- `rep4_sprite` (`examples/rep4_diag_elf/sprite.c`, docs/device-services.md
+  §12.5): not yet a runner mode. Its package needs resources
+  (`tools/hardware_validation/rep4_sprite_resources.py` `images()`, with
+  resource 2 corrupted after packing by `corrupt()`; the host tool refuses to
+  upload that file, so the smoke uploads it with `roundie_package.upload()`
+  directly). It loads four resources and a missing index, checks the
+  refusals (`REP_ERR_IO`, `REP_ERR_INVALID`, `REP_ERR_STALE`), draws a scene
+  only with `resource_draw`, and writes `sprite.txt` 12 s after the start.
 - `audio_out`: the audio output service (docs/device-services.md §12.6),
   application `rep4_audio_out` (`examples/rep4_diag_elf/audio_out.c`), run
   `--cycles` times; it plays quiet tones on the speaker. It checks describe

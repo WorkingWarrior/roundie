@@ -18,7 +18,8 @@ from roundie_time import (PRECONDITION_CODE, DeviceBusy, DeviceError, TransportE
 
 ROOT = Path(__file__).resolve().parents[1]
 PREFIX = 224
-MAX_FILE = PREFIX + 544 + 65536  # RPK2: the largest .rep.abi record
+RESOURCES_MAX = 192 * 1024  # the RPK2 resource section
+MAX_FILE = PREFIX + 544 + 65536 + RESOURCES_MAX  # RPK2: the largest .rep.abi record and section
 ID = re.compile(r"[a-z][a-z0-9]*(?:\.[a-z][a-z0-9]*)+\Z")
 VERSION = re.compile(r"(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})\Z")
 HEX64 = re.compile(r"[0-9a-f]{64}\Z")
@@ -42,6 +43,7 @@ def inspect(path, target="esp32s3.rep1"):
                         "-I" + str(ROOT / "components/roundie_packages/include"),
                         str(ROOT / "tools/validate_package.c"),
                         str(ROOT / "components/roundie_packages/format.c"),
+                        str(ROOT / "components/roundie_packages/resources.c"),
                         *roundie_elf.checker_sources(target), "-lcrypto", "-o", checker],
                        check=True, capture_output=True)
         checked = subprocess.run([checker, str(path)], capture_output=True, text=True)
@@ -58,7 +60,55 @@ def inspect(path, target="esp32s3.rep1"):
     return result
 
 
-def build(elf, output, app_id, name, version, target="esp32s3.rep1"):
+def encode_resources(images):
+    """RPK2 resource section (docs/package-format.md, "Resources") from image
+    descriptions: {"format": "i4"|"i8", "width", "height", "palette":
+    [[r, g, b, alpha], ...] (8-bit components), "pixels": [index, ...] row by
+    row}. Returns b"" for none."""
+    if not images:
+        return b""
+    if len(images) > 64:
+        raise DeviceError("at most 64 resources")
+    table = 16 + 48 * len(images)
+    entries = []
+    blobs = []
+    offset = table
+    for number, image in enumerate(images):
+        kind = image.get("format")
+        width = image.get("width")
+        height = image.get("height")
+        palette = image.get("palette", [])
+        pixels = image.get("pixels", [])
+        limit = {"i4": 16, "i8": 256}.get(kind)
+        if limit is None or not isinstance(width, int) or not isinstance(height, int) or \
+                not 1 <= width <= 65535 or not 1 <= height <= 65535:
+            raise DeviceError(f"resource {number}: format i4/i8 and a size of 1..65535")
+        if not 1 <= len(palette) <= limit or len(pixels) != width * height or \
+                any(not 0 <= value < len(palette) for value in pixels):
+            raise DeviceError(f"resource {number}: palette of 1..{limit} entries and width*height valid indices")
+        data = bytearray()
+        for red, green, blue, alpha in palette:
+            color = ((red >> 3) << 11) | ((green >> 2) << 5) | (blue >> 3)
+            data += struct.pack("<HBx", color, alpha)
+        for row in range(height):
+            values = pixels[row * width:(row + 1) * width]
+            if kind == "i8":
+                data += bytes(values)
+            else:
+                if width % 2:
+                    values = values + [0]
+                data += bytes((values[i] << 4) | values[i + 1] for i in range(0, len(values), 2))
+        entries.append(struct.pack("<BxHHHII32s", 1 if kind == "i4" else 2, len(palette), width, height, offset,
+                                   len(data), hashlib.sha256(data).digest()))
+        blobs.append(bytes(data))
+        offset += len(data)
+    section = struct.pack("<4sHHII", b"RRS1", len(images), 0, table, 0) + b"".join(entries) + b"".join(blobs)
+    if len(section) > RESOURCES_MAX:
+        raise DeviceError(f"resources take {len(section)} bytes, at most {RESOURCES_MAX}")
+    return section
+
+
+def build(elf, output, app_id, name, version, target="esp32s3.rep1", resources=()):
     valid_id(app_id)
     match = VERSION.fullmatch(version)
     if match is None or any(int(part) > 65535 for part in match.groups()):
@@ -78,15 +128,19 @@ def build(elf, output, app_id, name, version, target="esp32s3.rep1"):
         if not 48 <= len(requirements) <= 544 or len(requirements) % 16:
             raise DeviceError("ABI 4 ELF without a valid .rep.abi record")
     magic, form = (b"RPK2", 2) if requirements else (b"RPK1", 1)
-    header = struct.pack("<4sHHIIII32s8x", magic, form, 64, PREFIX + len(requirements) + len(payload), 160,
-                         len(payload), len(requirements), hashlib.sha256(payload).digest())
+    section = encode_resources(list(resources))
+    if section and not requirements:
+        raise DeviceError("resources need an ABI 4 (RPK2) package")
+    header = struct.pack("<4sHHIIII32sI4x", magic, form, 64,
+                         PREFIX + len(requirements) + len(payload) + len(section), 160,
+                         len(payload), len(requirements), hashlib.sha256(payload).digest(), len(section))
     manifest = struct.pack("<64s64s3HH16sH6x", app_id.encode("ascii"), encoded_name,
                            *(int(part) for part in match.groups()), info["abi"], target.encode("ascii"), 1)
     # Validate exact candidate before publishing the requested host artifact.
     output = Path(output)
     with tempfile.TemporaryDirectory(prefix="rep-package-build-", dir=output.parent) as temporary:
         candidate = Path(temporary) / "candidate.rpk"
-        candidate.write_bytes(header + manifest + requirements + payload)
+        candidate.write_bytes(header + manifest + requirements + payload + section)
         checked = inspect(candidate, target)
         candidate.replace(output)
     return checked
@@ -211,6 +265,8 @@ def main(argv=None):
     pack.add_argument("--name", required=True)
     pack.add_argument("--version", required=True)
     pack.add_argument("--target", choices=roundie_elf.TARGETS, default="esp32s3.rep1")
+    pack.add_argument("--resource", type=Path, action="append", default=[],
+                      help="JSON image description (encode_resources); repeat in index order")
     for name in ("inspect", "upload"):
         command = sub.add_parser(name)
         command.add_argument("file", type=Path)
@@ -227,7 +283,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         if args.command == "build":
-            result = build(args.elf, args.output, args.id, args.name, args.version, args.target)
+            images = [json.loads(path.read_text()) for path in args.resource]
+            result = build(args.elf, args.output, args.id, args.name, args.version, args.target, images)
         elif args.command == "inspect":
             result = inspect(args.file, args.target)
         else:

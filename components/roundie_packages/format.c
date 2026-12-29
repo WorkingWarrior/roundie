@@ -106,6 +106,7 @@ bool roundie_package_decode(const void *prefix, size_t available, size_t total,
     bool rpk2 = memcmp(p, "RPK2", 4) == 0 && read16(p + 4) == 2;
     uint32_t requirements = read32(p + 20);
     uint32_t elf_size = read32(p + 16);
+    uint32_t resources = read32(p + 56);
     bool requirements_valid = false;
     if (rpk1) {
         requirements_valid = requirements == 0;
@@ -113,10 +114,13 @@ bool roundie_package_decode(const void *prefix, size_t available, size_t total,
         requirements_valid = requirements >= ROUNDIE_PACKAGE_REQUIREMENTS_MIN &&
             requirements <= ROUNDIE_PACKAGE_REQUIREMENTS_MAX && requirements % 16U == 0;
     }
-    if (!requirements_valid || read16(p + 6) != ROUNDIE_PACKAGE_HEADER ||
+    /* Resources: RPK2 only; a section holds at least a header and an entry. */
+    bool resources_valid = resources == 0 ||
+        (rpk2 && resources >= ROUNDIE_RESOURCES_HEADER + ROUNDIE_RESOURCE_ENTRY && resources <= ROUNDIE_RESOURCES_MAX);
+    if (!requirements_valid || !resources_valid || read16(p + 6) != ROUNDIE_PACKAGE_HEADER ||
         read32(p + 8) != total || read32(p + 12) != ROUNDIE_PACKAGE_MANIFEST ||
         elf_size < 52 || elf_size > ROUNDIE_ELF_MAX_FILE ||
-        (uint64_t)ROUNDIE_PACKAGE_PREFIX + requirements + elf_size != total || !zero(p + 56, 8)) {
+        (uint64_t)ROUNDIE_PACKAGE_PREFIX + requirements + elf_size + resources != total || !zero(p + 60, 4)) {
         goto failed;
     }
     out->format = rpk2 ? 2 : 1;
@@ -138,6 +142,8 @@ bool roundie_package_decode(const void *prefix, size_t available, size_t total,
     out->elf_size = elf_size;
     out->requirements_size = requirements;
     out->elf_offset = ROUNDIE_PACKAGE_PREFIX + requirements;
+    out->resources_size = resources;
+    out->resources_offset = out->elf_offset + elf_size;
     memcpy(out->elf_digest, p + 24, 32);
     error[0] = '\0';
     return true;

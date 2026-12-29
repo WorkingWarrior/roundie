@@ -26,6 +26,7 @@
 #include "platform.h"
 #include "rep/rep_storage_v1.h"
 #include "roundie_elf.h"
+#include "roundie_elf_draw.h"
 #include "roundie_packages.h"
 #include "roundie_platform.h"
 #include "roundie_watchface.h"
@@ -240,6 +241,7 @@ void roundie_desktop_apps_poll(int64_t now_us)
     roundie_elf_set_allowed(atomic_load(&native_apps) && !roundie_packages_busy());
     roundie_watchface_poll(now_us);
     roundie_elf_storage4_poll(); /* this thread owns the desktop's storage */
+    roundie_elf_draw4_poll();
     while (roundie_elf_log_poll()) {
         /* the desktop console does not wait: write everything queued */
     }

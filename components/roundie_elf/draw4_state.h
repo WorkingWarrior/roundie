@@ -56,3 +56,17 @@ bool rep4_draw_take(rep4_draw_t *draw, rep4_draw_submit_t *out);
  * free. True with the FRAME_DONE event to post to the canvas. */
 bool rep4_draw_presented(rep4_draw_t *draw, uint32_t sequence, uint32_t copy_us, uint64_t now_us,
                          rep_event_v4_t *event);
+/* A loaded resource (format REP_DRAW_RESOURCE_*): `data` is the palette
+ * (palette_count entries: RGB565 u16 little endian, alpha u8, zero u8), then
+ * the rows (I4: two pixels a byte, high nibble first). */
+typedef struct {
+    uint8_t format;
+    uint16_t palette_count;
+    uint16_t width;
+    uint16_t height;
+    const uint8_t *data;
+} rep4_draw_image_t;
+/* Draws `image` with its top-left corner at (x, y) into an RGB565 frame,
+ * clipped to it; alpha 0 leaves a pixel, 255 replaces it, others blend. */
+void rep4_draw_blit(uint16_t *frame, uint32_t stride, uint16_t width, uint16_t height, int32_t x, int32_t y,
+                    const rep4_draw_image_t *image);

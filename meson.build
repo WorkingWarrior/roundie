@@ -58,6 +58,8 @@ core_sources = files(
   'components/roundie_app_ui/bridge.c',
   'components/roundie_app_ui/render.c',
   'components/roundie_packages/format.c',
+  'components/roundie_packages/resources.c',
+  'components/roundie_packages/resource_read.c',
   'components/roundie_packages/manager.c',
   'components/roundie_storage/bounded_io.c',
   'components/roundie_elf/validate.c',

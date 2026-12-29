@@ -68,6 +68,7 @@ class PackageTests(unittest.TestCase):
                             '-DPACKAGES_DIRECTORY="' + str(directory / "packages") + '"', *defines,
                             str(ROOT / "tests/test_packages.c"),
                             str(ROOT / "components/roundie_packages/format.c"),
+                            str(ROOT / "components/roundie_packages/resources.c"),
                             str(ROOT / "components/roundie_elf/validate.c"),
                             str(ROOT / "components/roundie_storage/bounded_io.c"), *sources,
                             "-lcrypto", "-o", str(executable)], check=True)
@@ -84,6 +85,51 @@ class PackageTests(unittest.TestCase):
         EOF/zero-write injected inside a 4 KiB chunk of the hash loop, ELF
         load, app data read and app data write."""
         self.run_production(vfs=True)
+
+    def test_resources(self):
+        """RPK2 resource section: built by the tool, checked by its validator
+        and read back (digest, pixel indices) by the device-side reader."""
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            env = dict(os.environ, PATH=str(TOOLCHAIN) + os.pathsep + os.environ["PATH"])
+            probe = directory / "rep4_probe_elf"
+            subprocess.run(["cmake", "-S", str(ROOT / "examples/rep4_probe_elf"), "-B", str(probe)],
+                           env=env, check=True, capture_output=True)
+            subprocess.run(["cmake", "--build", str(probe)], env=env, check=True, capture_output=True)
+            images = [dict(format="i4", width=3, height=2, palette=[[255, 0, 0, 255], [0, 255, 0, 128], [0, 0, 255, 0]],
+                           pixels=[0, 1, 2, 2, 1, 0]),
+                      dict(format="i8", width=2, height=2, palette=[[255, 255, 255, 255], [0, 0, 0, 255]],
+                           pixels=[0, 1, 1, 0])]
+            package = directory / "resources.rpk"
+            checked = roundie_package.build(probe / "probe.app.elf", package, "org.roundie.probe", "Probe", "1.0.0",
+                                            resources=images)
+            self.assertEqual((checked["format"], checked["resources"]), (2, 2))
+            data = bytearray(package.read_bytes())
+            self.assertEqual(int.from_bytes(data[56:60], "little"), checked["resources_size"])
+            # The last byte is resource 1's last pixel: flipped, its digest fails.
+            tampered = directory / "tampered.rpk"
+            data[-1] ^= 1
+            tampered.write_bytes(bytes(data))
+            with self.assertRaisesRegex(roundie_package.DeviceError, "package-resources"):
+                roundie_package.inspect(tampered)
+            for bad in (dict(images[0], pixels=[0, 1, 3, 2, 1, 0]), dict(images[0], format="i2")):
+                with self.assertRaises(roundie_package.DeviceError):
+                    roundie_package.build(probe / "probe.app.elf", directory / "bad.rpk", "org.roundie.probe",
+                                          "Probe", "1.0.0", resources=[bad])
+            executable = directory / "resources"
+            subprocess.run(["cc", "-std=gnu11", "-g", "-Wall", "-Wextra", "-Werror",
+                            "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+                            "-I" + str(ROOT / "tests/ota_mocks"), "-I" + str(ROOT / "include"),
+                            "-I" + str(ROOT / "components/roundie_elf/include"),
+                            "-I" + str(ROOT / "components/roundie_packages/include"),
+                            "-I" + str(ROOT / "components/roundie_storage/include"),
+                            str(ROOT / "tests/test_package_resources.c"),
+                            str(ROOT / "components/roundie_packages/format.c"),
+                            str(ROOT / "components/roundie_packages/resources.c"),
+                            str(ROOT / "components/roundie_packages/resource_read.c"),
+                            str(ROOT / "components/roundie_storage/bounded_io.c"),
+                            "-lcrypto", "-o", str(executable)], check=True)
+            subprocess.run([str(executable), str(package), str(tampered)], check=True, timeout=60)
 
     def test_version_identity_and_invalid_host_input(self):
         for value in ("a..b", "../hello", "org.Roundie", "org.1", "a.b/evil", "a." + "x" * 63):

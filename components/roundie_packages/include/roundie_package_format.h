@@ -11,7 +11,11 @@
  * a 32-byte header and 1..32 16-byte service declarations (docs/package-format.md). */
 #define ROUNDIE_PACKAGE_REQUIREMENTS_MIN (32U + 16U)
 #define ROUNDIE_PACKAGE_REQUIREMENTS_MAX (32U + 16U * 32U)
-#define ROUNDIE_PACKAGE_MAX (ROUNDIE_PACKAGE_PREFIX + ROUNDIE_PACKAGE_REQUIREMENTS_MAX + ROUNDIE_ELF_MAX_FILE)
+/* RPK2 may end with a resource section of S bytes (envelope offset 56;
+ * roundie_package_resources.h): 0, or 64..ROUNDIE_RESOURCES_MAX. */
+#include "roundie_package_resources.h"
+#define ROUNDIE_PACKAGE_MAX \
+    (ROUNDIE_PACKAGE_PREFIX + ROUNDIE_PACKAGE_REQUIREMENTS_MAX + ROUNDIE_ELF_MAX_FILE + ROUNDIE_RESOURCES_MAX)
 #define ROUNDIE_PACKAGE_ID 64U
 #define ROUNDIE_PACKAGE_NAME 64U
 /* Each build accepts only packages of its own target (docs/native-apps.md, N3). */
@@ -33,6 +37,8 @@ typedef struct {
     uint32_t elf_size;
     uint32_t requirements_size; /* RPK2: bytes of the .rep.abi copy; RPK1: 0 */
     uint32_t elf_offset;        /* ROUNDIE_PACKAGE_PREFIX + requirements_size */
+    uint32_t resources_size;    /* RPK2: bytes of the resource section, 0 for none */
+    uint32_t resources_offset;  /* elf_offset + elf_size */
     uint8_t elf_digest[32];
 } roundie_package_metadata_t;
 

@@ -112,8 +112,46 @@ static void test_release(void)
     assert(rep4_draw_submit(&draw, other, NULL, 0) == REP_OK);
 }
 
+/* resource_draw: I4 nibble order, clipping on every edge, alpha 0, 255 and
+ * a blend. */
+static void test_blit(void)
+{
+    /* 3x2 I4: palette 0 white opaque, 1 black half, 2 anything transparent;
+     * rows 0 1 2 / 2 1 0. */
+    const uint8_t data[3 * 4 + 2 * 2] = {
+        0xFF, 0xFF, 255, 0, 0x00, 0x00, 128, 0, 0x1F, 0x00, 0, 0, 0x01, 0x20, 0x21, 0x00,
+    };
+    rep4_draw_image_t image = {REP_DRAW_RESOURCE_I4, 3, 3, 2, data};
+    uint16_t frame[4 * 3];
+    for (uint32_t i = 0; i < 12; i++) {
+        frame[i] = 0xF800; /* red */
+    }
+    rep4_draw_blit(frame, 8, 4, 3, 0, 0, &image);
+    assert(frame[0] == 0xFFFF);           /* index 0 */
+    assert(frame[1] == 0x7800);           /* black at 128 over red: red 31 -> 15 */
+    assert(frame[2] == 0xF800);           /* transparent */
+    assert(frame[3] == 0xF800);           /* outside the image */
+    assert(frame[4] == 0xF800 && frame[5] == 0x7800 && frame[6] == 0xFFFF);
+    for (uint32_t i = 0; i < 12; i++) {
+        frame[i] = 0;
+    }
+    rep4_draw_blit(frame, 8, 4, 3, 2, 2, &image);   /* bottom right: 2x1 visible */
+    assert(frame[10] == 0xFFFF && frame[11] == 0 && frame[9] == 0);
+    rep4_draw_blit(frame, 8, 4, 3, -2, -1, &image); /* top left: column 2 of row 1 */
+    assert(frame[0] == 0xFFFF && frame[1] == 0);
+    rep4_draw_blit(frame, 8, 4, 3, 4, 0, &image);   /* fully outside */
+    rep4_draw_blit(frame, 8, 4, 3, 0, -2, &image);
+    rep4_draw_blit(frame, 8, 4, 3, INT32_MAX, INT32_MIN, &image);
+    /* I8 1x1 with a stride wider than the row. */
+    const uint8_t one[4 + 1] = {0x34, 0x12, 255, 0, 0};
+    rep4_draw_image_t pixel = {REP_DRAW_RESOURCE_I8, 1, 1, 1, one};
+    rep4_draw_blit(frame, 8, 4, 3, 3, 1, &pixel);
+    assert(frame[7] == 0x1234);
+}
+
 int main(void)
 {
+    test_blit();
     test_admit();
     test_cycle();
     test_pause();

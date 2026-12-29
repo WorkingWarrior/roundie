@@ -146,3 +146,59 @@ bool rep4_draw_presented(rep4_draw_t *draw, uint32_t sequence, uint32_t copy_us,
     memcpy(event->data, &done, sizeof(done));
     return true;
 }
+
+static uint16_t blend(uint16_t source, uint16_t destination, uint32_t alpha)
+{
+    uint32_t inverse = 255U - alpha;
+    uint32_t red = (((source >> 11) & 0x1FU) * alpha + ((destination >> 11) & 0x1FU) * inverse + 127U) / 255U;
+    uint32_t green = (((source >> 5) & 0x3FU) * alpha + ((destination >> 5) & 0x3FU) * inverse + 127U) / 255U;
+    uint32_t blue = ((source & 0x1FU) * alpha + (destination & 0x1FU) * inverse + 127U) / 255U;
+    return (uint16_t)((red << 11) | (green << 5) | blue);
+}
+
+void rep4_draw_blit(uint16_t *frame, uint32_t stride, uint16_t width, uint16_t height, int32_t x, int32_t y,
+                    const rep4_draw_image_t *image)
+{
+    /* The visible part, in image coordinates. */
+    int64_t left = x < 0 ? -(int64_t)x : 0;
+    int64_t top = y < 0 ? -(int64_t)y : 0;
+    int64_t right = image->width;
+    int64_t bottom = image->height;
+    if ((int64_t)x + right > width) {
+        right = (int64_t)width - x;
+    }
+    if ((int64_t)y + bottom > height) {
+        bottom = (int64_t)height - y;
+    }
+    if (left >= right || top >= bottom) {
+        return;
+    }
+    /* Now 0 <= left < right <= image width, likewise rows, and the visible
+     * part lies inside the frame: every value fits int32_t. */
+    const uint8_t *palette = image->data;
+    const uint8_t *pixels = palette + (uint32_t)image->palette_count * 4U;
+    uint32_t row_bytes = image->format == REP_DRAW_RESOURCE_I4 ? ((uint32_t)image->width + 1U) / 2U : image->width;
+    for (int32_t row = (int32_t)top; row < (int32_t)bottom; row++) {
+        const uint8_t *source = pixels + (uint32_t)row * row_bytes;
+        uint16_t *destination = (uint16_t *)((uint8_t *)frame + (uint32_t)(y + row) * stride);
+        for (int32_t column = (int32_t)left; column < (int32_t)right; column++) {
+            uint32_t index = 0;
+            if (image->format == REP_DRAW_RESOURCE_I4) {
+                uint8_t pair = source[column / 2];
+                index = (column % 2) == 0 ? (uint32_t)(pair >> 4) : (uint32_t)(pair & 0x0FU);
+            } else {
+                index = source[column];
+            }
+            /* Indices were checked against palette_count at load. */
+            const uint8_t *entry = palette + index * 4U;
+            uint32_t alpha = entry[2];
+            uint16_t color = (uint16_t)(entry[0] | (entry[1] << 8));
+            uint32_t at = (uint32_t)(x + column);
+            if (alpha == 255U) {
+                destination[at] = color;
+            } else if (alpha != 0U) {
+                destination[at] = blend(color, destination[at], alpha);
+            }
+        }
+    }
+}

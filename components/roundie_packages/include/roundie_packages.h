@@ -62,3 +62,9 @@ esp_err_t roundie_packages_release(const char *id);
  * no application loaded. */
 esp_err_t roundie_packages_data_read(const char *id, void *buffer, size_t capacity, size_t *length);
 esp_err_t roundie_packages_data_write(const char *id, const void *data, size_t length);
+/* The draw service's resource reader (roundie_elf_resource_reader_t,
+ * roundie_elf_draw.h; resource_read.c), registered at boot. */
+struct roundie_elf_resource;
+int32_t roundie_packages_resource_read(const char *path, uint32_t offset, uint32_t length, uint32_t index,
+                                       void *(*allocate)(size_t size), void (*release)(void *data),
+                                       struct roundie_elf_resource *out);
