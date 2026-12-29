@@ -2249,8 +2249,10 @@ ADC. The entropy of the source is not measured.
   at `FOREGROUND_APP` priority, so an application cannot hold both a media
   session and an `audio_out` stream.
 
-`network` and `http` are detailed below. **Status: PROPOSED (2026-12-29),
-waiting for the user's decision; nothing is implemented.**
+`network` and `http` are detailed below. **Status: design accepted (user
+decision, 2026-12-30): HTTPS only, the policies below, before the ABI 4
+freeze. Nothing is implemented; numbers marked proposed or estimate still
+need slice N0's measurement.**
 
 #### 12.14.1 Scope of 1.0
 
