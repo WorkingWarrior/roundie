@@ -116,9 +116,8 @@ libm = cc.find_library('m')
 libdl = cc.find_library('dl', required: false)
 
 # linux-x64.rep1 applications (docs/native-apps.md): the desktop's package
-# target, and the REP services ld.so binds their imports to.
+# target. They import nothing, so the desktop exports no symbol to them.
 native_args = ['-DROUNDIE_TARGET_LINUX_X64=1']
-rep_exports = meson.current_source_dir() / 'platform/linux/rep_exports.list'
 # Storage faults of the virtual hardware lab (platform/linux/vhw_storage.c):
 # the POSIX calls the package manager makes, as they are named after
 # _FILE_OFFSET_BITS=64.
@@ -150,7 +149,6 @@ if sdl.found() and vulkan.found() and psa.found()
              c_args: strict + native_args + ['-DPACKAGES_DIRECTORY="storage/packages"',
                                              '-DROUNDIE_APP_DATA_DIRECTORY="storage/app-data"',
                                              '-DFACES_DIRECTORY="storage/faces"'],
-             link_args: ['-Wl,--dynamic-list=' + rep_exports] + storage_wraps,
-             link_depends: rep_exports,
+             link_args: storage_wraps,
              dependencies: [lvgl_dep, sdl, vulkan, psa, threads, libm, libdl])
 endif

@@ -13,7 +13,6 @@
 #include "roundie_elf_deadline.h"
 #include "roundie_ota.h"
 #include "esp_log.h"
-#include "rep/rep_storage_v1.h"
 #include "roundie_packages.h"
 #include "roundie_bounded_io.h"
 #include "roundie_storage_mode.h"
@@ -27,8 +26,7 @@
 _Static_assert(ROUNDIE_BOOT_APP_ID == ROUNDIE_PACKAGE_ID, "BootGuard stores a whole package ID");
 
 /* Package whose application storage the loaded or last instance holds. */
-static char storage_owner[ROUNDIE_PACKAGE_ID];
-static uint8_t storage_buffer[REP_STORAGE_CAPACITY];
+static uint8_t storage_buffer[ROUNDIE_PACKAGES_DATA_CAPACITY];
 
 static bool staging_busy(void)
 {
@@ -113,27 +111,6 @@ static void reconcile(int64_t now_us)
 #endif
 }
 
-/* Flash write of the blob an unloaded instance wrote. While a package
- * transaction, an upload or a policy change blocks it, the blob stays pending;
- * no package launch is admitted until it is saved. */
-static void persist_storage(void)
-{
-    size_t length;
-    if (storage_owner[0] == '\0' || !roundie_app_runtime_allowed() || staging_busy() || roundie_elf_busy() ||
-        roundie_packages_busy() ||
-        !roundie_elf_storage_take(storage_buffer, &length)) {
-        return;
-    }
-    esp_err_t error = roundie_packages_data_write(storage_owner, storage_buffer, length);
-    if (error != ESP_OK) {
-        roundie_packages_status_t packages;
-        roundie_packages_status(&packages);
-        ESP_LOGW("app_storage", "%s: %zu bytes not saved: error %d (%s)", storage_owner, length,
-                 (int)error, packages.error);
-    }
-    storage_owner[0] = '\0';
-}
-
 void roundie_app_runtime_poll(int64_t now_us)
 {
     reconcile(now_us);
@@ -141,7 +118,6 @@ void roundie_app_runtime_poll(int64_t now_us)
     roundie_watchface_poll(now_us);
     if (!roundie_elf_busy()) {
         roundie_boot_app_loaded("", NULL);
-        persist_storage();
     }
 }
 
@@ -233,33 +209,20 @@ static void adopt_abi3_data(const char *id, const char *directory)
 int roundie_packages_execute(const char *id, uint8_t *bytes, size_t size, uint16_t abi,
                              const uint8_t elf_digest[32])
 {
+    (void)abi;
     /* Reopen admission after a package transaction has retired. Runtime still
      * checks its own policy/reservation before accepting the input. */
     reconcile(esp_timer_get_time());
-    persist_storage(); /* the previous instance's blob, before reading this one */
-    if (abi == 3) {
-        size_t length = 0;
-        esp_err_t read = roundie_packages_data_read(id, storage_buffer, sizeof(storage_buffer), &length);
-        if (read != ESP_OK) {
-            ESP_LOGW("app_storage", "%s: stored data unreadable (error %d); starting empty", id, (int)read);
-        }
-        if (!roundie_elf_storage_set(storage_buffer, length)) {
-            return ESP_ERR_INVALID_STATE; /* an earlier blob is still unsaved */
-        }
-        memcpy(storage_owner, id, strlen(id) + 1);
-    }
-    /* ABI 4 private files (section 12.12); other ABIs get none. */
+    /* The application's private files (section 12.12). Admission refuses every
+     * ABI but 4 (roundie_package_compatible). */
     char directory[sizeof(ROUNDIE_APP_DATA_DIRECTORY) + ROUNDIE_PACKAGE_ID + 1];
     snprintf(directory, sizeof(directory), "%s/%s", ROUNDIE_APP_DATA_DIRECTORY, id);
-    if (abi == 4) {
-        adopt_abi3_data(id, directory);
-    }
-    roundie_elf_storage4_bind(abi == 4 ? directory : NULL);
-    roundie_elf_deadline4_bind(abi == 4 ? id : NULL, elf_digest);
+    adopt_abi3_data(id, directory);
+    roundie_elf_storage4_bind(directory);
+    roundie_elf_deadline4_bind(id, elf_digest);
     roundie_boot_app_loaded(id, elf_digest);
-    esp_err_t error = abi == 1 ? roundie_elf_submit(bytes, size) : roundie_elf_start(bytes, size);
+    esp_err_t error = roundie_elf_start(bytes, size);
     if (error != ESP_OK) {
-        roundie_elf_storage_clear();
         roundie_boot_app_loaded("", NULL);
     }
     return error;

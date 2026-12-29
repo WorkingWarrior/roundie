@@ -31,11 +31,11 @@ add_custom_command(OUTPUT probe.app.elf probe.app.debug.elf
         probe.partial.o probe.linked.o
     COMMAND ${REP_CC} -nostdlib -nostartfiles -shared
         -Wl,--gc-sections -Wl,-e,rep_app_entry_v4 -Wl,--undefined=rep4_manifest
-        -Wl,-T,${CMAKE_CURRENT_SOURCE_DIR}/../hello_elf/text-padding.ld
+        -Wl,-T,${CMAKE_CURRENT_SOURCE_DIR}/text-padding.ld
         probe.linked.o -o probe.app.debug.elf
     COMMAND ${REP_STRIP} --strip-unneeded --remove-section=.comment
         --remove-section=.got.loc --remove-section=.dynamic
         --remove-section=.xt.lit --remove-section=.xt.prop
         --remove-section=.xtensa.info -o probe.app.elf probe.app.debug.elf
-    DEPENDS probe.c ../hello_elf/text-padding.ld ../../include/rep/rep4.h VERBATIM)
+    DEPENDS probe.c text-padding.ld ../../include/rep/rep4.h VERBATIM)
 add_custom_target(elf ALL DEPENDS probe.app.elf)

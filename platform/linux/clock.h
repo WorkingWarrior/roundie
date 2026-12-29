@@ -88,6 +88,3 @@ void roundie_desktop_time_release(void);
 /* The GUI loop advances virtual time, so its own sleeps are real. */
 void roundie_desktop_sleep_real_ms(uint32_t ms);
 
-/* app_runtime.c: the clock source registered for applications. */
-void roundie_desktop_set_app_clock_source(roundie_elf_clock_source_t source);
-roundie_elf_clock_source_t roundie_desktop_app_clock_source(void);

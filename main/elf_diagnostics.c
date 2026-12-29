@@ -114,7 +114,7 @@ failed:
     return NULL;
 }
 
-static esp_err_t operate(const roundie_ota_command_t *command, bool start)
+static esp_err_t operate(const roundie_ota_command_t *command)
 {
     if (command->operation == ROUNDIE_OTA_STATUS) {
         return ESP_OK;
@@ -152,7 +152,7 @@ static esp_err_t operate(const roundie_ota_command_t *command, bool start)
         deadline = esp_timer_get_time() + 10000000;
         return ESP_OK;
     }
-    if (command->operation == ROUNDIE_OTA_ACTIVATE) { /* RE1 spelling: RUN */
+    if (command->operation == ROUNDIE_OTA_ACTIVATE) { /* RE1 spelling: START */
         if (file >= 0) {
             return ESP_ERR_INVALID_STATE;
         }
@@ -162,10 +162,10 @@ static esp_err_t operate(const roundie_ota_command_t *command, bool start)
         if (bytes == NULL) {
             return ESP_ERR_INVALID_ARG;
         }
-        /* A development ELF of ABI 4 gets one shared private directory. */
-        roundie_elf_storage4_bind(start ? ROUNDIE_APP_DATA_DIRECTORY "/dev-elf" : NULL);
+        /* Development ELFs get one shared private directory. */
+        roundie_elf_storage4_bind(ROUNDIE_APP_DATA_DIRECTORY "/dev-elf");
         roundie_elf_deadline4_bind(NULL, NULL); /* not a package */
-        esp_err_t error = start ? roundie_elf_start(bytes, size) : roundie_elf_submit(bytes, size);
+        esp_err_t error = roundie_elf_start(bytes, size);
         if (error != ESP_OK) {
             heap_caps_free(bytes);
         }
@@ -285,7 +285,7 @@ static esp_err_t runtime_command(const char *operation)
     if (strncmp(operation, "HOLD ", 5) == 0) {
         return hold_command(operation + 5);
     }
-    static const char *const names[] = {"SUSPEND ", "RESUME ", "STOP ", "UNLOAD ", "EVENT "};
+    static const char *const names[] = {"SUSPEND ", "RESUME ", "STOP ", "UNLOAD "};
     for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
         size_t length = strlen(names[i]);
         if (strncmp(operation, names[i], length) != 0) {
@@ -295,17 +295,6 @@ static esp_err_t runtime_command(const char *operation)
         uint32_t generation;
         if (!decimal(&argument, &generation) || generation == 0) {
             return ESP_ERR_INVALID_ARG;
-        }
-        if (i == 4) {
-            uint32_t value;
-            if (*argument != ' ') {
-                return ESP_ERR_INVALID_ARG;
-            }
-            argument++;
-            if (!decimal(&argument, &value) || *argument != '\0') {
-                return ESP_ERR_INVALID_ARG;
-            }
-            return roundie_elf_post(generation, value);
         }
         if (*argument != '\0') {
             return ESP_ERR_INVALID_ARG;
@@ -629,7 +618,6 @@ void roundie_elf_command(char *line, bool discard)
      * tokenizes it. A second STATUS parse validates its exact frame/ID. */
     char runtime[128] = {0}; /* APPDATA: 8 + package id + 1 + name */
     size_t length_in = strlen(line);
-    bool start = length_in >= 20 && strncmp(line + 14, "START ", 6) == 0;
     if (length_in >= 14 && length_in - 14 < sizeof(runtime)) {
         memcpy(runtime, line + 14, length_in - 14 + 1);
     }
@@ -670,9 +658,9 @@ void roundie_elf_command(char *line, bool discard)
         budget_reply(command.id, budget_error);
         return;
     }
-    esp_err_t error = roundie_transfer_parse(line, discard, "!RE1 ", start ? "START" : "RUN", &command);
+    esp_err_t error = roundie_transfer_parse(line, discard, "!RE1 ", "START", &command);
     if (error == ESP_OK) {
-        error = operate(&command, start);
+        error = operate(&command);
     } else if (runtime[0] != '\0' && length_in >= 14) {
         char frame[21];
         memcpy(frame, line, 14);

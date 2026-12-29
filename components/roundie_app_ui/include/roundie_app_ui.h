@@ -1,7 +1,7 @@
 #pragma once
 #include <stdbool.h>
 #include <stdint.h>
-#include "rep/rep_app_v3.h"
+#include "roundie_ui_widgets.h"
 
 /* The UI canvas in pixels: the coordinate space of the launcher, system screens
  * and REP applications (ABI 2 and 3 widgets are validated against it). Part of
@@ -83,10 +83,6 @@ typedef struct {
     bool admitting;
 } roundie_ui_status_t;
 
-/* Called once, at start: `wake` runs (from the GUI task, no lock held) when
- * the GUI sets the instance's error, so the owner need not poll the status
- * for it (E5b). NULL disables it. */
-void roundie_ui_set_error_wake(void (*wake)(void));
 /* Called once, at start: `wake` runs (any task, no lock held) after a
  * command, a transition or an injected value is queued for the GUI, so the
  * GUI task need not poll the queue (E5b). NULL disables it. */
@@ -98,10 +94,8 @@ void roundie_ui_set_gui_wake(void (*wake)(void));
 void roundie_ui_set_transition_wait(void (*block)(uint32_t timeout_ms), void (*done)(void));
 /* Executor methods; pointers are validated/copied by ABI before entry. */
 bool roundie_ui_open(uint32_t generation, roundie_ui_event_sink_t sink);
-/* Version-1 requests arrive widened, with zero round fields. The caller gates
- * version 2, REP_UI_VALUE and shadow reads on REP3_CAP_ROUND_UI. */
 uint32_t roundie_ui_create(uint32_t generation, const rep_ui_widget_v2_t *widget);
-/* ABI 4 ui only (not reachable from ABI 3): a version-2 request of type
+/* A version-2 request of type
  * ROUNDIE_UI_CANVAS, a rectangle of the view (x, y, width, height inside it;
  * no text or values; options HIDDEN at most; one per view) that shows a draw
  * canvas. 0 when refused, as roundie_ui_create(). */
@@ -119,7 +113,7 @@ void roundie_ui_close_admission(uint32_t generation);
  * ownership intact. DESTROY can be retried; success is the GUI deletion barrier. */
 bool roundie_ui_transition(uint32_t generation, roundie_ui_transition_t operation);
 bool roundie_ui_retire(uint32_t generation);
-/* ABI 4 (no lifecycle SHOW barrier): queues a SHOW after the requests already
+/* Queues a SHOW after the requests already
  * queued, so the view shows once they are realised, without closing
  * admission. A HIDE transition that ran since overrides it. False when
  * refused (counted as a refusal). */
@@ -136,8 +130,6 @@ bool roundie_ui_input(uint32_t generation, uint32_t widget, uint32_t origin);
 bool roundie_ui_value_input(uint32_t generation, uint32_t widget, int32_t value, uint32_t origin);
 /* Diagnostics: one pending injected value, applied by the GUI as if touched. */
 bool roundie_ui_inject_value(uint32_t generation, uint32_t widget, int32_t value);
-bool roundie_ui_event_valid(uint32_t generation, uint32_t type, uint32_t widget, uint32_t payload);
-void roundie_ui_delivered(uint32_t generation, uint32_t latency_us);
 
 /* Bind once from existing GUI task, then pump once per GUI iteration. No ELF
  * pointer or LVGL pointer crosses the executor/GUI mailbox. */

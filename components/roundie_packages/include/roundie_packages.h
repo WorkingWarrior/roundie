@@ -60,6 +60,7 @@ esp_err_t roundie_packages_release(const char *id);
  * ESP_ERR_INVALID_CRC with length 0 and is left in place. write replaces the
  * file atomically (length 0 removes it); only for an installed package, with
  * no application loaded. */
+#define ROUNDIE_PACKAGES_DATA_CAPACITY 512U /* bytes of one stored app data blob */
 esp_err_t roundie_packages_data_read(const char *id, void *buffer, size_t capacity, size_t *length);
 esp_err_t roundie_packages_data_write(const char *id, const void *data, size_t length);
 /* The draw service's resource reader (roundie_elf_resource_reader_t,

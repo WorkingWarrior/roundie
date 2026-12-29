@@ -18,7 +18,6 @@
 #include "memory_probe.h"
 #include "stall_probe.h"
 #include "psa/crypto.h"
-#include "rep/rep_storage_v1.h"
 
 static esp_err_t transfer_command(const roundie_ota_command_t *command)
 {
@@ -81,7 +80,7 @@ static bool data_hash_command(const char *operation, const char *reply_id, esp_e
         return false;
     }
     const char *id = operation + 9;
-    static uint8_t blob[REP_STORAGE_CAPACITY];
+    static uint8_t blob[ROUNDIE_PACKAGES_DATA_CAPACITY];
     size_t length = 0;
     uint8_t digest[32] = {0};
     size_t digest_length = 0;

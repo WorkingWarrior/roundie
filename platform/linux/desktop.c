@@ -1015,14 +1015,13 @@ static void script_face_status(void)
     free(faces);
 }
 
-/* Wall-clock status and local time from the applications' clock source. */
+/* Wall-clock status and local time. */
 static void script_clock(void)
 {
     roundie_wall_clock_status_t status;
     roundie_wall_clock_status(&status);
     roundie_elf_clock_t local = {0};
-    roundie_elf_clock_source_t source = roundie_desktop_app_clock_source();
-    bool local_valid = source != NULL && source(&local);
+    bool local_valid = roundie_local_time_now(&local);
     char zone[ROUNDIE_TIME_ZONE_CAPACITY];
     roundie_local_time_zone(zone);
     printf("clock valid=%d sync=%u wall=%lld local=%d days=%u ms=%u revision=%u mono=%lld zone=%s\n",
@@ -1201,14 +1200,6 @@ static void script_step(void)
                    (unsigned)status->alloc_bytes, (int)status->control_result);
             fflush(stdout);
             free(status);
-        } else if (strcmp(command, "app-event") == 0 && sscanf(line, "%*s %d", &a) == 1 && a >= 0) {
-            /* The firmware's RE1 EVENT: a user event to the running instance. */
-            roundie_elf_status_t *status = allocate(sizeof(*status));
-            roundie_elf_status(status);
-            esp_err_t result = roundie_elf_post(status->instance, (uint32_t)a);
-            free(status);
-            printf("app-event result=%s\n", esp_err_to_name(result));
-            fflush(stdout);
         } else if (strcmp(command, "app-control") == 0 && sscanf(line, "%*s %63s", word) == 1) {
             /* RE1 SUSPEND, RESUME, STOP and UNLOAD. */
             static const char *const controls[] = {"suspend", "resume", "stop", "unload"};
@@ -1836,7 +1827,6 @@ static int run_core(SDL_Window *window, vk_present_t *present)
     roundie_local_time_init(true, roundie_wall_clock_valid);
     roundie_wall_clock_init(roundie_desktop_clock_has_rtc());
     time_start();
-    roundie_desktop_set_app_clock_source(roundie_local_time_now);
 
     pthread_t worker;
     if (pthread_create(&worker, NULL, system_worker, NULL) != 0) {

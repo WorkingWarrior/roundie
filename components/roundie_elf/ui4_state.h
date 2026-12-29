@@ -5,7 +5,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include "rep/rep4_ui.h"
-#include "rep/rep_app_v3.h"
+#include "roundie_ui_widgets.h"
 
 #define REP4_UI_WIDGETS REP_UI_WIDGET_LIMIT /* the view included */
 

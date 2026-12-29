@@ -3,7 +3,6 @@
 #include <elf.h>
 #include <stdio.h>
 #include <string.h>
-#include "rep/rep_app.h"
 
 static bool range(size_t size, uint32_t offset, uint32_t count)
 {
@@ -49,16 +48,8 @@ static bool initializer_section(const char *name)
         strcmp(name, ".dtors") == 0 || strncmp(name, ".dtors.", 7) == 0;
 }
 
-/* The ABI's own table, plus the storage and audio extensions for ABI 3. */
-static const char *const abi1_imports[] = {"rep_abi_v1", NULL};
-static const char *const abi2_imports[] = {"rep_abi_v2", NULL};
-static const char *const abi3_imports[] = {"rep_abi_v3", "rep_storage_v1", "rep_audio_v1", NULL};
-
 static const roundie_elf_abi_t abi_table[] = {
-    {1, "rep_app_entry", abi1_imports},
-    {2, "rep_app_entry_v2", abi2_imports},
-    {3, "rep_app_entry_v3", abi3_imports},
-    {REP4_ABI, "rep_app_entry_v4", NULL},
+    {REP4_ABI, "rep_app_entry_v4"},
 };
 
 const roundie_elf_abi_t *roundie_elf_abi(uint32_t abi_version)
@@ -69,33 +60,6 @@ const roundie_elf_abi_t *roundie_elf_abi(uint32_t abi_version)
         }
     }
     return NULL;
-}
-
-bool roundie_elf_import_allowed(const char *name)
-{
-    if (name == NULL) {
-        return false;
-    }
-    for (size_t i = 0; i < sizeof(abi_table) / sizeof(abi_table[0]); i++) {
-        if (roundie_elf_import_matches(name, abi_table[i].abi)) {
-            return true;
-        }
-    }
-    return false;
-}
-
-bool roundie_elf_import_matches(const char *name, uint32_t abi_version)
-{
-    const roundie_elf_abi_t *abi = roundie_elf_abi(abi_version);
-    if (name == NULL || abi == NULL || abi->imports == NULL) {
-        return false;
-    }
-    for (const char *const *import = abi->imports; *import != NULL; import++) {
-        if (strcmp(name, *import) == 0) {
-            return true;
-        }
-    }
-    return false;
 }
 
 static uint32_t read_u32(const uint8_t *bytes)
@@ -307,11 +271,8 @@ bool roundie_elf_validate_xtensa(const void *input, size_t size, roundie_elf_inf
             CHECK(name != NULL, "symbol-name-bounds");
             CHECK(ELF32_ST_TYPE(symbol.st_info) != STT_TLS, "TLS-symbol");
             if (symbol.st_shndx == SHN_UNDEF && name[0] != '\0') {
-                if (!roundie_elf_import_allowed(name) || !roundie_elf_import_matches(name, out->abi_version)) {
-                    snprintf(error, ROUNDIE_ELF_ERROR_SIZE, "import:%.64s", name);
-                    return false;
-                }
-                out->imports++;
+                snprintf(error, ROUNDIE_ELF_ERROR_SIZE, "import:%.64s", name);
+                return false;
             }
             if (strcmp(name, abi->entry_symbol) == 0) {
                 CHECK(symbol.st_value == header.e_entry && ELF32_ST_TYPE(symbol.st_info) == STT_FUNC &&
@@ -320,8 +281,7 @@ bool roundie_elf_validate_xtensa(const void *input, size_t size, roundie_elf_inf
             }
         }
     }
-    /* ABI 1-3 need a service table import; ABI 4 refused every import above. */
-    CHECK(entry_symbol && (abi->imports == NULL || out->imports > 0), "missing-entry-or-service-import");
+    CHECK(entry_symbol, "missing-entry");
     for (unsigned i = 0; i < header.e_shnum; i++) {
         Elf32_Shdr relocations = section(bytes, &header, i);
         if (relocations.sh_type != SHT_RELA) {
@@ -332,7 +292,6 @@ bool roundie_elf_validate_xtensa(const void *input, size_t size, roundie_elf_inf
               (relocations.sh_offset & 3U) == 0, "relocation-table");
         Elf32_Shdr symbols = section(bytes, &header, relocations.sh_link);
         CHECK(symbols.sh_type == SHT_DYNSYM || symbols.sh_type == SHT_SYMTAB, "relocation-symbols");
-        Elf32_Shdr strings = section(bytes, &header, symbols.sh_link);
         out->relocations += relocations.sh_size / sizeof(Elf32_Rela);
         CHECK(out->relocations <= 1024, "relocation-limit");
         for (unsigned j = 0; j < relocations.sh_size / sizeof(Elf32_Rela); j++) {
@@ -352,12 +311,8 @@ bool roundie_elf_validate_xtensa(const void *input, size_t size, roundie_elf_inf
                 uint32_t value;
                 memcpy(&value, bytes + destination->offset + relocation.r_offset - destination->address, 4);
                 CHECK(mapped(out, value, 1) >= 0, "relative-value");
-            } else if (type == 3 || type == 4) {
-                Elf32_Sym symbol;
-                memcpy(&symbol, bytes + symbols.sh_offset + symbol_index * sizeof(symbol), sizeof(symbol));
-                const char *name = string(bytes, &strings, symbol.st_name);
-                CHECK(symbol.st_shndx == SHN_UNDEF && symbol.st_value == 0 &&
-                      roundie_elf_import_allowed(name), "relocation-import");
+            } else {
+                CHECK(type == 2, "relocation-import"); /* GLOB_DAT and JMP_SLOT bind an import */
             }
         }
     }

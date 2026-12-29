@@ -24,7 +24,6 @@
 #include <unistd.h>
 #include "esp_log.h"
 #include "platform.h"
-#include "rep/rep_storage_v1.h"
 #include "roundie_elf.h"
 #include "roundie_elf_draw.h"
 #include "roundie_packages.h"
@@ -43,11 +42,8 @@ static const int fault_signals[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE};
 static struct sigaction previous_actions[sizeof(fault_signals) / sizeof(fault_signals[0])];
 
 static atomic_bool native_apps;
-static _Atomic(roundie_elf_clock_source_t) clock_source;
 
 /* Worker only: package whose application storage the loaded or last instance holds. */
-static char storage_owner[ROUNDIE_PACKAGE_ID];
-static uint8_t storage_buffer[REP_STORAGE_CAPACITY];
 static int64_t stall_reported;
 /* Worker writes, the fault handler reads: the package the marker names. */
 static char loaded_id[ROUNDIE_PACKAGE_ID];
@@ -218,24 +214,6 @@ bool roundie_desktop_apps_enabled(void)
     return atomic_load(&native_apps);
 }
 
-/* Flash write of the blob an unloaded instance wrote, as on the board. */
-static void persist_storage(void)
-{
-    size_t length;
-    if (storage_owner[0] == '\0' || roundie_elf_busy() || roundie_packages_busy() ||
-        !roundie_elf_storage_take(storage_buffer, &length)) {
-        return;
-    }
-    esp_err_t error = roundie_packages_data_write(storage_owner, storage_buffer, length);
-    if (error != ESP_OK) {
-        roundie_packages_status_t packages;
-        roundie_packages_status(&packages);
-        ESP_LOGW("app_storage", "%s: %zu bytes not saved: error %d (%s)", storage_owner, length,
-                 (int)error, packages.error);
-    }
-    storage_owner[0] = '\0';
-}
-
 void roundie_desktop_apps_poll(int64_t now_us)
 {
     roundie_elf_set_allowed(atomic_load(&native_apps) && !roundie_packages_busy());
@@ -247,7 +225,6 @@ void roundie_desktop_apps_poll(int64_t now_us)
     }
     if (!roundie_elf_busy()) {
         clear_loaded();
-        persist_storage();
     }
     int64_t since = roundie_elf_executor_busy_since();
     if (since != 0 && now_us - since >= STALL_REPORT_US && since != stall_reported) {
@@ -347,47 +324,24 @@ void roundie_packages_free(void *memory)
 int roundie_packages_execute(const char *id, uint8_t *bytes, size_t size, uint16_t abi,
                              const uint8_t elf_digest[32])
 {
+    (void)abi;
     (void)elf_digest;
     if (!atomic_load(&native_apps)) {
         ESP_LOGW("elf", "%s: native applications are disabled; start the desktop with --native-apps", id);
         return ESP_ERR_NOT_SUPPORTED;
     }
     roundie_elf_set_allowed(!roundie_packages_busy());
-    persist_storage(); /* the previous instance's blob, before reading this one */
-    if (abi == 3) {
-        size_t length = 0;
-        esp_err_t read = roundie_packages_data_read(id, storage_buffer, sizeof(storage_buffer), &length);
-        if (read != ESP_OK) {
-            ESP_LOGW("app_storage", "%s: stored data unreadable (error %d); starting empty", id, (int)read);
-        }
-        if (!roundie_elf_storage_set(storage_buffer, length)) {
-            return ESP_ERR_INVALID_STATE; /* an earlier blob is still unsaved */
-        }
-        memcpy(storage_owner, id, strlen(id) + 1);
-    }
-    /* ABI 4 private files (section 12.12); other ABIs get none. */
+    /* The application's private files (section 12.12). Admission refuses every
+     * ABI but 4 (roundie_package_compatible). */
     char directory[sizeof(ROUNDIE_APP_DATA_DIRECTORY) + ROUNDIE_PACKAGE_ID + 1];
     snprintf(directory, sizeof(directory), "%s/%s", ROUNDIE_APP_DATA_DIRECTORY, id);
-    roundie_elf_storage4_bind(abi == 4 ? directory : NULL);
+    roundie_elf_storage4_bind(directory);
     mark_loaded(id);
-    esp_err_t error = abi == 1 ? roundie_elf_submit(bytes, size) : roundie_elf_start(bytes, size);
+    esp_err_t error = roundie_elf_start(bytes, size);
     if (error != ESP_OK) {
-        roundie_elf_storage_clear();
         clear_loaded();
     }
     return error;
-}
-
-/* Kept for the script's clock command: the source applications get. */
-void roundie_desktop_set_app_clock_source(roundie_elf_clock_source_t source)
-{
-    atomic_store(&clock_source, source);
-    roundie_elf_set_clock_source(source);
-}
-
-roundie_elf_clock_source_t roundie_desktop_app_clock_source(void)
-{
-    return atomic_load(&clock_source);
 }
 
 const char *esp_err_to_name(esp_err_t code)

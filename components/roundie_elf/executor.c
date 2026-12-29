@@ -291,12 +291,11 @@ static void execute(void *unused)
     }
 }
 
-static esp_err_t submit(uint8_t *bytes, size_t size, uint32_t abi_version)
+static esp_err_t submit(uint8_t *bytes, size_t size)
 {
     roundie_elf_info_t info;
     char error[ROUNDIE_ELF_ERROR_SIZE];
-    if (!roundie_elf_validate(bytes, size, &info, error) ||
-        (info.abi_version != abi_version && !(abi_version == 2 && (info.abi_version == 3 || info.abi_version == 4)))) {
+    if (!roundie_elf_validate(bytes, size, &info, error)) {
         return ESP_ERR_INVALID_ARG;
     }
     if (atomic_load(&guard_state) == GUARD_FAILED) {
@@ -349,12 +348,7 @@ static esp_err_t submit(uint8_t *bytes, size_t size, uint32_t abi_version)
     return ESP_OK;
 }
 
-esp_err_t roundie_elf_submit(uint8_t *bytes, size_t size)
-{
-    return submit(bytes, size, 1);
-}
-
 esp_err_t roundie_elf_start(uint8_t *bytes, size_t size)
 {
-    return submit(bytes, size, 2);
+    return submit(bytes, size);
 }

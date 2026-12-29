@@ -7,7 +7,6 @@ static roundie_lock_t lock = ROUNDIE_LOCK_INITIALIZER;
 static roundie_thread_t gui;
 static roundie_ui_status_t status;
 static roundie_ui_event_sink_t event_sink;
-static void (*error_wake)(void); /* roundie_ui_set_error_wake() */
 static void (*_Atomic gui_wake)(void); /* roundie_ui_set_gui_wake() */
 /* roundie_ui_set_transition_wait(): the transition caller blocks in
  * transition_block until the GUI calls transition_done (E5b.1). */
@@ -310,13 +309,6 @@ void roundie_ui_set_transition_wait(void (*block)(uint32_t timeout_ms), void (*d
 {
     atomic_store(&transition_done, done);
     atomic_store(&transition_block, block);
-}
-
-void roundie_ui_set_error_wake(void (*wake)(void))
-{
-    roundie_lock(&lock);
-    error_wake = wake;
-    roundie_unlock(&lock);
 }
 
 bool roundie_ui_open(uint32_t generation, roundie_ui_event_sink_t sink)
@@ -688,29 +680,6 @@ static bool value_valid(int index, int32_t value)
     return false;
 }
 
-/* At delivery. LIST/ARC_SLIDER events describe state: one superseded by a later
- * commit (input or applied request) is stale. A DIALOG choice is an action and
- * the dialog hides itself, so it stays valid while the widget is enabled. */
-bool roundie_ui_event_valid(uint32_t generation, uint32_t type, uint32_t widget, uint32_t payload)
-{
-    roundie_lock(&lock);
-    bool valid = false;
-    if (type == REP3_EVENT_BUTTON) {
-        valid = input_valid(generation, widget);
-    } else if (type == REP3_EVENT_VALUE) {
-        int index = find(widget);
-        if (index >= 0 && slots[index].type == REP_UI_DIALOG) {
-            valid = admission(generation) && status.foreground && slots[index].ready &&
-                slots[index].enabled && (int32_t)payload == slots[index].committed;
-        } else {
-            valid = target_valid(generation, index) && round_type(slots[index].type) &&
-                (int32_t)payload == slots[index].committed;
-        }
-    }
-    roundie_unlock(&lock);
-    return valid;
-}
-
 bool roundie_ui_input(uint32_t generation, uint32_t widget, uint32_t origin)
 {
     roundie_lock(&lock);
@@ -805,16 +774,6 @@ bool roundie_ui_inject_value(uint32_t generation, uint32_t widget, int32_t value
     roundie_unlock(&lock);
     wake_gui(); /* the GUI picks the work up now (E5b) */
     return valid;
-}
-
-void roundie_ui_delivered(uint32_t generation, uint32_t latency_us)
-{
-    roundie_lock(&lock);
-    if (generation == status.generation) {
-        status.delivered++;
-        maximum(&status.input_latency_max_us, latency_us);
-    }
-    roundie_unlock(&lock);
 }
 
 void roundie_ui_gui_bind(void)
@@ -942,7 +901,6 @@ void roundie_ui_gui_pump(void)
         uint32_t pool_before;
         uint32_t pool_free;
         uint32_t objects;
-        void (*raised)(void) = NULL;
         roundie_ui_render_metrics(&pool_before, &pool_free, &objects);
         roundie_lock(&lock);
         status.pool_before = pool_before;
@@ -989,9 +947,6 @@ void roundie_ui_gui_pump(void)
                 status.text_hash = hash;
             }
         } else {
-            if (status.error == 0) {
-                raised = error_wake;
-            }
             status.failed++;
             status.error = -1;
             status.admitting = false;
@@ -1001,9 +956,6 @@ void roundie_ui_gui_pump(void)
         status.lvgl_bytes = bytes;
         maximum(&status.lvgl_peak, bytes);
         roundie_unlock(&lock);
-        if (raised != NULL) {
-            raised(); /* outside the lock: the owner's wake may take its own */
-        }
     }
 }
 
