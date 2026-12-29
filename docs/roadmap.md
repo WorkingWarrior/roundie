@@ -302,6 +302,8 @@ Użytkownik przyjął wnioski [przeglądu zgodności architektury](architecture-
 
 **Kryteria przebiegu (zapisane przed pomiarem).** `rep4_allsvc10`: 0 FAIL w raporcie; 0 underrunów i overrunów audio; 0 zgubionych zdarzeń; 0 przekroczeń budżetu callbacka; największa przerwa zadania GUI (watchdog, RS1 `IOSTAT`, od gotowości aplikacji do końca przebiegu) ≤ 51 ms; minimum wolnej pamięci wewnętrznej ≥ 65536 B; po wyładowaniu pamięć wraca (±1 KB wewnętrznej, PSRAM bez ubytku); brak resetu, `app_faults` 0.
 
+**Wynik (2026-12-30, 1.85B, 0.3.254-campaign, `trace-archive/campaign/`).** 10 min: 1834 PASS, 0 FAIL; audio 19 MB w każdą stronę bez underrunów i overrunów; 0 zgubionych zdarzeń, 0 przekroczeń budżetu (callback maks. 16,3 ms, latencja maks. 25,4 ms); największa przerwa GUI 27,0 ms; minimum pamięci wewnętrznej 75 216 B; brak resetu. **Jedno kryterium niespełnione w zapisanym brzmieniu:** wolny PSRAM po wyładowaniu był o 131 KB niższy niż tuż po starcie. Dwa kolejne przebiegi po 30 s w tym samym starcie nie zmieniły go (6 977 944 B przed i po), więc to jednorazowa alokacja przy pierwszym uruchomieniu aplikacji, nie wyciek. W trakcie przebiegu wystąpił jeden błąd `i2c.master: I2C transaction timeout`, po którym nieudany był jeden odczyt IMU; aplikacja go nie odczuła.
+
 ## EABI-F — uporządkowanie kontraktu przed zamrożeniem
 
 **Zakres.** Przegląd §16, pozycje 1–8, oraz poprawki dokumentacji D12, zgodnie z decyzjami powyżej. Bramka: testy hosta, mutacje zmienionych sprawdzeń, sześć wariantów firmware i desktop, 1.85B. **M.**
