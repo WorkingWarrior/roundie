@@ -20,6 +20,7 @@
 #include "esp_log.h"
 #include "esp_ota_ops.h"
 #include "esp_psram.h"
+#include "esp_random.h"
 #include "esp_system.h"
 #include "esp_task_wdt.h"
 #include "esp_timer.h"
@@ -45,6 +46,7 @@
 #include "roundie_elf_input.h"
 #include "roundie_elf_ui.h"
 #include "roundie_elf_draw.h"
+#include "roundie_elf_random.h"
 #include "roundie_packages.h"
 #include "roundie_motion_sampler.h"
 #include "watchdog_gap.h"
@@ -1793,6 +1795,8 @@ void app_main(void)
     /* Package resources (resource_load): io_worker reads them. */
     roundie_elf_draw4_set_resource_reader(roundie_packages_resource_read);
     roundie_elf_draw4_configure(CANVAS_WIDTH, CANVAS_HEIGHT);
+    /* ABI 4 random service (section 12.13): the hardware generator. */
+    roundie_elf_random4_configure(esp_fill_random);
     if (!roundie_recovery_active() && !storage_mode) {
         motion4_start(board);
     }

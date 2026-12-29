@@ -28,6 +28,8 @@
 #include "roundie_elf_input.h"
 #include "roundie_elf_ui.h"
 #include "roundie_elf_draw.h"
+#include "roundie_elf_random.h"
+#include <sys/random.h>
 #include "roundie_elf_audio.h"
 #include "rep/rep4_power.h"
 #include "roundie_launcher.h"
@@ -1799,6 +1801,7 @@ static int run_core(SDL_Window *window, vk_present_t *present)
     roundie_elf_ui4_configure(ROUNDIE_UI_WIDTH, ROUNDIE_UI_HEIGHT);
     roundie_elf_draw4_set_resource_reader(roundie_packages_resource_read);
     roundie_elf_draw4_configure(ROUNDIE_UI_WIDTH, ROUNDIE_UI_HEIGHT);
+    roundie_elf_random4_configure(desktop_random);
     roundie_elf_power4_configure(REP_POWER_F_LEASE_KEEP_SCREEN_ON | REP_POWER_F_LEASE_BRIGHTNESS);
     roundie_power_gui_bind(gui.board, &brightness_percent, roundie_time_us());
     /* The firmware's time startup (main.c): zone, then wall clock, then the
@@ -1893,6 +1896,17 @@ static int run_core(SDL_Window *window, vk_present_t *present)
         exit_code = 1;
     }
     return exit_code;
+}
+
+static void desktop_random(void *buffer, size_t length)
+{
+    for (size_t done = 0; done < length;) {
+        ssize_t got = getrandom((char *)buffer + done, length - done, 0);
+        if (got <= 0) {
+            abort();
+        }
+        done += (size_t)got;
+    }
 }
 
 int main(int argc, char **argv)

@@ -236,6 +236,10 @@ python3 tools/hardware_validation/run_rep4_diag.py --port /tmp/roundie.tty --log
   `DIAG ui ready gen=G button=B list=L slider=S edge=E`. The smoke injects
   `UI PRESS` and `UI VALUE` for those ids (`tools/roundie_ui.py`, one
   injection at a time; not touch) and reads `ui.txt` 10 s after the start.
+- `rep4_random` (`examples/rep4_diag_elf/random.c`): not a runner mode. The
+  refusals of the random service, `fill` and 6000 dice throws; report
+  `random.txt`. Its `start` callback takes about 166 ms on the 1.85B, over the
+  100 ms budget (all the throws run in it).
 - `rep4_allsvc` (`examples/rep4_diag_elf/allsvc.c`): not a runner mode. Every
   ABI 4 service at once for 30 s: a `ui` view with a `CANVAS` widget drawn
   with a package resource, `audio_out` and `audio_in` at 16 kHz, motion,

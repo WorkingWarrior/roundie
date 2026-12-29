@@ -82,6 +82,8 @@ core_sources = files(
   'components/roundie_elf/input4_state.c',
   'components/roundie_elf/draw4.c',
   'components/roundie_elf/draw4_state.c',
+  'components/roundie_elf/random4.c',
+  'components/roundie_elf/random4_state.c',
   'components/roundie_elf/ui4.c',
   'components/roundie_elf/ui4_state.c',
   'components/roundie_elf/rep4_events.c',

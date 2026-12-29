@@ -2153,8 +2153,13 @@ subset of the above, chosen to prove the §8.2 contracts before the full file AP
 ### 12.13 `settings`, `random`
 
 `settings`: read-only domain written by Manager (E3), state with change events.
-`random`: `fill(buffer, length)` and `uniform(min, max, &out)`; not a claim of
-cryptographic quality until E1 measures the source.
+`random` 1.0 (IMPLEMENTED, E1, 2026-12-29; `rep4_random.h`): `fill(buffer,
+length)` (1..4096 bytes) and `uniform(min, max, &out)` (both ends included,
+rejection sampling, no modulo bias). Source: `esp_fill_random` on the device,
+`getrandom` on the desktop. Not for cryptography: with Wi-Fi off the ESP32-S3
+generator has no RF entropy, and the SAR ADC source
+(`bootloader_random_enable`) is not used because it conflicts with I2S and the
+ADC. The entropy of the source is not measured.
 
 ### 12.14 `network`, `http`, `media`
 

@@ -121,6 +121,8 @@ Instalacja weryfikuje pełny SHA-256 i ELF w stagingu, zapisuje nowy artefakt i 
 
 ## E1 — losowość
 
+**Stan (2026-12-29): wykonane na 1.85B.** Usługa `random` 1.0 w ABI 4 (nie `rep_random` z ABI 3), aplikacja Moneta (`examples/coin_elf`) i diagnostyka `rep4_random` (15 PASS, 0 FAIL, 6000 rzutów; 0.3.237-e1, `trace-archive/e1/`); Moneta: 6 wstrzykniętych naciśnięć, obie strony monety. Otwarte: prawdziwy dotyk, 1.75C (brak płytki), deklaracje usług w Managerze (Manager nie czyta ich dla żadnej usługi ABI 4).
+
 **Zakres.** Moduł `rep_random` z ograniczonym `fill` i równomiernym losowaniem z podanego zakresu. Backend platformowy działa także przy wyłączonym RF. Deklaracje wymagań i użycia usługi są widoczne w Managerze. Aplikacją jest Moneta.
 
 **Bramka.** Obie płytki działają offline. Aplikacja losuje wynik, a testy sprawdzają za małe bufory i błędne zakresy. Brak pozostawionych zasobów po wyładowaniu. Test rozkładu nie stanowi oceny entropii kryptograficznej.
