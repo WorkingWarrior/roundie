@@ -60,6 +60,7 @@ typedef struct {
     uint32_t deadline_wakes;  /* of those, the timer set for a deadline or alarm */
     int64_t last_deadline_wake_us; /* esp_timer time of the last, 0: none */
     uint32_t deadline_alert_ms;    /* from that wake to its notification, 0: none yet */
+    int32_t clock_correction_ms;   /* last step of the system time after a sleep */
     uint32_t other_wakes;     /* completed sleeps woken by anything else */
     int64_t awake_total_us;   /* awake gaps between consecutive sleeps */
     uint32_t awake_gaps;

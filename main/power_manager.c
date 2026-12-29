@@ -1,4 +1,6 @@
 #include "power_manager.h"
+#include "roundie_clock_port.h"
+#include "roundie_rtc_time.h"
 #include "roundie_elf_deadline.h"
 #include "roundie_storage_mode.h"
 #include "sdkconfig.h"
@@ -210,6 +212,32 @@ static void finish_sleep(bool user_wake, roundie_power_refusal_t refusal, esp_er
     portEXIT_CRITICAL(&roundie_power_shared.lock);
 }
 
+/* The battery-backed RTC as the reference for the sleep clock: reads it at the
+ * change of a second (its resolution) together with the system time. False on
+ * a board without one or with an invalid one. At most about 1 s. */
+static bool reference_edge(roundie_board_t *board, int64_t *rtc_s, int64_t *system_us)
+{
+    roundie_rtc_sample_t sample;
+    int64_t first = 0;
+    for (unsigned attempt = 0; attempt < 120U; attempt++) {
+        roundie_board_rtc_read(board, &sample);
+        int64_t seconds = 0;
+        if (sample.state != ROUNDIE_SENSOR_VALID || sample.oscillator_stopped ||
+            !roundie_rtc_unix_seconds(&sample.time, &seconds)) {
+            return false;
+        }
+        if (attempt == 0) {
+            first = seconds;
+        } else if (seconds != first) {
+            *rtc_s = seconds;
+            *system_us = roundie_clock_port_wall_us();
+            return true;
+        }
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    return false;
+}
+
 static void light_sleep(roundie_board_t *board, uint32_t limit_s)
 {
     ESP_LOGI(TAG, "Entering light sleep; USB Serial/JTAG is unavailable until wake");
@@ -222,8 +250,12 @@ static void light_sleep(roundie_board_t *board, uint32_t limit_s)
     /* Every sleep (menu, safety, diagnostics) wakes by the next armed deadline
      * or alarm: a timer wake keeps the screen off, and the notification turns
      * it on (section 12.11). At least 1 s, for one that is already due. */
+    int64_t rtc_before = 0;
+    int64_t system_before = 0;
+    bool has_reference = reference_edge(board, &rtc_before, &system_before);
     bool for_deadline = false;
-    uint64_t timer_us = roundie_power_sleep_timer_us(limit_s, roundie_elf_deadline4_until_us(), &for_deadline);
+    uint64_t timer_us = roundie_power_sleep_timer_us(limit_s, roundie_elf_deadline4_until_us(), has_reference,
+                                                     &for_deadline);
     if (error == ESP_OK && timer_us > 0) {
         error = esp_sleep_enable_timer_wakeup(timer_us);
     }
@@ -271,6 +303,20 @@ static void light_sleep(roundie_board_t *board, uint32_t limit_s)
     roundie_pm_woke(&roundie_power_shared.pm, causes, user_wake, error != ESP_OK, slept_us, esp_timer_get_time());
     portEXIT_CRITICAL(&roundie_power_shared.lock);
     finish_sleep(user_wake, ROUNDIE_POWER_ALLOWED, error);
+    /* After the GUI was released: the sleep clock's drift against the RTC is
+     * taken out of the system time and of the relative deadlines. */
+    int64_t rtc_after = 0;
+    int64_t system_after = 0;
+    if (error == ESP_OK && has_reference && reference_edge(board, &rtc_after, &system_after)) {
+        int64_t drift = roundie_power_sleep_error_us((rtc_after - rtc_before) * 1000000, system_after - system_before);
+        if (drift != 0 && roundie_clock_port_wall_adjust(-drift)) {
+            roundie_elf_deadline4_correct(drift);
+            portENTER_CRITICAL(&roundie_power_shared.lock);
+            roundie_power_shared.clock_correction_ms = (int32_t)(-drift / 1000);
+            portEXIT_CRITICAL(&roundie_power_shared.lock);
+            ESP_LOGI(TAG, "Sleep clock corrected by %" PRId64 " ms", -drift / 1000);
+        }
+    }
     ESP_LOGI(TAG, "Light sleep %" PRId64 " ms, wake causes 0x%08" PRIx32 ", result %s",
              slept_us / 1000, causes, esp_err_to_name(error));
 }
@@ -677,6 +723,7 @@ void roundie_power_command(char *line, bool discard)
     roundie_pm_t pm = roundie_power_shared.pm;
     uint32_t deadline_wakes = roundie_power_shared.deadline_wakes;
     uint32_t deadline_alert_ms = roundie_power_shared.deadline_alert_ms;
+    int32_t clock_correction_ms = roundie_power_shared.clock_correction_ms;
     uint32_t owners = 0;
     uint32_t held = roundie_power_inhibit_held(&roundie_power_shared.inhibitors, &owners);
     uint32_t kinds = roundie_power_inhibit_active(&roundie_power_shared.inhibitors);
@@ -693,7 +740,7 @@ void roundie_power_command(char *line, bool discard)
         "\"pm\":\"%s\",\"pm_from\":\"%s\",\"pm_age_ms\":%" PRId64 ",\"transitions\":%" PRIu32 ","
         "\"rejected\":%" PRIu32 ",\"attempts\":%" PRIu32 ",\"refused\":%" PRIu32 ",\"last_refusal\":\"%s\","
         "\"admission\":\"%s\",\"light_sleeps\":%" PRIu32 ",\"user_wakes\":%" PRIu32 ",\"timer_wakes\":%" PRIu32 ","
-        "\"deadline_wakes\":%" PRIu32 ",\"deadline_alert_ms\":%" PRIu32 ",\"sleep_errors\":%" PRIu32 ",\"t_active_ms\":%" PRId64 ",\"t_screen_off_ms\":%" PRId64 ","
+        "\"deadline_wakes\":%" PRIu32 ",\"deadline_alert_ms\":%" PRIu32 ",\"clock_correction_ms\":%" PRId32 ",\"sleep_errors\":%" PRIu32 ",\"t_active_ms\":%" PRId64 ",\"t_screen_off_ms\":%" PRId64 ","
         "\"t_light_sleep_ms\":%" PRId64 ",\"t_pending_ms\":%" PRId64 ",\"t_resuming_ms\":%" PRId64 ","
         "\"suspend_ms\":%" PRId64 ",\"suspend_max_ms\":%" PRId64 ",\"resume_ms\":%" PRId64 ",\"resume_max_ms\":%" PRId64 ","
         "\"inhibitors\":%" PRIu32 ",\"inhibit_kinds\":%" PRIu32 ",\"inhibit_owners\":%" PRIu32 ","
@@ -707,7 +754,7 @@ void roundie_power_command(char *line, bool discard)
         roundie_pm_state_name(pm.state), roundie_pm_state_name(pm.last_from),
         (now_us - pm.last_transition_us) / 1000, pm.transitions, pm.rejected, pm.attempts, pm.refused,
         roundie_power_refusal_name(pm.last_refusal), roundie_power_refusal_name(admission), pm.light_sleeps,
-        pm.user_wakes, pm.timer_wakes, deadline_wakes, deadline_alert_ms, pm.sleep_errors,
+        pm.user_wakes, pm.timer_wakes, deadline_wakes, deadline_alert_ms, clock_correction_ms, pm.sleep_errors,
         roundie_pm_time_in(&pm, ROUNDIE_PM_ACTIVE, now_us) / 1000,
         roundie_pm_time_in(&pm, ROUNDIE_PM_SCREEN_OFF, now_us) / 1000,
         roundie_pm_time_in(&pm, ROUNDIE_PM_LIGHT_SLEEP, now_us) / 1000,

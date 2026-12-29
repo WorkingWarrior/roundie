@@ -161,14 +161,28 @@ void roundie_power_woke(roundie_power_t *power, int64_t now_us, bool user_wake)
     }
 }
 
-uint64_t roundie_power_sleep_timer_us(uint32_t limit_s, int64_t due_us, bool *for_deadline)
+uint64_t roundie_power_sleep_timer_us(uint32_t limit_s, int64_t due_us, bool has_reference, bool *for_deadline)
 {
     uint64_t timer_us = (uint64_t)limit_s * 1000000U;
     *for_deadline = due_us >= 0 && (timer_us == 0 || (uint64_t)due_us < timer_us);
     if (*for_deadline) {
+        if (has_reference) {
+            int64_t margin = due_us / 50 > 2000000 ? due_us / 50 : 2000000;
+            due_us -= margin;
+        }
         timer_us = due_us > 1000000 ? (uint64_t)due_us : 1000000U;
     }
     return timer_us;
+}
+
+int64_t roundie_power_sleep_error_us(int64_t reference_us, int64_t measured_us)
+{
+    int64_t error = measured_us - reference_us;
+    int64_t magnitude = error < 0 ? -error : error;
+    if (reference_us < 0 || magnitude < 200000 || magnitude > reference_us / 20 + 2000000) {
+        return 0;
+    }
+    return error;
 }
 
 roundie_power_refusal_t roundie_power_sleep_refusal(const roundie_power_conditions_t *conditions)

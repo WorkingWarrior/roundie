@@ -71,6 +71,9 @@ void roundie_elf_deadline4_purge(const char *package, const uint8_t digest[32]);
  * sleep must wake by then. An alarm does not count while the time is unknown
  * (it could not fire). */
 int64_t roundie_elf_deadline4_until_us(void);
+/* The sleep clock (the port's clock_us) ran `error_us` fast during a light
+ * sleep: relative deadlines move so that they fire after the real time. */
+void roundie_elf_deadline4_correct(int64_t error_us);
 /* GUI task: fires what is due. Returns the oldest unacknowledged FIRED record
  * (copied) and whether it fired in this call; false without one. */
 bool roundie_elf_deadline4_poll(roundie_deadline_record_t *out, bool *fired_now);

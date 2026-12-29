@@ -88,6 +88,13 @@ int main(void)
     assert(rep4_deadline_until(&table, 8000000, noon - 3600) == 0);
     assert(rep4_deadline_until(&table, 0, noon - 3600) == 7000000);
     assert(rep4_deadline_cancel(&table, "p", "k1", 2) == REP_OK);
+    /* A sleep clock found fast: relative deadlines move, alarms do not. */
+    assert(rep4_deadline_arm(&table, "p", a, "k9", 2, 5000000) == REP_OK);
+    rep4_deadline_shift(&table, 9000000);
+    assert(rep4_deadline_until(&table, 0, -1) == 14000000);
+    assert(rep4_deadline_until(&table, 0, noon - 3600) == 14000000);
+    assert(rep4_deadline_cancel(&table, "p", "k9", 2) == REP_OK);
+    assert(rep4_deadline_until(&table, 0, noon - 3600) == 3600000000LL);
     static roundie_deadline_store_t store;
     rep4_deadline_export(&table, &store);
     assert(store.count == 1 && store.version == 1);

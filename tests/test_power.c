@@ -244,14 +244,25 @@ static void next_deadline(void)
 static void sleep_timer(void)
 {
     bool deadline = true;
-    assert(roundie_power_sleep_timer_us(300, -1, &deadline) == 300000000U && !deadline);
-    assert(roundie_power_sleep_timer_us(0, -1, &deadline) == 0 && !deadline);
-    assert(roundie_power_sleep_timer_us(300, 80000000, &deadline) == 80000000U && deadline);
-    assert(roundie_power_sleep_timer_us(0, 80000000, &deadline) == 80000000U && deadline);
-    assert(roundie_power_sleep_timer_us(60, 80000000, &deadline) == 60000000U && !deadline);
-    assert(roundie_power_sleep_timer_us(60, 60000000, &deadline) == 60000000U && !deadline);
-    assert(roundie_power_sleep_timer_us(300, 0, &deadline) == 1000000U && deadline); /* overdue */
-    assert(roundie_power_sleep_timer_us(300, 500, &deadline) == 1000000U && deadline);
+    assert(roundie_power_sleep_timer_us(300, -1, false, &deadline) == 300000000U && !deadline);
+    assert(roundie_power_sleep_timer_us(0, -1, false, &deadline) == 0 && !deadline);
+    assert(roundie_power_sleep_timer_us(300, 80000000, false, &deadline) == 80000000U && deadline);
+    assert(roundie_power_sleep_timer_us(0, 80000000, false, &deadline) == 80000000U && deadline);
+    assert(roundie_power_sleep_timer_us(60, 80000000, false, &deadline) == 60000000U && !deadline);
+    assert(roundie_power_sleep_timer_us(60, 60000000, false, &deadline) == 60000000U && !deadline);
+    assert(roundie_power_sleep_timer_us(300, 0, false, &deadline) == 1000000U && deadline); /* overdue */
+    assert(roundie_power_sleep_timer_us(300, 500, false, &deadline) == 1000000U && deadline);
+    /* With a reference clock: early by 2 s, or 2 % of a long wait. */
+    assert(roundie_power_sleep_timer_us(300, 80000000, true, &deadline) == 78000000U && deadline);
+    assert(roundie_power_sleep_timer_us(3600, 1500000000, true, &deadline) == 1470000000U && deadline);
+    assert(roundie_power_sleep_timer_us(300, 2500000, true, &deadline) == 1000000U && deadline);
+    assert(roundie_power_sleep_timer_us(60, 80000000, true, &deadline) == 60000000U && !deadline);
+    /* The run of 2026-12-29: the clock counted 1477.5 s in about 1468.5 s. */
+    assert(roundie_power_sleep_error_us(1468500000, 1477500000) == 9000000);
+    assert(roundie_power_sleep_error_us(1000000000, 994000000) == -6000000);
+    assert(roundie_power_sleep_error_us(60000000, 60150000) == 0);
+    assert(roundie_power_sleep_error_us(60000000, 70000000) == 0); /* not drift */
+    assert(roundie_power_sleep_error_us(-1, 5000000) == 0);
     puts("sleep timer: PASS");
 }
 

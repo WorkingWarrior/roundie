@@ -94,7 +94,14 @@ roundie_power_refusal_t roundie_power_sleep_refusal(const roundie_power_conditio
 /* The sleep's timer: `limit_s` seconds (0: none), brought forward to a
  * deadline due in `due_us` (negative: none). At least 1 s for a due one.
  * *for_deadline: the timer wake is the deadline's, not the limit's. 0: no
- * timer. */
-uint64_t roundie_power_sleep_timer_us(uint32_t limit_s, int64_t due_us, bool *for_deadline);
+ * timer. With `has_reference` (a clock to correct the sleep against after the
+ * wake) a deadline wake is early by 2 s or 2 % of the wait, whichever is more:
+ * the sleep clock may run slow, and the rest is waited awake. */
+uint64_t roundie_power_sleep_timer_us(uint32_t limit_s, int64_t due_us, bool has_reference, bool *for_deadline);
+/* The sleep clock's error: `measured_us` elapsed on it while the reference
+ * clock counted `reference_us`. Positive: it ran fast. 0 below 200 ms (the
+ * reference's own resolution) and for a difference above 5 % + 2 s, which is
+ * not drift (a clock was set meanwhile). */
+int64_t roundie_power_sleep_error_us(int64_t reference_us, int64_t measured_us);
 const char *roundie_power_state_name(roundie_power_state_t state);
 const char *roundie_power_refusal_name(roundie_power_refusal_t refusal);

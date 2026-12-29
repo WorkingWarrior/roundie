@@ -259,6 +259,17 @@ int64_t roundie_elf_deadline4_until_us(void)
     return until;
 }
 
+void roundie_elf_deadline4_correct(int64_t error_us)
+{
+    if (table == NULL) {
+        return;
+    }
+    roundie_lock(&deadline_lock);
+    rep4_deadline_shift(table, error_us);
+    roundie_unlock(&deadline_lock);
+    reschedule();
+}
+
 bool roundie_elf_deadline4_poll(roundie_deadline_record_t *out, bool *fired_now)
 {
     *fired_now = false;

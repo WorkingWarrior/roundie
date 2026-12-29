@@ -28,6 +28,9 @@ int64_t rep4_deadline_delay(const roundie_deadline_table_t *table, int64_t now_u
 /* Microseconds until the earliest armed record is due (0: overdue), or -1.
  * Unlike delay(), never capped: the limit of a sleep. */
 int64_t rep4_deadline_until(const roundie_deadline_table_t *table, int64_t now_us, int64_t utc_s);
+/* Moves every armed relative deadline by `shift_us` of the retained clock,
+ * after it was found to have run fast (positive) or slow. */
+void rep4_deadline_shift(roundie_deadline_table_t *table, int64_t shift_us);
 void rep4_deadline_export(const roundie_deadline_table_t *table, roundie_deadline_store_t *store);
 /* Replaces the table's wall-clock alarms with the store's; false (table
  * unchanged) when the store is not a valid version 1 blob. */

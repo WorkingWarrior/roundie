@@ -211,6 +211,17 @@ int64_t rep4_deadline_until(const roundie_deadline_table_t *table, int64_t now_u
     return until;
 }
 
+void rep4_deadline_shift(roundie_deadline_table_t *table, int64_t shift_us)
+{
+    for (uint32_t i = 0; i < ROUNDIE_DEADLINE_RECORDS; i++) {
+        roundie_deadline_record_t *record = &table->record[i];
+        if (record->state == REP_DEADLINE_ARMED && record->utc_s == 0) {
+            record->due_us += shift_us;
+        }
+    }
+    seal(table);
+}
+
 void rep4_deadline_export(const roundie_deadline_table_t *table, roundie_deadline_store_t *store)
 {
     memset(store, 0, sizeof(*store));
