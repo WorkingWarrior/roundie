@@ -14,6 +14,10 @@
 bool roundie_storage_import_poll(int64_t now_us);
 
 /* GUI task. */
+/* Storage-mode start, before the drive starts: allocates the importer's
+ * state (internal RAM, never freed; the mode ends in a restart). False if
+ * it cannot; the importer then stays idle. */
+bool roundie_storage_import_allocate(void);
 void roundie_storage_import_request(void); /* run over Inbox once the firmware owns the volume */
 void roundie_storage_import_cancel(void);  /* the host took the volume back */
 void roundie_storage_import_decide(bool install);

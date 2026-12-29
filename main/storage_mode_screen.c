@@ -2,6 +2,7 @@
 #include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_system.h"
 #include "lvgl.h"
@@ -30,10 +31,13 @@ static lv_obj_t *dialog_version;
 static lv_obj_t *install_button;
 static lv_obj_t *skip_button;
 static roundie_storage_session_t session;
-static roundie_import_status_t import_status;
+/* GUI copy of the importer status, allocated at the mode start (never freed;
+ * the mode ends in a restart). */
+static roundie_import_status_t *import_status;
 static int64_t started_us;
 static int64_t next_report_us;
 static bool usb_failed;
+static bool memory_failed;
 static bool exit_requested;
 static bool restarting;
 static uint32_t take_backs;
@@ -94,7 +98,15 @@ void roundie_storage_screen_start(int64_t now_us)
     started_us = now_us;
     next_report_us = now_us + REPORT_PERIOD_US;
     roundie_storage_session_init(&session, now_us);
-    usb_failed = roundie_storage_usb_start() != ESP_OK;
+    import_status = heap_caps_calloc(1, sizeof(*import_status), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    memory_failed = import_status == NULL || !roundie_storage_import_allocate();
+    if (memory_failed) {
+        /* No drive without the importer: show the failure and return to normal mode. */
+        ESP_LOGE(TAG, "Storage mode state not allocated");
+        usb_failed = true;
+    } else {
+        usb_failed = roundie_storage_usb_start() != ESP_OK;
+    }
 
     screen_object = lv_obj_create(lv_layer_top());
     lv_obj_remove_style_all(screen_object);
@@ -169,8 +181,8 @@ static void result_text(char *out, size_t capacity)
     unsigned skipped = 0;
     unsigned failed = 0;
     const roundie_import_file_result_t *first_failure = NULL;
-    for (unsigned index = 0; index < import_status.results_count; index++) {
-        const roundie_import_file_result_t *entry = &import_status.results[index];
+    for (unsigned index = 0; index < import_status->results_count; index++) {
+        const roundie_import_file_result_t *entry = &import_status->results[index];
         if (entry->result == ROUNDIE_IMPORT_RESULT_INSTALLED || entry->result == ROUNDIE_IMPORT_RESULT_UPDATED) {
             installed++;
         } else if (entry->result == ROUNDIE_IMPORT_RESULT_SKIPPED || entry->result == ROUNDIE_IMPORT_RESULT_TIMEOUT) {
@@ -182,9 +194,9 @@ static void result_text(char *out, size_t capacity)
             }
         }
     }
-    if (import_status.error[0] != '\0') {
+    if (import_status->error[0] != '\0') {
         snprintf(out, capacity, "Nie można odczytać folderu Inbox");
-    } else if (import_status.results_count == 0) {
+    } else if (import_status->results_count == 0) {
         snprintf(out, capacity, "Brak paczek .rpk w folderze Inbox");
     } else {
         int used = snprintf(out, capacity, "Zainstalowano: %u", installed);
@@ -205,11 +217,11 @@ static void report_results(void)
 {
     char line[200];
     snprintf(line, sizeof(line), "IMPORTRUN run=%" PRIu32 " files=%u ignored=%u over=%u cancelled=%u error=%s\r\n",
-             import_status.run, import_status.total, import_status.ignored, import_status.over_limit,
-             import_status.cancelled, import_status.error[0] != '\0' ? import_status.error : "-");
+             import_status->run, import_status->total, import_status->ignored, import_status->over_limit,
+             import_status->cancelled, import_status->error[0] != '\0' ? import_status->error : "-");
     roundie_storage_usb_report(line);
-    for (unsigned index = 0; index < import_status.results_count; index++) {
-        const roundie_import_file_result_t *entry = &import_status.results[index];
+    for (unsigned index = 0; index < import_status->results_count; index++) {
+        const roundie_import_file_result_t *entry = &import_status->results[index];
         snprintf(line, sizeof(line), "IMPORTRESULT %u file=%s result=%s name=%s version=%u.%u.%u reason=%s\r\n", index,
                  entry->file, roundie_import_result_name(entry->result), entry->name[0] != '\0' ? entry->name : "-",
                  entry->version[0], entry->version[1], entry->version[2], entry->reason[0] != '\0' ? entry->reason : "-");
@@ -232,9 +244,9 @@ static void update_status_text(void)
         snprintf(text, sizeof(text), "Dysk wysunięty");
         break;
     case ROUNDIE_STORAGE_PHASE_IMPORTING:
-        if (import_status.file[0] != '\0') {
-            snprintf(text, sizeof(text), "Sprawdzam paczkę\n%.28s (%u z %u)", import_status.file,
-                     import_status.index + 1, import_status.total);
+        if (import_status->file[0] != '\0') {
+            snprintf(text, sizeof(text), "Sprawdzam paczkę\n%.28s (%u z %u)", import_status->file,
+                     import_status->index + 1, import_status->total);
         } else {
             snprintf(text, sizeof(text), "Sprawdzam folder Inbox");
         }
@@ -261,7 +273,11 @@ void roundie_storage_screen_poll(int64_t now_us)
     uint32_t seconds_left = 0;
     if (usb_failed) {
         static char failure[64];
-        snprintf(failure, sizeof(failure), "Błąd USB: %s", usb.failed_step != NULL ? usb.failed_step : "?");
+        if (memory_failed) {
+            snprintf(failure, sizeof(failure), "Brak pamięci");
+        } else {
+            snprintf(failure, sizeof(failure), "Błąd USB: %s", usb.failed_step != NULL ? usb.failed_step : "?");
+        }
         set_text(status_label, status_text, sizeof(status_text), failure);
         int64_t left_us = started_us + FAILURE_EXIT_US - now_us;
         seconds_left = left_us > 0 ? (uint32_t)(left_us / 1000000) : 0;
@@ -270,25 +286,25 @@ void roundie_storage_screen_poll(int64_t now_us)
         }
     } else {
         action = roundie_storage_session_poll(&session, usb.host_owns, usb.io_calls, now_us);
-        roundie_storage_import_snapshot(&import_status);
+        roundie_storage_import_snapshot(import_status);
         if (previous_phase == ROUNDIE_STORAGE_PHASE_HOST_OWNS && session.phase == ROUNDIE_STORAGE_PHASE_EJECTED) {
             /* The firmware owns the volume again: read what the host left in Inbox. */
             host_releases++;
-            run_before_request = import_status.run;
+            run_before_request = import_status->run;
             results_reported = false;
             cancel_sent = false;
             roundie_storage_import_request();
             roundie_storage_session_set_phase(&session, ROUNDIE_STORAGE_PHASE_IMPORTING, now_us);
         }
         if (session.phase == ROUNDIE_STORAGE_PHASE_HOST_OWNS && !cancel_sent &&
-            (import_status.phase == ROUNDIE_IMPORT_WORKING ||
-             import_status.phase == ROUNDIE_IMPORT_AWAITING_CONFIRMATION)) {
+            (import_status->phase == ROUNDIE_IMPORT_WORKING ||
+             import_status->phase == ROUNDIE_IMPORT_AWAITING_CONFIRMATION)) {
             /* The host took the volume back during a run: stop reading it. */
             roundie_storage_import_cancel();
             cancel_sent = true;
         }
-        if (session.phase == ROUNDIE_STORAGE_PHASE_IMPORTING && import_status.run > run_before_request &&
-            import_status.phase == ROUNDIE_IMPORT_DONE) {
+        if (session.phase == ROUNDIE_STORAGE_PHASE_IMPORTING && import_status->run > run_before_request &&
+            import_status->phase == ROUNDIE_IMPORT_DONE) {
             roundie_storage_session_set_phase(&session, ROUNDIE_STORAGE_PHASE_RESULT, now_us);
 #if CONFIG_ROUNDIE_DEV_STORAGE_CDC
             if (!results_reported) {
@@ -300,14 +316,14 @@ void roundie_storage_screen_poll(int64_t now_us)
         previous_phase = session.phase == ROUNDIE_STORAGE_PHASE_IMPORTING || session.phase == ROUNDIE_STORAGE_PHASE_RESULT ?
             ROUNDIE_STORAGE_PHASE_EJECTED : session.phase;
         bool asking = session.phase == ROUNDIE_STORAGE_PHASE_IMPORTING &&
-            import_status.phase == ROUNDIE_IMPORT_AWAITING_CONFIRMATION;
+            import_status->phase == ROUNDIE_IMPORT_AWAITING_CONFIRMATION;
         if (asking) {
             char name[ROUNDIE_IMPORT_NAME + 8];
-            snprintf(name, sizeof(name), "%.56s", import_status.name[0] != '\0' ? import_status.name : import_status.file);
+            snprintf(name, sizeof(name), "%.56s", import_status->name[0] != '\0' ? import_status->name : import_status->file);
             set_text(dialog_name, name_text, sizeof(name_text), name);
             char version[32];
-            snprintf(version, sizeof(version), "wersja %u.%u.%u", import_status.version[0], import_status.version[1],
-                     import_status.version[2]);
+            snprintf(version, sizeof(version), "wersja %u.%u.%u", import_status->version[0], import_status->version[1],
+                     import_status->version[2]);
             set_text(dialog_version, version_text, sizeof(version_text), version);
         }
         show_dialog(asking);
@@ -335,14 +351,15 @@ void roundie_storage_screen_poll(int64_t now_us)
                  (now_us - started_us) / 1000000, (int)session.phase, usb.host_owns ? "USB" : "APP",
                  usb.started ? "ok" : (usb.failed_step != NULL ? usb.failed_step : "off"), usb.attached,
                  usb.detached, usb.suspended, usb.resumed, usb.io_calls, usb.dropped_events, take_backs, host_releases,
-                 (int)import_status.phase, import_status.run, seconds_left);
+                 import_status != NULL ? (int)import_status->phase : -1, import_status != NULL ? import_status->run : 0,
+                 seconds_left);
         roundie_storage_usb_report(line);
     }
     if (roundie_storage_usb_exit_requested()) {
         exit_requested = true;
     }
     int dev_decision = roundie_storage_usb_take_dev_decision();
-    if (dev_decision != 0 && import_status.phase == ROUNDIE_IMPORT_AWAITING_CONFIRMATION) {
+    if (dev_decision != 0 && import_status != NULL && import_status->phase == ROUNDIE_IMPORT_AWAITING_CONFIRMATION) {
         roundie_storage_import_decide(dev_decision == 1);
     }
 #endif

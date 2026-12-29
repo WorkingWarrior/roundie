@@ -9,6 +9,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "psa/crypto.h"
@@ -21,13 +22,20 @@
 
 static const char *TAG = "storage_import";
 
-static roundie_import_t import;
+/* Storage mode is a one-shot boot mode that ends in esp_restart(), so the
+ * state is allocated once, when it starts, and never freed: normal mode does
+ * not carry it (docs/internal-heap-audit.md, proposal 3). The GUI task sets
+ * it before the USB drive starts; the worker does nothing until then. */
+typedef struct {
+    roundie_import_t import;
+    roundie_import_status_t published;
+} import_state_t;
+static import_state_t *_Atomic state;
 static bool initialized;
 static FILE *current_file;
 static psa_hash_operation_t hash;
 
 static portMUX_TYPE lock = portMUX_INITIALIZER_UNLOCKED;
-static roundie_import_status_t published;
 static _Atomic bool request_flag;
 static _Atomic bool cancel_flag;
 static _Atomic int decision_value; /* 0 none, 1 install, 2 skip */
@@ -216,58 +224,80 @@ void roundie_storage_import_decide(bool install)
     roundie_io_worker_wake();
 }
 
+bool roundie_storage_import_allocate(void)
+{
+    if (atomic_load(&state) != NULL) {
+        return true;
+    }
+    /* Internal RAM, as the .bss it replaces: only the time of allocation changes. */
+    import_state_t *allocated = heap_caps_calloc(1, sizeof(*allocated), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (allocated == NULL) {
+        ESP_LOGE(TAG, "Import state of %u bytes not allocated", (unsigned)sizeof(*allocated));
+        return false;
+    }
+    atomic_store(&state, allocated);
+    return true;
+}
+
 void roundie_storage_import_snapshot(roundie_import_status_t *out)
 {
+    import_state_t *current = atomic_load(&state);
+    if (current == NULL) {
+        memset(out, 0, sizeof(*out));
+        return;
+    }
     portENTER_CRITICAL(&lock);
-    memcpy(out, &published, sizeof(*out));
+    memcpy(out, &current->published, sizeof(*out));
     portEXIT_CRITICAL(&lock);
 }
 
-static void publish(void)
+static void publish(import_state_t *current)
 {
     portENTER_CRITICAL(&lock);
-    memcpy(&published, &import.status, sizeof(published));
+    memcpy(&current->published, &current->import.status, sizeof(current->published));
     portEXIT_CRITICAL(&lock);
 }
 
 bool roundie_storage_import_poll(int64_t now_us)
 {
-    if (!roundie_storage_mode_active()) {
+    import_state_t *current = atomic_load(&state);
+    if (!roundie_storage_mode_active() || current == NULL) {
         return false;
     }
+    roundie_import_t *import = &current->import;
     if (!initialized) {
-        roundie_import_init(&import, &operations, ROUNDIE_PACKAGE_MAX);
+        roundie_import_init(import, &operations, ROUNDIE_PACKAGE_MAX);
         initialized = true;
-        publish();
+        publish(current);
     }
-    if (atomic_exchange(&request_flag, false) && roundie_import_start(&import)) {
+    if (atomic_exchange(&request_flag, false) && roundie_import_start(import)) {
         ESP_LOGI(TAG, "Import run started");
         atomic_store(&decision_value, 0);
         atomic_store(&cancel_flag, false);
-        publish();
+        publish(current);
     }
-    if (!roundie_import_active(&import)) {
+    if (!roundie_import_active(import)) {
         atomic_store(&cancel_flag, false);
         return false;
     }
     if (atomic_exchange(&cancel_flag, false)) {
-        roundie_import_cancel(&import);
+        roundie_import_cancel(import);
     }
     int answer = atomic_exchange(&decision_value, 0);
     if (answer != 0) {
-        roundie_import_decide(&import, answer == 1);
+        roundie_import_decide(import, answer == 1);
     }
-    roundie_import_phase_t before = import.status.phase;
-    unsigned results_before = import.status.results_count;
-    roundie_import_step(&import, now_us);
-    if (import.status.phase != before || import.status.results_count != results_before ||
-        import.step == ROUNDIE_IMPORT_STEP_HASH || import.step == ROUNDIE_IMPORT_STEP_WRITE) {
-        publish();
+    roundie_import_phase_t before = import->status.phase;
+    unsigned results_before = import->status.results_count;
+    roundie_import_step(import, now_us);
+    if (import->status.phase != before || import->status.results_count != results_before ||
+        import->step == ROUNDIE_IMPORT_STEP_HASH || import->step == ROUNDIE_IMPORT_STEP_WRITE) {
+        publish(current);
     }
-    if (import.status.phase == ROUNDIE_IMPORT_DONE) {
-        ESP_LOGI(TAG, "Import run finished: %u results", import.status.results_count);
+    if (import->status.phase == ROUNDIE_IMPORT_DONE) {
+        ESP_LOGI(TAG, "Import run finished: %u results", import->status.results_count);
     }
-    return roundie_import_active(&import);
+    return roundie_import_active(import);
 }
 #else
 bool roundie_storage_import_poll(int64_t now_us)
@@ -284,6 +314,10 @@ void roundie_storage_import_cancel(void)
 void roundie_storage_import_decide(bool install)
 {
     (void)install;
+}
+bool roundie_storage_import_allocate(void)
+{
+    return true;
 }
 void roundie_storage_import_snapshot(roundie_import_status_t *out)
 {
