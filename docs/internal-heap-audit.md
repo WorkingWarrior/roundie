@@ -1,6 +1,8 @@
 # Internal heap audit (P1, ABI 4 freeze blocker)
 
-Status: **audit complete, no memory recovered yet.** The M9 requirement
+Status (2026-12-29): **M9 minimum met on 1.85B `rep` in the REP4 suite**
+(76,540 B, section 8), after proposals 3 and 1 (48 KiB pool). Before that,
+the audit's finding was: the M9 requirement
 (at least 64 KiB of internal free heap under every workload,
 [m9-stabilization.md](m9-stabilization.md) section 1) is violated on the 1.85B
 `rep` profile. The budget is unchanged. Recovery needs the decisions in
@@ -158,6 +160,7 @@ plus a margin. That means recovering about **30 KiB** on `rep`.
    - move it to PSRAM (`LV_MEM_ADR`, or allocate it at boot).
    Either option needs a render benchmark on the device (the 3E/O2 display
    tests). Expected gain: 16 to 64 KiB. This is the largest lever.
+   **Applied: 48 KiB internal** (the PSRAM pool failed its test, section 8).
 2. **Development diagnostic buffers, about 29 KiB, `rep` only.** Allocate them
    when the diagnostic command runs, or put them in PSRAM
    (`SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY` plus `EXT_RAM_BSS_ATTR`, a build
@@ -292,3 +295,34 @@ the OTA case. The OTA maxima vary widely between repetitions (internal
 527–707 ms, PSRAM 545–834 ms), so a single frame decides the ratio; under
 the recorded criterion that is still a failure, and the PSRAM pool is not
 merged. Branch `lvgl-psram-pool` keeps the implementation.
+
+**Pool 48 KiB internal: applied (2026-12-29).** `CONFIG_LV_MEM_SIZE_KILOBYTES=48`
+in `sdkconfig.defaults` (all boards and profiles; the desktop `lv_conf.h`
+follows), guarded by `tests/test_lvgl_pool.py`: one setting, usable pool at
+least 1.25 × the measured peak after the TLSF overhead (a 40 KiB pool fails
+it), desktop equal to firmware.
+- Need, measured first (0.3.218, `eabi` 5296bed, heap audit, full REP4
+  suite 64/64 PASS): minimum internal free **60,028 B** under the workload,
+  5,508 B below 65,536; the boot alone reached 63,920 B.
+  `trace-archive/heap-p1/importlazy/`.
+- Builds: six firmware variants, 0 warnings; 1.85B `rep` static DIRAM
+  246,690 → 230,306 B. Host group 355 pass, 0 fail, 1 skip.
+- Device smoke (0.3.221-lv48, same tree plus this change, heap audit, full
+  REP4 suite 64/64 PASS, its fault boots included;
+  `trace-archive/heap-p1/lv48/`): minimum internal free **76,540 B**
+  (≥ 65,536, 11,004 B margin) in the suite's boot, 80,176–80,304 B in the
+  other normal boots; LVGL pool usable 45,128–45,340 B, peak `max_used`
+  **34,068 B** (75 %), smallest largest-free-block 16,024 B, fragmentation
+  at most 21 %; no allocation failure or assert in the log.
+- Not covered: the watch-face and launcher part of the section 8 workload
+  (its peak was in the REP4 runner) and application UIs heavier than the
+  test applications. LVGL asserts on a failed allocation
+  (`LV_USE_ASSERT_MALLOC`), so an exhausted pool stops the firmware rather
+  than corrupting it.
+- Observation, not investigated: in every boot the minimum-ever metric is
+  about 32 KiB below the free heap already when `app_main` starts (t ≈
+  0.05 s: minimum 157,004, free 189,035), before any Roundie code runs.
+  The M9 figures carry the same offset (M9: 155,455 free after boot, minimum
+  122,240), so the comparison stands; its source (an IDF start-up
+  allocation is the working hypothesis) would show how much of the margin is
+  real.
