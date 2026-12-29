@@ -314,6 +314,14 @@ static uint32_t core4_coalesced_base;
 
 static void core4_event_counters(uint32_t *depth, uint32_t *dropped, uint32_t *coalesced)
 {
+    /* Called under the manager lock. Until core4_boot() publishes core4_ready
+     * there, the executor may still be writing core4. */
+    if (!core4_ready) {
+        *depth = 0;
+        *dropped = 0;
+        *coalesced = 0;
+        return;
+    }
     const rep4_event_queue_t *queue = &core4.events;
     uint32_t pending = 0;
     for (uint32_t i = 0; i < REP4_EVENT_RECORDS; i++) {
@@ -998,7 +1006,9 @@ static void core4_boot(void)
     limits.callback_budget_us = CALLBACK_BUDGET_US;
     limits.alloc_alignment = CORE4_ALLOC_ALIGNMENT;
     rep4_core_init(&core4, services4, services4_count, seeds, &limits);
+    roundie_lock(&lock);
     core4_ready = true;
+    roundie_unlock(&lock);
 }
 
 /* ABI 4 images import nothing (docs/device-services.md 3.2). */
