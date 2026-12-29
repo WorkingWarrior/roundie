@@ -236,6 +236,21 @@ python3 tools/hardware_validation/run_rep4_diag.py --port /tmp/roundie.tty --log
   `DIAG ui ready gen=G button=B list=L slider=S edge=E`. The smoke injects
   `UI PRESS` and `UI VALUE` for those ids (`tools/roundie_ui.py`, one
   injection at a time; not touch) and reads `ui.txt` 10 s after the start.
+- `rep4_allsvc` (`examples/rep4_diag_elf/allsvc.c`): not a runner mode. Every
+  ABI 4 service at once for 30 s: a `ui` view with a `CANVAS` widget drawn
+  with a package resource, `audio_out` and `audio_in` at 16 kHz, motion,
+  input, display, power with a keep-screen-on lease, and a storage
+  write/read/remove about once a second; report `allsvc.txt`. Measured
+  (1.85B, 0.3.236-seq, 2026-12-29, `trace-archive/e6/allsvc/`): 124 checks
+  pass, 0 fail; 1816 frames; audio 975 KB out and 948 KB in, no underrun or
+  overrun; 1489 motion samples; 30 storage cycles; callback maximum 16.3 ms,
+  latency maximum 28.4 ms; nothing dropped; free memory back after unload. No
+  input events (nobody touched the screen). Limits met on the way: the
+  smallest timer period is 50 ms, the application heap quota is 4 KiB, `draw`
+  cannot take the whole view while a `ui` view is open (use a `CANVAS`
+  widget), and `audio_in` with `audio_out` needs one sample rate. `time`,
+  `deadline`, `settings`, `random`, `network`, `http` and `media` are absent
+  (`service_info` state 0).
 - `audio_out`: the audio output service (docs/device-services.md §12.6),
   application `rep4_audio_out` (`examples/rep4_diag_elf/audio_out.c`), run
   `--cycles` times; it plays quiet tones on the speaker. It checks describe
