@@ -296,6 +296,12 @@ Użytkownik przyjął wnioski [przeglądu zgodności architektury](architecture-
 
 **Stan (2026-12-15): w toku, NO-GO.** Szczegóły i dowody: [progress.md, „Stage E5b.2”](progress.md). P0 rozwiązany: TWDT w `qmi8658_stop` był zakleszczeniem monitora stosu M9.1 w wyjątku alloca (c01b8d0, decyzja z 2026-12-15, opcja 1), potwierdzonym reproduktorem bez I²C i walidacją na płytce. Na 0.3.200: REP4 64 PASS, usługi 105 PASS, motion 201 PASS (100 cykli), `run_m8` PASS (light sleep BLOCKED), GUI 25,0 fps, nagłówki ABI bez zmian; dispatch 0 przekroczeń i 0 zgubionych, ale `callback_max_us` 312–331 wobec bazowego 311: bramka otwarta, przyczyna nieustalona (takie samo maksimum bez monitora; porównanie rozkładów z baseline d251cb2 zaplanowane po soaku). Otwarte: test recovery QMI8658 na płytce (krok `motion_recovery`, ca888b4, zakolejkowany), pozostałe punkty audytu (docs/performance-tracing.md §11). Soak: decyzja z 2026-12-16 skraca bieżący przebieg do 12 h (walidacja częściowa); soak 72 h pozostaje odroczoną, obowiązkową bramką E5b.2 (zob. „Strategia walidacji”).
 
+## Kampania wydajności i współbieżności przed zamrożeniem ABI 4
+
+**Decyzje użytkownika (2026-12-30, „tak na wszystko”).** Krótka kampania: jeden przebieg ok. 10 minut ze wszystkimi usługami na 1.85B, bez długich testów; po niej zamrożenie ABI 4 na podstawie 1.85B (1.75C zapisana jako niesprawdzona). Osobny przełącznik mikrofonu per aplikacja i sprawdzanie wymagań w Managerze przed wysłaniem paczki są odłożone. Zamrożenie czeka jeszcze na odpowiedź, czy otwarte błędy (`gyro-rest`, błędy audio z soaku) go nie blokują.
+
+**Kryteria przebiegu (zapisane przed pomiarem).** `rep4_allsvc10`: 0 FAIL w raporcie; 0 underrunów i overrunów audio; 0 zgubionych zdarzeń; 0 przekroczeń budżetu callbacka; największa przerwa zadania GUI (watchdog, RS1 `IOSTAT`, od gotowości aplikacji do końca przebiegu) ≤ 51 ms; minimum wolnej pamięci wewnętrznej ≥ 65536 B; po wyładowaniu pamięć wraca (±1 KB wewnętrznej, PSRAM bez ubytku); brak resetu, `app_faults` 0.
+
 ## EABI-F — uporządkowanie kontraktu przed zamrożeniem
 
 **Zakres.** Przegląd §16, pozycje 1–8, oraz poprawki dokumentacji D12, zgodnie z decyzjami powyżej. Bramka: testy hosta, mutacje zmienionych sprawdzeń, sześć wariantów firmware i desktop, 1.85B. **M.**

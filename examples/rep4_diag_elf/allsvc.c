@@ -32,7 +32,9 @@ REP4_MANIFEST(rep4_manifest, REP_PERMISSION_MIC,
               REP4_USE(REP_SVC_POWER, 1, 0),
               REP4_REQUIRE(REP_SVC_STORAGE, 1, 0, 0, 0));
 
-#define RUN_US 30000000U
+#ifndef RUN_US
+#define RUN_US 30000000U /* rep4_allsvc10: ten minutes (the ABI 4 campaign) */
+#endif
 #define TICK_US 20000U /* wanted; raised to the device's timer minimum */
 #define RATE 16000U
 #define VOLUME 5U /* quiet: the board sits on a desk */
