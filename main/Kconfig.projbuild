@@ -241,6 +241,28 @@ config ROUNDIE_BOOT_STABILITY_SECONDS
     range 5 30
     default 10
 
+config ROUNDIE_NET_SPIKE
+    bool "Network memory measurement spike (N0)"
+    default n
+    help
+        Diagnostic build only. Connects, makes one verified HTTPS GET and
+        shuts Wi-Fi down, in a loop, logging the heap at each step.
+
+config ROUNDIE_NET_SPIKE_SSID
+    string "Spike Wi-Fi SSID (set it in a file outside the repository)"
+    depends on ROUNDIE_NET_SPIKE
+    default ""
+
+config ROUNDIE_NET_SPIKE_PASSWORD
+    string "Spike Wi-Fi password (never commit it)"
+    depends on ROUNDIE_NET_SPIKE
+    default ""
+
+config ROUNDIE_NET_SPIKE_URL
+    string "Spike HTTPS URL"
+    depends on ROUNDIE_NET_SPIKE
+    default "https://example.com/"
+
 config ROUNDIE_HEAP_AUDIT
     bool "Internal-heap audit: log new lows and per-task allocations"
     default n
