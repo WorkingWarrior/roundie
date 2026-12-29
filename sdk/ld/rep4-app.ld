@@ -6,3 +6,9 @@ SECTIONS
     .rodata ALIGN(4) : { *(.rodata .rodata.* .gnu.linkonce.r.*) }
 }
 INSERT AFTER .text;
+/* operator new and delete and std::nothrow (src/rep4_new.cpp) stay local:
+ * a relocation by symbol name would be refused as an import. */
+VERSION
+{
+    { local: _Znw*; _Zna*; _Zdl*; _Zda*; _ZSt7nothrow; };
+}

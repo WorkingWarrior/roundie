@@ -387,10 +387,28 @@ builds C++ sources as C++20 with `-fno-exceptions -fno-rtti
 stays C. There is no C++ runtime and the loader runs no constructors, so:
 
 - Static objects need constant initialisation (`constinit` states it).
-- Virtual functions and interfaces work. `rep4_runtime.c` supplies
-  `__cxa_pure_virtual` (it traps). A virtual destructor references
-  `operator delete`, which does not exist: leave it out or declare a class
-  `operator delete`.
+- Virtual functions, interfaces and virtual destructors work.
+  `rep4_runtime.c` supplies `__cxa_pure_virtual` (it traps).
+- `new` and `delete` use the core `alloc`/`release` of the instance, so they
+  count against `heap_quota_bytes`. `rep4_add_app` links
+  `sdk/src/rep4_new.cpp` into applications with C++ sources; the application
+  includes `rep/rep4_heap.hpp` and calls `rep4::heap_bind(core,
+  context->instance)` before the first `new`.
+  - Each object costs its size, plus the alignment (8 bytes, or more for an
+    over-aligned type), plus the core's 16 bytes of bookkeeping.
+  - No memory (quota, system memory, a stopping instance, or no
+    `heap_bind`): `new (std::nothrow)` returns `nullptr`; plain `new` traps,
+    because without exceptions it cannot report and must not return a null
+    pointer. A trap is an application crash, which restarts the device, so use
+    `new (std::nothrow)` and check wherever running out is possible.
+  - `alloc` is refused once the instance is stopping: no plain `new` in
+    `stop` or `destroy`. `delete` works there.
+  - C++ lets the compiler remove a `new` and `delete` pair and assume that it
+    succeeded, and GCC 15.2.0 does. A test of the quota has to store the
+    pointer in a `volatile` variable first.
+  - `delete` of a pointer that `new` did not return, or a second `delete`,
+    traps when the core does not know the block. Blocks never deleted are
+    freed at unload, without their destructors.
 - These headers were compiled alone with the Xtensa GCC 15.2.0 profile:
   `<array> <algorithm> <atomic> <bit> <bitset> <charconv> <chrono> <compare>
   <concepts> <coroutine> <cstddef> <cstdint> <cstring> <functional>
@@ -402,7 +420,7 @@ stays C. There is no C++ runtime and the loader runs no constructors, so:
   validator refuses it.
 
 `examples/rep4_cpp_elf` exercises virtual dispatch through constant-initialised
-objects, a concept, `std::span`, `std::array`, designated initialisers and
+objects, `new` and `delete` through a base with a virtual destructor, a concept, `std::span`, `std::array`, designated initialisers and
 `consteval`. It passes the host validator; it has **not** run on a board.
 
 ### 4.5 Headers (SPECIFIED)
