@@ -83,8 +83,20 @@ class StallRunner(GateRunner):
               f"mean={round(result.get('period_mean_us', 0))} write_s={write_s} faults={len(faults)}", flush=True)
         return record
 
+    def ota_abort(self):
+        # A finished upload waits in READY for activation and blocks package
+        # admission and the next upload: the case only wants the writes.
+        status = self.json_tool("roundie_ota.py", "status")
+        if status.get("phase") != "IDLE":
+            self.tool("roundie_ota.py", "abort", "--session", status["session"])
+
     def ota_write(self, binary):
-        return lambda: self.tool("roundie_ota.py", "upload", str(binary), timeout=300)
+        def write():
+            try:
+                self.tool("roundie_ota.py", "upload", str(binary), timeout=300)
+            finally:
+                self.ota_abort()
+        return write
 
     def package_write(self, rpk):
         return lambda: self.tool("roundie_package.py", "upload", str(rpk), "--install", timeout=300)
@@ -120,6 +132,8 @@ def main():
             runner.wait_admitted(120)
             health = runner.json_tool("roundie_safe.py", "health")
             print(f"pass {number} {label} {target['version']} internal_free={health.get('internal_free')}", flush=True)
+            runner.ota_abort()
+            runner.wait_admitted(60)
             runner.remove(PACKAGE_ID)
             for repeat in range(REPEATS):
                 cases = [runner.case("idle", 300, None),
