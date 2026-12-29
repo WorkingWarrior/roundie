@@ -648,6 +648,32 @@ Fixed before data:
   instrumentation applied unchanged (`0.3.215-e5b1base-disp`); candidate:
   `eabi` with the option (`0.3.214-disp`). Same rep4_bench ELF for both.
 
+**Deviation (2026-12-28, before data).** d251cb2 rejects packages in the
+EABI-F manifest format (`manifest-unsupported`, then `manifest-declaration`
+in the host check). The baseline therefore gets rep4_bench built from its
+own tree (same `bench.c`) and that tree's package tool
+(`--baseline-elf-dir`, `--baseline-tools`, e209301); the ELF hash is
+recorded per boot. Two aborted starts before any boot data, kept locally.
+
+**Result (2026-12-28, 17:04–18:51 local, board 98:7C, runner at ce4d180;
+evidence `trace-archive/e5b2/dispatch-v2/`, local, not in Git): PASS.**
+- 10 boots per image, alternating; every run met the absolute
+  requirements (0 over budget, 0 dropped, 0 allocations and outstanding,
+  histogram instance matched). About 168,100 callbacks per image.
+- Relative tests, cold and steady (HL estimate, 95 % bounds): callback
+  P99.9 0 µs (0, 0); latency P99.9 −8 µs (−8, −8); callback mean
+  +1.79 µs (1.73, 2.04) cold and +1.93 µs (1.80, 2.00) steady, against
+  δ 14 µs. Every verdict PASS.
+- Steady per-boot callback P99.9: 16 µs both images (one baseline boot
+  24 µs); latency P99.9 120–128 µs baseline, 112–115 µs candidate.
+- **Reported, not gated:** the candidate's single-callback maximum is
+  1481–1651 µs in 7 of 10 boots, the baseline's at most 405 µs. It is
+  above the 1000 µs per-event value used for the first callback, and the
+  mean callback is about 2 µs (25 %) longer. Cause not investigated
+  (hypothesis: a rare slow path added between d251cb2 and EABI-F, such as
+  a Flash or cache-miss path in a callback); worth a trace before ABI 4
+  freezes.
+
 ## 11. E5b.2: audit of the event-driven architecture
 
 Status: IN PROGRESS, gate NO-GO (docs/roadmap.md "E5b.2", docs/progress.md

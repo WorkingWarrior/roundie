@@ -43,6 +43,8 @@ Długie próby planujemy tak, by nie blokowały implementacji: soak działa na p
 
 **Decyzje użytkownika 2026-12-28.** Bramka dispatch v2 ([performance-tracing.md §10.9](performance-tracing.md)) zaakceptowana w całości; zastępuje względne kryterium dispatch bramki E5b.2, wymagania bezwzględne (0 przekroczeń budżetu, 0 zgubionych) zostają. Pamięć wewnętrzna: najpierw pomiar (szczytowe zużycie puli LVGL i koszt renderowania), potem decyzja o drodze odzyskania; bez zmian w budżecie 64 KiB.
 
+**Wynik bramki dispatch v2 (2026-12-28): PASS** ([performance-tracing.md §10.9](performance-tracing.md)); 10 bootów na obraz, wymagania bezwzględne spełnione. Do wyjaśnienia (niebramkowane): pojedyncze wywołania 1,5–1,65 ms w 7 z 10 bootów kandydata. E5b.2 pozostaje NO-GO z innych powodów (soak 72 h odroczony). Pula LVGL w PSRAM: implementacja na gałęzi `lvgl-psram-pool` (2ac96d2), nie na `eabi`; test GUI podczas zapisu Flash **PENDING** (testy wstrzymane przez użytkownika 2026-12-29).
+
 **Co może iść dalej mimo odroczonej bramki 72 h.** EABI-F (przegląd kontraktu, testy hosta i buildy) nie zależy od długiej próby. E6 może ruszyć po EABI-F; jego bramka sprzętowa jest osobna. Rzeczywiste zależności zostają: pełne GO E5b.2 wymaga soaku 72 h, a zamrożenie ABI 4 wymaga pełnej kwalifikacji wraz z walidacją współbieżności usług.
 
 ## E0 — baza obu płytek i runner
