@@ -37,6 +37,51 @@ static uint8_t *view_pixels; /* view's RGB565 buffer (PSRAM: over the internal t
 static lv_obj_t *quick_battery;
 static lv_obj_t *quick_brightness;
 static const roundie_launcher_quick_t *quick_actions;
+static bool (*microphone_allowed)(bool toggle); /* NULL: no microphone */
+static bool (*microphone_recording)(void);
+static lv_obj_t *quick_microphone;      /* its button's text */
+static lv_obj_t *recording_indicator;   /* on the top layer while recording */
+
+void roundie_launcher_gui_set_microphone(bool (*allowed)(bool toggle), bool (*recording)(void))
+{
+    microphone_allowed = allowed;
+    microphone_recording = recording;
+}
+
+static void quick_show_microphone(bool allowed)
+{
+    lv_label_set_text(quick_microphone, allowed ? "Mikrofon: wł." : "Mikrofon: wył.");
+}
+
+/* The recording indicator: a red pill at the top, above applications, system
+ * controls and notifications; nothing an application can hide or cover. */
+static void recording_pump(void)
+{
+    bool recording = microphone_recording != NULL && microphone_recording();
+    if (!recording) {
+        if (recording_indicator != NULL) {
+            lv_obj_delete(recording_indicator);
+            recording_indicator = NULL;
+        }
+        return;
+    }
+    if (recording_indicator == NULL) {
+        recording_indicator = lv_label_create(lv_layer_top());
+        if (recording_indicator == NULL) {
+            return;
+        }
+        lv_label_set_text(recording_indicator, "MIKROFON");
+        lv_obj_set_style_text_color(recording_indicator, lv_color_hex(0xffffff), 0);
+        lv_obj_set_style_bg_color(recording_indicator, lv_color_hex(0xd00000), 0);
+        lv_obj_set_style_bg_opa(recording_indicator, LV_OPA_COVER, 0);
+        lv_obj_set_style_pad_hor(recording_indicator, 8, 0);
+        lv_obj_set_style_radius(recording_indicator, 8, 0);
+        lv_obj_align(recording_indicator, LV_ALIGN_TOP_MID, 0, 6);
+    }
+    if (lv_obj_get_index(recording_indicator) != (int32_t)lv_obj_get_child_count(lv_layer_top()) - 1) {
+        lv_obj_move_foreground(recording_indicator);
+    }
+}
 static lv_obj_t *spinner;
 static bool spinner_wanted;
 static bool spinner_running;
@@ -279,6 +324,13 @@ static void quick_show(bool shown)
     }
     quick_update_battery(true);
     lv_label_set_text_fmt(quick_brightness, "Jasność %u%%", quick_actions->brightness(false));
+    lv_obj_t *microphone = lv_obj_get_parent(quick_microphone);
+    if (microphone_allowed != NULL) {
+        quick_show_microphone(microphone_allowed(false));
+        lv_obj_remove_flag(microphone, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_add_flag(microphone, LV_OBJ_FLAG_HIDDEN);
+    }
     lv_obj_remove_flag(quick, LV_OBJ_FLAG_HIDDEN);
 }
 
@@ -290,6 +342,12 @@ static void quick_clicked(lv_event_t *event)
     }
     if (index == 0) {
         lv_label_set_text_fmt(quick_brightness, "Jasność %u%%", quick_actions->brightness(true));
+        return;
+    }
+    if (index == 3) {
+        if (microphone_allowed != NULL) {
+            quick_show_microphone(microphone_allowed(true));
+        }
         return;
     }
     quick_show(false);
@@ -810,7 +868,7 @@ static bool create(void)
     lv_obj_set_style_bg_color(quick, lv_color_hex(0x000000), 0);
     lv_obj_set_style_bg_opa(quick, LV_OPA_COVER, 0);
     quick_battery = label(quick, 240, 60, 44);
-    lv_obj_t *hint = label(quick, 220, 70, 290);
+    lv_obj_t *hint = label(quick, 220, 70, 332);
     if (quick_battery == NULL || hint == NULL) {
         return false;
     }
@@ -818,8 +876,9 @@ static bool create(void)
     lv_obj_set_style_text_align(hint, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_color(hint, lv_color_hex(0x9aa5b1), 0);
     lv_label_set_text(hint, "Przesuń w górę, aby zamknąć");
-    static const char *const quick_labels[] = {"Jasność", "Wygaś ekran", "Uśpij"};
-    for (unsigned i = 0; i < 3; i++) {
+    /* The microphone switch is the fourth, hidden without a microphone. */
+    static const char *const quick_labels[] = {"Jasność", "Wygaś ekran", "Uśpij", "Mikrofon"};
+    for (unsigned i = 0; i < 4; i++) {
         lv_obj_t *button = lv_button_create(quick);
         lv_obj_t *text = button != NULL ? lv_label_create(button) : NULL;
         if (text == NULL ||
@@ -832,6 +891,8 @@ static bool create(void)
         lv_obj_center(text);
         if (i == 0) {
             quick_brightness = text;
+        } else if (i == 3) {
+            quick_microphone = text;
         }
     }
     lv_obj_remove_style_all(exit_pill);
@@ -955,6 +1016,7 @@ void roundie_launcher_gui_pump(bool safe)
     if (!safe) {
         alarm_pump();
     }
+    recording_pump(); /* in Safe Mode too: the path may still be open */
     if (gui_task == ROUNDIE_THREAD_NONE || roundie_thread_self() != gui_task) {
         return;
     }

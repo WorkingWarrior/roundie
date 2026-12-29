@@ -524,6 +524,21 @@ bool roundie_audio_capture_info(roundie_audio_capture_t capture, roundie_audio_c
     return false;
 }
 
+void roundie_audio_capture_set_allowed(bool allowed)
+{
+    (void)allowed;
+}
+
+bool roundie_audio_capture_active(void)
+{
+    return false;
+}
+
+void roundie_audio_capture_set_hook(void (*changed)(void))
+{
+    (void)changed;
+}
+
 void roundie_audio_capture_end(roundie_audio_capture_t capture, uint32_t reason)
 {
     (void)capture;

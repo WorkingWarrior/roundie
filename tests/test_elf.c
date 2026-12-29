@@ -80,6 +80,7 @@ static struct {
     uint32_t context;
     uint32_t ends;
     uint32_t last_reason;
+    bool disallowed; /* the user's microphone switch is off */
 } mock_capture = {.ready = true};
 bool roundie_audio_busy(void)
 {
@@ -197,6 +198,9 @@ esp_err_t roundie_audio_capture_open(uint32_t owner, uint32_t sample_rate, uint8
     if (!mock_capture.ready) {
         return ESP_ERR_NOT_SUPPORTED;
     }
+    if (mock_capture.disallowed) {
+        return ESP_ERR_NOT_ALLOWED;
+    }
     if (mock_capture.busy || mock_capture.handle != 0 || roundie_audio_rate_conflict(true, sample_rate)) {
         return ESP_ERR_INVALID_STATE;
     }
@@ -242,6 +246,13 @@ bool roundie_audio_capture_info(roundie_audio_capture_t capture, roundie_audio_c
     out->peak[1] = 34;
     out->running = mock_capture.running;
     return true;
+}
+void roundie_audio_capture_set_allowed(bool allowed)
+{
+    mock_capture.disallowed = !allowed;
+    if (!allowed && mock_capture.handle != 0) {
+        mock_capture_ended(ROUNDIE_AUDIO_END_CLOSED);
+    }
 }
 void roundie_audio_capture_end(roundie_audio_capture_t capture, uint32_t reason)
 {
@@ -3924,7 +3935,7 @@ static void abi4_audio_tests(void)
     assert(roundie_elf_sub_count(REP_SVC_AUDIO_OUT, REP_AUDIO_OUT_TOPIC_STATE) == 0);
     free(declared);
     puts("ABI4 audio_out: arguments, busy, writes, state events, drain, preemption, failure, close, suspend, "
-         "stop PASS; host only");
+         "revoke, stop PASS; host only");
 }
 
 /* The capture task: a chunk of the current session. */
@@ -4051,16 +4062,27 @@ static void abi4_audio_in_tests(void)
     assert(input_end_payload(events).reason == REP_AUDIO_IN_END_SUSPENDED);
     assert(input_session_count == 4 && mock_capture.handle != 0);
 
-    /* Stop: the capture ends; nothing refers to the application afterwards. */
+    /* The user's switch: the running session ends REVOKED with DENIED, the
+     * path is closed, and switching on allows a new session. */
+    events = input_event_count;
+    input_action = INPUT_ACT_NONE;
+    roundie_elf_audio_in4_set_allowed(false);
+    power_drive();
+    assert(mock_capture.handle == 0 && mock_capture.disallowed);
+    assert(mock_capture.last_reason == (REP4_AUDIO_IN_END_SERVICE | REP_AUDIO_IN_END_REVOKED));
+    assert(input_event_count == events + 1 && input_events[events].status == REP_ERR_DENIED);
+    assert(input_end_payload(events).reason == REP_AUDIO_IN_END_REVOKED);
+    roundie_elf_audio_in4_set_allowed(true);
+    assert(!mock_capture.disallowed);
+
+    /* Stop: nothing refers to the application afterwards. */
     control_step(ROUNDIE_ELF_UNLOAD);
     abi4_unloaded(generation);
     assert(mock_capture.handle == 0 && mock_capture.client == NULL);
-    assert(mock_capture.last_reason == (REP4_AUDIO_IN_END_SERVICE | REP_AUDIO_IN_END_STOPPED) ||
-           mock_capture.last_reason == ROUNDIE_AUDIO_END_CLOSED);
     assert(roundie_elf_sub_count(REP_SVC_AUDIO_IN, REP_AUDIO_IN_TOPIC_LEVEL) == 0);
     free(declared);
     puts("ABI4 audio_in: permission, arguments, busy, read, state, level events, failure, close, suspend, "
-         "stop PASS; host only");
+         "revoke, stop PASS; host only");
 }
 
 static void abi4_storage_tests(void)

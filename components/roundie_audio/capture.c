@@ -56,6 +56,18 @@ static esp_codec_dev_handle_t microphone;
 static SemaphoreHandle_t mutex;
 static TaskHandle_t task;
 static session_t session;
+static atomic_bool capture_allowed = true; /* the user's microphone switch */
+static atomic_bool capture_running;        /* a session holds the hardware path */
+static void (*_Atomic capture_changed)(void);
+
+static void note_running(bool running)
+{
+    atomic_store(&capture_running, running);
+    void (*changed)(void) = atomic_load(&capture_changed);
+    if (changed != NULL) {
+        changed();
+    }
+}
 static uint32_t generation_counter;
 static bool codec_open; /* capture task only */
 static uint32_t warmup_frames; /* capture task only: frames still to drop */
@@ -99,6 +111,7 @@ static void release(uint32_t reason)
     heap_caps_free(session.storage);
     memset(&session, 0, sizeof(session));
     xSemaphoreGive(mutex);
+    note_running(false);
     portENTER_CRITICAL(&state_lock);
     state.captures++;
     state.overruns += overruns;
@@ -249,6 +262,11 @@ esp_err_t roundie_audio_capture_open(uint32_t owner, uint32_t sample_rate, uint8
         heap_caps_free(storage);
         return ESP_ERR_INVALID_STATE;
     }
+    if (!atomic_load(&capture_allowed)) {
+        xSemaphoreGive(mutex);
+        heap_caps_free(storage);
+        return ESP_ERR_NOT_ALLOWED;
+    }
     /* A session that is still being released counts as open: BUSY. */
     if (session.open || !roundie_audio_rate_claim(true, sample_rate)) {
         xSemaphoreGive(mutex);
@@ -271,6 +289,7 @@ esp_err_t roundie_audio_capture_open(uint32_t owner, uint32_t sample_rate, uint8
     session.open = true;
     *out = session.generation;
     xSemaphoreGive(mutex);
+    note_running(true); /* shown before the capture task opens the codec */
     xTaskNotifyGive(task);
     return ESP_OK;
 }
@@ -308,6 +327,37 @@ bool roundie_audio_capture_info(roundie_audio_capture_t capture, roundie_audio_c
     }
     xSemaphoreGive(mutex);
     return found;
+}
+
+void roundie_audio_capture_set_allowed(bool allowed)
+{
+    atomic_store(&capture_allowed, allowed);
+    if (allowed || mutex == NULL) {
+        return;
+    }
+    /* open() checks the flag under this mutex: no session starts after this. */
+    if (xSemaphoreTake(mutex, pdMS_TO_TICKS(MUTEX_WAIT_MS)) != pdTRUE) {
+        return;
+    }
+    bool running = session.open && !session.closing;
+    if (running) {
+        session.closing = true;
+        session.end_reason = ROUNDIE_AUDIO_END_CLOSED;
+    }
+    xSemaphoreGive(mutex);
+    if (running) {
+        xTaskNotifyGive(task);
+    }
+}
+
+bool roundie_audio_capture_active(void)
+{
+    return atomic_load(&capture_running);
+}
+
+void roundie_audio_capture_set_hook(void (*changed)(void))
+{
+    atomic_store(&capture_changed, changed);
 }
 
 void roundie_audio_capture_end(roundie_audio_capture_t capture, uint32_t reason)

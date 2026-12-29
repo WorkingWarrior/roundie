@@ -1748,9 +1748,15 @@ ring size, warm-up.
   of the open keeps the CPU is not established (I²C waits on semaphores).
 - Permission (decision for the MVP): declaring `MIC` in the manifest grants
   it (`service_info.permission` = `GRANTED`); without it `service_get`
-  returns `REP_ERR_DENIED`. **PENDING:** install-time consent in Manager,
-  the per-application switch, the Quick Settings global switch and the
-  recording indicator (§7.1, §7.3); `REVOKED` is not produced yet.
+  returns `REP_ERR_DENIED`. Manager shows the permissions of a selected
+  package (2026-12-29).
+- Global switch and indicator (2026-12-30): quick settings has "Mikrofon"
+  (kept in NVS `audio`/`mic`; absent means on, unreadable means off). Off:
+  a running session ends `REVOKED` with `REP_ERR_DENIED`, `open` returns
+  `REP_ERR_DENIED`, and the capture path stays off for system clients too.
+  While the capture path is active the launcher shows a red "MIKROFON" label
+  on the top layer. **PENDING:** the per-application switch; the switch and
+  the indicator by finger and eye on a device.
 - End reasons: suspend `SUSPENDED`, stop `STOPPED`, codec failure `FAILED`
   (`REP_ERR_IO`); the completion carries the session's overruns and frames.
   A handle closed by the application ends the capture with no completion.

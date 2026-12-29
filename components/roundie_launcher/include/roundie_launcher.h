@@ -124,6 +124,12 @@ typedef struct {
     void (*screen_off)(void);
     bool (*sleep)(void);
 } roundie_launcher_quick_t;
+/* Called once, before the first pump, on a board with a microphone.
+ * `allowed` returns the user's microphone switch, after flipping it when
+ * toggle is set (a button in quick settings). While `recording` returns true
+ * the launcher shows the recording indicator above everything. Both run on
+ * the GUI task and must not block. */
+void roundie_launcher_gui_set_microphone(bool (*allowed)(bool toggle), bool (*recording)(void));
 /* GUI task, before the first pump; quick stays owned by the caller. NULL
  * disables the gesture. */
 void roundie_launcher_gui_set_quick_settings(const roundie_launcher_quick_t *quick);

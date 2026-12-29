@@ -158,6 +158,16 @@ typedef struct {
 esp_err_t roundie_audio_capture_open(uint32_t owner, uint32_t sample_rate, uint8_t channels,
                                      const roundie_audio_capture_client_t *client, uint32_t context,
                                      roundie_audio_capture_t *out);
+/* The user's microphone switch (section 7.1). While false, open() returns
+ * ESP_ERR_NOT_ALLOWED and a running session is ended as closed (audio_in
+ * revokes its own first, with its reason). Any task. Allowed at start. */
+void roundie_audio_capture_set_allowed(bool allowed);
+/* True while the capture path is active: the system's recording indicator.
+ * Any task; never blocks for long. */
+bool roundie_audio_capture_active(void);
+/* Called once, at start: `changed` runs (any task, no lock held, not an ISR)
+ * when the answer of active() may have changed. */
+void roundie_audio_capture_set_hook(void (*changed)(void));
 /* True while the other direction holds the clocks at another rate than
  * `rate` (input true: the speaker; false: a capture session). */
 bool roundie_audio_rate_conflict(bool input, uint32_t rate);

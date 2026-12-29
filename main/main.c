@@ -274,6 +274,68 @@ static void deadline_start(void)
 }
 #endif
 
+#if CONFIG_ROUNDIE_APP_RUNTIME
+/* The user's microphone switch (section 7.1), kept in NVS across restarts.
+ * system_worker writes it: the GUI task must not wait for flash. */
+static atomic_bool microphone_on = true;
+static atomic_bool microphone_dirty;
+
+static void microphone_wake(void)
+{
+    gui_wake(); /* the recording indicator follows the capture path */
+}
+
+static bool microphone_switch(bool toggle)
+{
+    bool allowed = atomic_load(&microphone_on);
+    if (toggle) {
+        allowed = !allowed;
+        atomic_store(&microphone_on, allowed);
+        roundie_elf_audio_in4_set_allowed(allowed);
+        atomic_store(&microphone_dirty, true);
+        system_worker_wake();
+    }
+    return allowed;
+}
+
+static void microphone_persist(void)
+{
+    if (!atomic_exchange(&microphone_dirty, false)) {
+        return;
+    }
+    nvs_handle_t handle;
+    esp_err_t error = nvs_open("audio", NVS_READWRITE, &handle);
+    if (error == ESP_OK) {
+        error = nvs_set_u8(handle, "mic", atomic_load(&microphone_on) ? 1 : 0);
+        if (error == ESP_OK) {
+            error = nvs_commit(handle);
+        }
+        nvs_close(handle);
+    }
+    if (error != ESP_OK) {
+        ESP_LOGE("microphone", "switch not stored: %s", esp_err_to_name(error));
+    }
+}
+
+/* At boot, before any application or diagnostic can record. */
+static void microphone_load(void)
+{
+    nvs_handle_t handle;
+    uint8_t stored = 1;
+    if (nvs_open("audio", NVS_READONLY, &handle) == ESP_OK) {
+        esp_err_t error = nvs_get_u8(handle, "mic", &stored);
+        if (error != ESP_OK && error != ESP_ERR_NVS_NOT_FOUND) {
+            ESP_LOGE("microphone", "switch unreadable (%s): off", esp_err_to_name(error));
+            stored = 0; /* unknown consent is not consent */
+        }
+        nvs_close(handle);
+    }
+    atomic_store(&microphone_on, stored != 0);
+    roundie_audio_capture_set_hook(microphone_wake);
+    roundie_audio_capture_set_allowed(stored != 0);
+}
+#endif
+
 /* Interrupt context: the board's touch and BOOT interrupts (E5b.1). */
 static void gui_wake_from_isr(void)
 {
@@ -1000,6 +1062,7 @@ static void sensor_worker(void *argument)
         roundie_wall_clock_poll(&rtc);
 #if CONFIG_ROUNDIE_APP_RUNTIME
         deadline_persist();
+        microphone_persist();
 #endif
         if (rtc.state != last_rtc) {
             ESP_LOGI(TAG, "RTC %s, OS=%u, error=%s",
@@ -1901,6 +1964,7 @@ void app_main(void)
         !roundie_recovery_active() && !storage_mode) {
         if (roundie_audio_init(board) == ESP_OK) {
             roundie_elf_audio4_configure(); /* section 12.6 */
+            microphone_load();                 /* section 7.1: before any client */
             roundie_elf_audio_in4_configure(); /* section 12.8 */
         }
     }
@@ -2081,6 +2145,11 @@ void app_main(void)
         quick_state = &state;
         roundie_launcher_gui_set_quick_settings(&quick_settings);
 #endif
+    }
+#endif
+#if CONFIG_ROUNDIE_APP_RUNTIME
+    if (!recovery_screen && (ROUNDIE_BOARD_CAPABILITIES & ROUNDIE_BOARD_CAP_MICROPHONE) != 0) {
+        roundie_launcher_gui_set_microphone(microphone_switch, roundie_audio_capture_active);
     }
 #endif
 

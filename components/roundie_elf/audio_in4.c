@@ -166,6 +166,16 @@ static void audio_in4_end(uint16_t reason)
     }
 }
 
+void roundie_elf_audio_in4_set_allowed(bool allowed)
+{
+    if (!allowed) {
+        /* This service's session first, so it ends with its reason; then the
+         * path is closed for every system client. */
+        audio_in4_end(REP_AUDIO_IN_END_REVOKED);
+    }
+    roundie_audio_capture_set_allowed(allowed);
+}
+
 static int32_t input_describe(uint32_t instance, rep_audio_in_info_t *out)
 {
     if (!roundie_elf_struct_output(instance, out)) {
@@ -214,7 +224,10 @@ static int32_t input_open(uint32_t instance, uint32_t sample_rate, uint32_t chan
         memset(&session, 0, sizeof(session));
         roundie_unlock(&input_lock);
         /* INVALID_STATE: another capture, or the speaker at another rate. */
-        return opened == ESP_ERR_INVALID_STATE ? REP_ERR_BUSY : REP_ERR_UNAVAILABLE;
+        /* NOT_ALLOWED: the user's microphone switch is off. */
+        return opened == ESP_ERR_INVALID_STATE ? REP_ERR_BUSY
+               : opened == ESP_ERR_NOT_ALLOWED ? REP_ERR_DENIED
+                                                : REP_ERR_UNAVAILABLE;
     }
     rep_handle_t handle = 0;
     uint32_t token = 0;
