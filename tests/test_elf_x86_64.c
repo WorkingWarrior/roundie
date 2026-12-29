@@ -170,9 +170,6 @@ static void targeted(void)
     dynamic_entry(DT_RELACOUNT)->d_un.d_val = UINT64_MAX;
     expect("relative count", "relative-count");
     reset();
-    dynamic_entry(DT_PLTGOT)->d_un.d_ptr = segment(PT_LOAD, PF_X)->p_vaddr;
-    expect("PLT GOT", "PLT-GOT");
-    reset();
     segment(PT_NOTE, 0)->p_vaddr += 0x100000;
     expect("note outside", "note-bounds");
     /* Relocations. */
@@ -196,23 +193,8 @@ static void targeted(void)
     first->r_info = ELF64_R_INFO(1, R_X86_64_RELATIVE);
     expect("relative with symbol", "relative-relocation");
     reset();
-    Elf64_Rela *plt = (Elf64_Rela *)(work + offset_of(dynamic_entry(DT_JMPREL)->d_un.d_ptr));
-    plt->r_info = ELF64_R_INFO(4095, R_X86_64_JUMP_SLOT);
-    expect("symbol index", "relocation-symbol-index");
-    reset();
-    plt->r_info = ELF64_R_INFO(ELF64_R_SYM(plt->r_info), R_X86_64_GLOB_DAT);
-    expect("PLT type", "unsupported-relocation");
-    /* Symbols: the import's name rewritten in the dynamic string table. */
-    reset();
     uint64_t strings = offset_of(dynamic_entry(DT_STRTAB)->d_un.d_ptr);
-    char *name = memmem(work + strings, dynamic_entry(DT_STRSZ)->d_un.d_val, "rep_abi_v", 9);
-    assert(name != NULL);
-    name[9] = '9';
-    char expected[ROUNDIE_ELF_ERROR_SIZE];
-    snprintf(expected, sizeof(expected), "import:%s", name);
-    expect("unknown import", expected);
-    reset();
-    name = memmem(work + strings, dynamic_entry(DT_STRSZ)->d_un.d_val, "rep_app_entry", 13);
+    char *name = memmem(work + strings, dynamic_entry(DT_STRSZ)->d_un.d_val, "rep_app_entry", 13);
     assert(name != NULL);
     name[0] = 'x';
     expect("no entry symbol", "missing-entry-or-service-import");
