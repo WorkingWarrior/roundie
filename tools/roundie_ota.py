@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import secrets
 import struct
+import subprocess
 import sys
 import time
 
@@ -175,12 +176,51 @@ def verify(status, image=None):
         raise DeviceError("running ELF identity does not match expected image")
 
 
+def checkout_roots(root):
+    """This checkout and, for a git worktree, the main one."""
+    result = subprocess.run(["git", "-C", str(root), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                            capture_output=True, text=True)
+    main_root = Path(result.stdout.strip()).parent if result.returncode == 0 and result.stdout.strip() else root
+    return [root] if main_root == root else [root, main_root]
+
+
+def missing_unit_settings(image, roots):
+    """Why `image` must not go to the units of this machine, or None.
+
+    sdkconfig.unit.<board>.defaults (CMakeLists.txt) holds facts of a physical
+    unit. A build made without them, from a branch or a build directory that
+    predates the file, would silently drop them on the board."""
+    units = [unit for root in roots for unit in sorted(root.glob("sdkconfig.unit.*.defaults"))]
+    if not units:
+        return None
+    try:
+        description = json.loads((image.parent / "project_description.json").read_text(encoding="utf-8"))
+        config = set(Path(description["config_file"]).read_text(encoding="utf-8").splitlines())
+    except (OSError, ValueError, KeyError) as error:
+        return f"cannot read the image's build configuration ({error}); unit settings exist in {units[0]}"
+    boards = [line.split("=", 1)[1].strip('"') for line in config if line.startswith("CONFIG_ROUNDIE_BOARD_DIR=")]
+    if not boards:
+        return "the build configuration names no board"
+    for unit in units:
+        if unit.name == f"sdkconfig.unit.{boards[0]}.defaults":
+            missing = [line for line in unit.read_text(encoding="utf-8").splitlines()
+                       if line.startswith("CONFIG_") and line not in config]
+            if missing:
+                return (f"built without {', '.join(missing)} from {unit}; "
+                        "delete the build directory's sdkconfig and build again")
+            return None  # the first file for the board decides, as in the build
+    return None
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", required=True, help="explicit device path or stable /dev/serial/by-id alias")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("status")
-    sub.add_parser("upload").add_argument("image", type=Path)
+    uploading = sub.add_parser("upload")
+    uploading.add_argument("image", type=Path)
+    uploading.add_argument("--without-unit-settings", action="store_true",
+                           help="upload although the build lacks this machine's sdkconfig.unit settings")
     activation = sub.add_parser("activate")
     activation.add_argument("--sha256", required=True, help="exact digest returned by upload")
     activation.add_argument("--restart", action="store_true", help="explicitly restart after selection")
@@ -193,6 +233,11 @@ def main(argv=None):
     if args.command == "abort" and (not re.fullmatch(r"[0-9a-f]{8}", args.session) or int(args.session, 16) == 0):
         parser.error("--session must be 8 nonzero lowercase hexadecimal digits")
     try:
+        if args.command == "upload" and not args.without_unit_settings:
+            reason = missing_unit_settings(args.image, checkout_roots(Path(__file__).resolve().parent.parent))
+            if reason:
+                print(f"error: {reason} (--without-unit-settings overrides)", file=sys.stderr)
+                return 1
         if args.command == "upload" and (args.image.parent / "project_description.json").is_file():
             # Keep the ELF of every installed build, so a later crash record
             # (its "firmware" hash) can be symbolized.

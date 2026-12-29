@@ -149,6 +149,29 @@ class OTATests(unittest.TestCase):
                             "-o", executable], check=True)
             subprocess.run([executable], timeout=10, check=True)
 
+    def test_unit_settings_must_be_in_the_build(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, build = Path(directory, "repo"), Path(directory, "repo", "build")
+            build.mkdir(parents=True)
+            image = build / "roundie_rep.bin"
+            self.assertIsNone(tool.missing_unit_settings(image, [root]))  # no unit files: nothing to check
+            (root / "sdkconfig.unit.board_a.defaults").write_text("# cell\nCONFIG_CELL_MAH=600\n")
+            self.assertIn("cannot read", tool.missing_unit_settings(image, [root]))
+            (build / "project_description.json").write_text(json.dumps({"config_file": str(build / "sdkconfig")}))
+
+            def built(board, value):
+                (build / "sdkconfig").write_text(f'CONFIG_ROUNDIE_BOARD_DIR="{board}"\nCONFIG_CELL_MAH={value}\n')
+                return tool.missing_unit_settings(image, [root])
+
+            self.assertIn("CONFIG_CELL_MAH=600", built("board_a", 0))
+            self.assertIsNone(built("board_a", 600))
+            self.assertIsNone(built("board_b", 0))  # another board's image
+            # A worktree without the file takes the main checkout's.
+            worktree = Path(directory, "worktree")
+            worktree.mkdir()
+            (build / "sdkconfig").write_text('CONFIG_ROUNDIE_BOARD_DIR="board_a"\nCONFIG_CELL_MAH=0\n')
+            self.assertIn("without CONFIG_CELL_MAH=600", tool.missing_unit_settings(image, [worktree, root]))
+
     def test_image_identity_size_and_streaming_hash(self):
         raw = image()
         info = tool.inspect_image(io.BytesIO(raw))
