@@ -1269,6 +1269,10 @@ frames, as in the `draw` smokes); internal heap unchanged during the run;
 bridge empty after unload. Run 1 failed one diagnostic check (a second
 `CANVAS` created as the seventh widget met `REP_ERR_LIMIT` first): the
 diagnostic now creates `CANVAS` sixth.
+Rerun on 0.3.232-audio (2026-12-29, after frames are zeroed by their first
+acquire instead of by attach; `trace-archive/e5b2/fix232/`): 4730 checks
+pass, 0 fail, 4670 frames, callback maximum 8.8 ms (was 16.5 ms), latency
+maximum 229 µs, PSRAM back to the pre-launch level after unload.
 **PENDING:** real touch, a visual check (the frames' pixels on the panel),
 suspend/resume with a view, the 1.75C board, input on a `CANVAS` widget.
 
