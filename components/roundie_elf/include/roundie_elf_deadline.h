@@ -15,8 +15,22 @@ typedef struct {
     char package[ROUNDIE_DEADLINE_PACKAGE_MAX];
     char key[16];
     uint8_t digest[32];
-    int64_t due_us; /* on the retained clock */
+    int64_t due_us; /* relative: on the retained clock */
+    int64_t utc_s;  /* wall-clock alarm: seconds since 1970 UTC; 0: relative */
 } roundie_deadline_record_t;
+
+#define ROUNDIE_DEADLINE_STORE_VERSION 1U
+
+/* The wall-clock alarms as stored in flash (the owner's NVS blob). A new
+ * layout takes a new version; an unknown one is ignored, not overwritten
+ * until an application or the user changes an alarm. */
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t checksum;
+    uint32_t count;
+    roundie_deadline_record_t record[ROUNDIE_DEADLINE_RECORDS];
+} roundie_deadline_store_t;
 
 /* Retained across a software restart by its owner (RTC no-init memory);
  * configure() discards it when the magic or checksum does not match. */
@@ -37,10 +51,17 @@ typedef struct {
     /* Optional: the system's alert sound when a deadline fires (GUI task,
      * must not block). */
     void (*alert)(void);
+    /* Optional: the stored alarms changed; store
+     * roundie_elf_deadline4_export() soon (any task, must not block). */
+    void (*changed)(void);
 } roundie_elf_deadline_port_t;
 
 /* Once, before the runtime starts: registers both services. */
 void roundie_elf_deadline4_configure(const roundie_elf_deadline_port_t *port, roundie_deadline_table_t *table);
+/* Once, after configure(): the alarms stored before the last start. False
+ * for a blob of another version or a damaged one. */
+bool roundie_elf_deadline4_import(const roundie_deadline_store_t *store);
+void roundie_elf_deadline4_export(roundie_deadline_store_t *store);
 /* The package of the instance launched next (NULL: none). */
 void roundie_elf_deadline4_bind(const char *package, const uint8_t digest[32]);
 /* The package was removed (digest NULL) or replaced: drops its records

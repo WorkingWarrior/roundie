@@ -52,6 +52,9 @@ void roundie_power_set_gui_wake(void (*wake)(void));
 /* System worker: show a battery alert (roundie_gauge_alert_t; 0 removes it).
  * A non-zero alert also turns the screen on. */
 void roundie_power_battery_alert(uint8_t alert);
+/* Any task: turns a screen that is off back on, as the battery alert does
+ * (a system notification is about to be shown). */
+void roundie_power_wake_screen(void);
 /* Completed light sleeps since boot. */
 uint32_t roundie_power_light_sleeps(void);
 /* Completed light sleeps since boot: their total time, wakes by the timer

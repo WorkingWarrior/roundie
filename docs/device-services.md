@@ -2092,8 +2092,21 @@ Removing a package, or installing another ELF digest, drops its records. A
 due record is fired by the GUI task (an `esp_timer` wakes it): a full-screen
 notification with an OK button and a 880 Hz tone of 1 s. The record is FIRED
 until acknowledged. While one is armed, timed light sleep is refused (E4b).
-Not done: the notification does not turn the screen on, the tone is not
+A firing deadline turns a screen that is off back on (the power manager's
+screen-on request, as for the battery alert). Not done: the tone is not
 repeated, and `cancel` after fire returns `REP_ERR_STALE` without a reason.
+
+**Wall-clock alarms (small E3, EXPERIMENTAL, 2026-12-29; coordinator's choice
+of scope, the user's decision on full E3 is open).** `deadline` 1.1, feature
+`REP_DEADLINE_F_ABSOLUTE`: `arm_at(key, utc_seconds)`, up to 7 days ahead,
+refused with `REP_ERR_UNAVAILABLE` without a trusted time. Alarms are stored
+in NVS (namespace `deadline`, blob `alarms`, version 1 with a checksum;
+`roundie_deadline_store_t`), written by `system_worker` only when the content
+changes. A blob of another version or a damaged one is ignored and stays in
+flash until an alarm changes. An alarm waits while the time is unknown and
+fires late if its time passed. No Manager protocol and no `settings` service:
+full E3 can add them beside this format; removing the feature means dropping
+`arm_at` and erasing the one key.
 
 ### 12.12 `storage`
 

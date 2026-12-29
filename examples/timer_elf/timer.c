@@ -1,15 +1,18 @@
 /* Minutnik (roadmap E4a): arms a system deadline, which fires even after the
- * application is closed, and shows the time left. */
+ * application is closed, and shows the time left. "Budzik" sets a wall-clock
+ * alarm at the full minute after next, kept across a power loss. */
 #include <stddef.h>
 #include <stdint.h>
 #include "rep/rep4.h"
 #include "rep/rep4_deadline.h"
+#include "rep/rep4_time.h"
 #include "rep/rep4_ui.h"
 
 REP4_MANIFEST(rep4_manifest, 0,
               REP4_REQUIRE(REP_SVC_CORE, 1, 0, 0, 0),
               REP4_REQUIRE(REP_SVC_UI, 1, 0, REP_UI_F_WIDGETS, 0),
-              REP4_REQUIRE(REP_SVC_DEADLINE, 1, 0, 0, 0));
+              REP4_REQUIRE(REP_SVC_TIME, 1, 0, 0, 0),
+              REP4_REQUIRE(REP_SVC_DEADLINE, 1, 1, REP_DEADLINE_F_ABSOLUTE, 0));
 
 #define MINUTES 1U
 #define TICK_US 500000U
@@ -17,13 +20,17 @@ REP4_MANIFEST(rep4_manifest, 0,
 static const rep_core_v1_t *core;
 static const rep_ui_service_v1_t *ui;
 static const rep_deadline_service_v1_t *deadline;
+static const rep_time_service_v1_t *clock_service;
 static rep_handle_t view;
 static rep_handle_t tick;
 static uint32_t left_label;
 static uint32_t start_button;
 static uint32_t cancel_button;
+static uint32_t alarm_button;
+static uint32_t alarm_label;
 static uint32_t shown_seconds = UINT32_MAX;
 static const char KEY[] = "minutnik";
+static const char ALARM[] = "budzik";
 
 static uint32_t length_of(const char *text)
 {
@@ -39,10 +46,10 @@ static int32_t create(uint32_t instance, uint16_t type, int16_t y, const char *t
     rep_ui_spec_t spec = {0};
     spec.struct_size = sizeof(spec);
     spec.type = type;
-    spec.x = 80;
+    spec.x = 60;
     spec.y = y;
-    spec.width = 200;
-    spec.height = 60;
+    spec.width = 240;
+    spec.height = 52;
     spec.options = type == REP_UI_TYPE_LABEL ? REP_UI_OPT_FONT_LARGE : 0; /* buttons take none */
     spec.text_length = length_of(text);
     for (uint32_t i = 0; i < spec.text_length; i++) {
@@ -74,6 +81,31 @@ static void show(uint32_t instance)
     (void)ui->set_text(instance, left_label, value, 5);
 }
 
+/* Arms "budzik" at the full minute after next and shows it as local HH:MM. */
+static void set_alarm(uint32_t instance)
+{
+    rep_time_t now;
+    now.struct_size = sizeof(now);
+    if (clock_service->now(instance, &now) != REP_OK) {
+        (void)ui->set_text(instance, alarm_label, "Brak czasu", 10);
+        return;
+    }
+    uint32_t minute = (now.ms_of_day / 60000U + 2U);
+    int64_t utc = (int64_t)now.days * 86400 + (int64_t)minute * 60 - now.utc_offset_s;
+    if (deadline->arm_at(instance, ALARM, sizeof(ALARM) - 1U, utc) != REP_OK) {
+        return;
+    }
+    char text[] = "Budzik 00:00";
+    minute %= 24U * 60U;
+    text[7] = (char)('0' + minute / 600U);
+    text[8] = (char)('0' + minute / 60U % 10U);
+    text[10] = (char)('0' + minute % 60U / 10U);
+    text[11] = (char)('0' + minute % 10U);
+    (void)ui->set_text(instance, alarm_label, text, sizeof(text) - 1U);
+    static const char armed[] = "budzik armed";
+    (void)core->log(instance, REP_LOG_INFO, armed, sizeof(armed) - 1U);
+}
+
 static int32_t start(const rep_context_v4_t *context)
 {
     const void *table = NULL;
@@ -85,16 +117,26 @@ static int32_t start(const rep_context_v4_t *context)
         return REP_ERR_UNAVAILABLE;
     }
     deadline = table;
+    if (core->service_get(context->instance, REP_SVC_TIME, 1, 0, &table) != REP_OK) {
+        return REP_ERR_UNAVAILABLE;
+    }
+    clock_service = table;
     int32_t result = ui->view_open(context->instance, 0, &view);
     if (result == REP_OK) {
-        result = create(context->instance, REP_UI_TYPE_LABEL, 70, "--:--", &left_label);
-    }
-    /* "Start" last: the bridge's development injection addresses it. */
-    if (result == REP_OK) {
-        result = create(context->instance, REP_UI_TYPE_BUTTON, 240, "Anuluj", &cancel_button);
+        result = create(context->instance, REP_UI_TYPE_LABEL, 34, "--:--", &left_label);
     }
     if (result == REP_OK) {
-        result = create(context->instance, REP_UI_TYPE_BUTTON, 160, "Start 1 min", &start_button);
+        result = create(context->instance, REP_UI_TYPE_LABEL, 84, "Budzik: --:--", &alarm_label);
+    }
+    if (result == REP_OK) {
+        result = create(context->instance, REP_UI_TYPE_BUTTON, 140, "Start 1 min", &start_button);
+    }
+    if (result == REP_OK) {
+        result = create(context->instance, REP_UI_TYPE_BUTTON, 262, "Anuluj", &cancel_button);
+    }
+    /* Last: the bridge's development injection addresses it. */
+    if (result == REP_OK) {
+        result = create(context->instance, REP_UI_TYPE_BUTTON, 201, "Budzik +2 min", &alarm_button);
     }
     if (result == REP_OK) {
         result = core->timer_start(context->instance, TICK_US, 0, &tick);
@@ -117,6 +159,10 @@ static int32_t on_event(const rep_context_v4_t *context, const rep_event_v4_t *e
             }
         } else if (input.kind == REP_UI_INPUT_ACTIVATED && input.widget == cancel_button) {
             (void)deadline->cancel(context->instance, KEY, sizeof(KEY) - 1U);
+            (void)deadline->cancel(context->instance, ALARM, sizeof(ALARM) - 1U);
+            (void)ui->set_text(context->instance, alarm_label, "Budzik: --:--", 13);
+        } else if (input.kind == REP_UI_INPUT_ACTIVATED && input.widget == alarm_button) {
+            set_alarm(context->instance);
         }
     }
     show(context->instance);

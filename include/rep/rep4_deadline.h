@@ -1,7 +1,7 @@
-/* REP ABI 4 deadline service, major 1 (REP_SVC_DEADLINE), minor 0.
+/* REP ABI 4 deadline service, major 1 (REP_SVC_DEADLINE), minor 1.
  * EXPERIMENTAL: ABI 4 is not frozen; this table may change before it is.
  *
- * A relative deadline that outlives the application (docs/device-services.md
+ * A relative or wall-clock deadline that outlives the application (docs/device-services.md
  * section 12.11). The system owns the record, keyed by the package and `key`
  * (1..REP_DEADLINE_KEY_MAX bytes). When it is due the system shows a
  * notification and sounds a tone, with or without the application running;
@@ -17,6 +17,12 @@
  *   read    the key's state; NONE (with REP_OK) without a record.
  *   cancel  drops an armed deadline. REP_ERR_STALE when there is none or it
  *           has fired already.
+ *   arm_at  (minor 1, REP_DEADLINE_F_ABSOLUTE) creates or replaces the key's
+ *           alarm at `utc_seconds` since 1970 UTC, later than now and at most
+ *           7 days ahead. It is stored in flash and survives a power loss. It
+ *           waits while the time is unknown, and fires late if its time
+ *           passed meanwhile. REP_ERR_UNAVAILABLE while no trusted time is
+ *           known.
  * REP_ERR_UNAVAILABLE for an application not run from a package. */
 #ifndef REP_REP4_DEADLINE_H
 #define REP_REP4_DEADLINE_H
@@ -32,6 +38,9 @@ extern "C" {
 #define REP_DEADLINE_DELAY_MIN_MS UINT32_C(1000)
 #define REP_DEADLINE_DELAY_MAX_MS UINT32_C(604800000) /* 7 days */
 
+#define REP_DEADLINE_F_ABSOLUTE UINT32_C(0x01) /* service feature: arm_at */
+#define REP_DEADLINE_STATE_ABSOLUTE UINT32_C(0x01) /* rep_deadline_state_t flags */
+
 #define REP_DEADLINE_NONE UINT32_C(0)
 #define REP_DEADLINE_ARMED UINT32_C(1)
 #define REP_DEADLINE_FIRED UINT32_C(2)
@@ -39,19 +48,20 @@ extern "C" {
 typedef struct {
     uint32_t struct_size;
     uint32_t state;        /* REP_DEADLINE_NONE, ARMED or FIRED */
-    uint32_t remaining_ms; /* 0 unless ARMED */
-    uint32_t reserved;
+    uint32_t remaining_ms; /* 0 unless ARMED (also 0 while the time is unknown) */
+    uint32_t flags;        /* REP_DEADLINE_STATE_ABSOLUTE */
 } rep_deadline_state_t;
 
 typedef struct {
-    rep_table_header_t header; /* service REP_SVC_DEADLINE, major 1, minor 0 */
+    rep_table_header_t header; /* service REP_SVC_DEADLINE, major 1, minor 1 */
     int32_t (*arm)(uint32_t instance, const char *key, uint32_t key_length, uint32_t delay_ms);
     int32_t (*read)(uint32_t instance, const char *key, uint32_t key_length, rep_deadline_state_t *out);
     int32_t (*cancel)(uint32_t instance, const char *key, uint32_t key_length);
+    int32_t (*arm_at)(uint32_t instance, const char *key, uint32_t key_length, int64_t utc_seconds); /* minor 1 */
 } rep_deadline_service_v1_t;
 
 REP_STATIC_ASSERT(sizeof(rep_deadline_state_t) == 16, "deadline state");
-REP_STATIC_ASSERT(sizeof(rep_deadline_service_v1_t) == 16 + 3 * sizeof(void *), "deadline v1 table");
+REP_STATIC_ASSERT(sizeof(rep_deadline_service_v1_t) == 16 + 4 * sizeof(void *), "deadline v1 table");
 
 #ifdef __cplusplus
 }

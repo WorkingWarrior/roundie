@@ -14,10 +14,10 @@
 REP4_MANIFEST(rep4_manifest, 0,
               REP4_REQUIRE(REP_SVC_CORE, 1, 0, 0, 0),
               REP4_REQUIRE(REP_SVC_TIME, 1, 0, 0, 0),
-              REP4_REQUIRE(REP_SVC_DEADLINE, 1, 0, 0, 0),
+              REP4_REQUIRE(REP_SVC_DEADLINE, 1, 1, REP_DEADLINE_F_ABSOLUTE, 0),
               REP4_REQUIRE(REP_SVC_STORAGE, 1, 0, 0, 0));
 
-#define FIRE_MS 8000U
+#define FIRE_MS 20000U
 #define REPORT_BYTES 500U
 #define FAILED_NAMES 200U
 
@@ -93,6 +93,24 @@ static void log_line(const char *line)
     (void)core->log(instance, REP_LOG_INFO, line, length);
 }
 
+/* arm_at needs the wall time; `utc` is it, or negative. */
+static void alarm_checks(int64_t utc)
+{
+    static const char key[] = "alarm";
+    rep_deadline_state_t state;
+    state.struct_size = sizeof(state);
+    if (utc < 0) {
+        check("alarm-no-time", deadline->arm_at(instance, key, 5, 4000000000) == REP_ERR_UNAVAILABLE);
+        return;
+    }
+    check("alarm-past", deadline->arm_at(instance, key, 5, utc) == REP_ERR_INVALID);
+    check("alarm-far", deadline->arm_at(instance, key, 5, utc + 8 * 86400) == REP_ERR_INVALID);
+    check("alarm", deadline->arm_at(instance, key, 5, utc + 3600) == REP_OK);
+    check("alarm-armed", deadline->read(instance, key, 5, &state) == REP_OK && state.state == REP_DEADLINE_ARMED &&
+                             state.flags == REP_DEADLINE_STATE_ABSOLUTE && state.remaining_ms > 3590000U);
+    check("alarm-cancel", deadline->cancel(instance, key, 5) == REP_OK);
+}
+
 static void checks(void)
 {
     static const char key[] = "fire";
@@ -142,6 +160,7 @@ static int32_t start(const rep_context_v4_t *context)
     now.struct_size = sizeof(now);
     int32_t timed = clock_service->now(instance, &now);
     check("time", timed == REP_OK || timed == REP_ERR_UNAVAILABLE);
+    alarm_checks(timed == REP_OK ? (int64_t)now.days * 86400 + now.ms_of_day / 1000U - now.utc_offset_s : -1);
     field("pass", diag.pass);
     field("fail", diag.fail);
     text(report, sizeof(report), &report_length, "failed=");

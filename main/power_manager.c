@@ -502,6 +502,16 @@ void roundie_power_battery_alert(uint8_t alert)
     wake_tasks(false);
 }
 
+void roundie_power_wake_screen(void)
+{
+    portENTER_CRITICAL(&roundie_power_shared.lock);
+    if (roundie_power_shared.board != NULL) {
+        roundie_power_shared.screen_request = SCREEN_REQUEST_ON;
+    }
+    portEXIT_CRITICAL(&roundie_power_shared.lock);
+    wake_tasks(false);
+}
+
 #if CONFIG_ROUNDIE_DEV_POWER
 void roundie_power_command(char *line, bool discard)
 {

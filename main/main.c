@@ -26,6 +26,7 @@
 #include "esp_timer.h"
 #include "esp_vfs_eventfd.h"
 #include "nvs_flash.h"
+#include "nvs.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
@@ -185,9 +186,68 @@ static bool deadline_wall(uint32_t *days, uint32_t *ms_of_day, int64_t *utc_seco
 /* The system's alert: the tone preempts an application's audio stream. */
 static void deadline_alert(void)
 {
+#if CONFIG_ROUNDIE_POWER
+    roundie_power_wake_screen();
+#endif
     esp_err_t error = roundie_audio_play_tone(880, 1000, 40);
     if (error != ESP_OK) {
         ESP_LOGW("deadline", "tone: %s", esp_err_to_name(error));
+    }
+}
+
+/* The wall-clock alarms in NVS. system_worker writes them: a flash write
+ * must not run in the GUI task or in an application callback. */
+static atomic_bool deadline_store_dirty;
+static void system_worker_wake(void);
+
+static void deadline_changed(void)
+{
+    atomic_store(&deadline_store_dirty, true);
+    system_worker_wake();
+}
+
+static void deadline_persist(void)
+{
+    if (!atomic_exchange(&deadline_store_dirty, false)) {
+        return;
+    }
+    static roundie_deadline_store_t store;
+    static roundie_deadline_store_t stored;
+    roundie_elf_deadline4_export(&store);
+    nvs_handle_t handle;
+    esp_err_t error = nvs_open("deadline", NVS_READWRITE, &handle);
+    if (error == ESP_OK) {
+        size_t size = sizeof(stored);
+        /* Unchanged: no write. Nothing stored and nothing to store: none. */
+        esp_err_t read = nvs_get_blob(handle, "alarms", &stored, &size);
+        bool same = read == ESP_OK && size == sizeof(stored) && memcmp(&stored, &store, sizeof(store)) == 0;
+        if (!same && !(read == ESP_ERR_NVS_NOT_FOUND && store.count == 0)) {
+            error = nvs_set_blob(handle, "alarms", &store, sizeof(store));
+            if (error == ESP_OK) {
+                error = nvs_commit(handle);
+            }
+        }
+        nvs_close(handle);
+    }
+    if (error != ESP_OK) {
+        ESP_LOGE("deadline", "alarms not stored: %s", esp_err_to_name(error));
+    }
+}
+
+static void deadline_load(void)
+{
+    static roundie_deadline_store_t store;
+    size_t size = sizeof(store);
+    nvs_handle_t handle;
+    if (nvs_open("deadline", NVS_READONLY, &handle) != ESP_OK) {
+        return; /* nothing stored yet */
+    }
+    esp_err_t error = nvs_get_blob(handle, "alarms", &store, &size);
+    nvs_close(handle);
+    if (error == ESP_OK && (size != sizeof(store) || !roundie_elf_deadline4_import(&store))) {
+        ESP_LOGE("deadline", "stored alarms ignored: unknown version or damaged");
+    } else if (error == ESP_OK) {
+        ESP_LOGI("deadline", "stored alarms loaded: %" PRIu32, store.count);
     }
 }
 
@@ -199,8 +259,9 @@ static void deadline_start(void)
         ESP_LOGE("deadline", "timer: %s", esp_err_to_name(error));
     }
     static const roundie_elf_deadline_port_t port = {roundie_clock_port_retention_timer_us, deadline_schedule,
-                                                     deadline_wall, deadline_alert};
+                                                     deadline_wall, deadline_alert, deadline_changed};
     roundie_elf_deadline4_configure(&port, &deadline_table);
+    deadline_load();
 }
 #endif
 
@@ -928,6 +989,9 @@ static void sensor_worker(void *argument)
         roundie_board_battery_read(shared->board, &battery);
         power4_publish(&battery);
         roundie_wall_clock_poll(&rtc);
+#if CONFIG_ROUNDIE_APP_RUNTIME
+        deadline_persist();
+#endif
         if (rtc.state != last_rtc) {
             ESP_LOGI(TAG, "RTC %s, OS=%u, error=%s",
                      sensor_state_name(rtc.state), rtc.oscillator_stopped,

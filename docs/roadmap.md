@@ -204,6 +204,8 @@ Szczegóły: [device-services.md §12.7–12.8](device-services.md).
 
 ## E3 — konfiguracja z Managera i trwałe alarmy
 
+**Stan (2026-12-29): wykonany tylko mały wycinek (EXPERIMENTAL).** Alarmy o godzinie jako `deadline` 1.1 (`arm_at`) z zapisem w NVS w wersji 1, budzik w Minutniku. Na 1.85B (0.3.239/240-e3, `trace-archive/e3/`): diagnostyka 24 PASS, 0 FAIL; alarm zapisany w NVS wczytany i odpalony po restarcie (OTA) bez uruchamiania aplikacji; alarm włącza wygaszony ekran. Nie zrobione: protokół Managera, usługa `settings`, pomodoro z Managera (decyzja o zakresie należy do użytkownika), prawdziwy dotyk, utrata zasilania, 1.75C.
+
 **Zakres.** Wersjonowany protokół ustawień przez USB. Jedna ograniczona domena na operację, rewizja i potwierdzenie trwałego commitu przez system worker. `rep_settings` pozwala aplikacji odczytać właściwą domenę. Pomodoro używa długości faz z Managera. Budzik zapisuje termin UTC niezależnie od życia aplikacji i przywraca go po restarcie. Brak ważnego czasu wstrzymuje alarm, a obsługa przeterminowania jest jawna.
 
 **Bramka.** Obie płytki używają zapisanych faz pomodoro. Budzik po restarcie programowym uruchamia się bez powtórnego startu aplikacji. Przerwany transfer i zła rewizja zachowują poprzedni zapis. Na 1.75C utrata zasilania wymaga odzyskania ważnego czasu. Na 1.85B ważność PCF jest sprawdzana. Scenariusz alarmu ze snu zawiera pomiar prądu.

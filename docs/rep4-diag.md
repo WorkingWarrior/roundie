@@ -242,7 +242,8 @@ python3 tools/hardware_validation/run_rep4_diag.py --port /tmp/roundie.tty --log
   100 ms budget (all the throws run in it).
 - `rep4_deadline` (`examples/rep4_diag_elf/deadline.c`): not a runner mode.
   The refusals, limits and states of the deadline service and `time.now`;
-  report `deadline.txt`. It leaves an 8 s deadline armed; the device log
+  report `deadline.txt`, including `arm_at` (refusals, arm, cancel). It leaves
+  a 20 s deadline armed; the device log
   shows `deadline: fired: …` after the application has ended.
 - `rep4_allsvc` (`examples/rep4_diag_elf/allsvc.c`): not a runner mode. Every
   ABI 4 service at once for 30 s: a `ui` view with a `CANVAS` widget drawn
