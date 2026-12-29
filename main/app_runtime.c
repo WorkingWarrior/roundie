@@ -1,6 +1,8 @@
 #include "app_runtime.h"
 #include "sdkconfig.h"
 #if CONFIG_ROUNDIE_APP_RUNTIME
+#include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
 #include "esp_heap_caps.h"
@@ -13,6 +15,7 @@
 #include "esp_log.h"
 #include "rep/rep_storage_v1.h"
 #include "roundie_packages.h"
+#include "roundie_bounded_io.h"
 #include "roundie_storage_mode.h"
 #include "roundie_watchface.h"
 #include "storage_diagnostics.h"
@@ -200,6 +203,33 @@ void roundie_app_runtime_faces_init(bool fallback_only)
     roundie_watchface_init(&face_store, fallback_only);
 }
 
+/* An application moved from ABI 3 to ABI 4 keeps its data: the ABI 3 blob is
+ * copied once into its private files as "abi3.bin", where it reads it. The
+ * blob itself stays. */
+static void adopt_abi3_data(const char *id, const char *directory)
+{
+    size_t length = 0;
+    if (roundie_packages_data_read(id, storage_buffer, sizeof(storage_buffer), &length) != ESP_OK || length == 0) {
+        return;
+    }
+    char path[sizeof(ROUNDIE_APP_DATA_DIRECTORY) + ROUNDIE_PACKAGE_ID + 10];
+    snprintf(path, sizeof(path), "%s/abi3.bin", directory);
+    if ((roundie_io_mkdir(ROUNDIE_APP_DATA_DIRECTORY, 0700) != 0 && errno != EEXIST) ||
+        (roundie_io_mkdir(directory, 0700) != 0 && errno != EEXIST)) {
+        ESP_LOGW("app_storage", "%s: old data not adopted (directory, errno %d)", id, errno);
+        return;
+    }
+    int file = roundie_io_open(path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (file < 0) {
+        return; /* adopted before */
+    }
+    bool written = roundie_io_write_exact(file, storage_buffer, length);
+    if (roundie_io_close(file) != 0 || !written) {
+        ESP_LOGW("app_storage", "%s: old data not adopted (write)", id);
+        (void)roundie_io_unlink(path);
+    }
+}
+
 int roundie_packages_execute(const char *id, uint8_t *bytes, size_t size, uint16_t abi,
                              const uint8_t elf_digest[32])
 {
@@ -221,6 +251,9 @@ int roundie_packages_execute(const char *id, uint8_t *bytes, size_t size, uint16
     /* ABI 4 private files (section 12.12); other ABIs get none. */
     char directory[sizeof(ROUNDIE_APP_DATA_DIRECTORY) + ROUNDIE_PACKAGE_ID + 1];
     snprintf(directory, sizeof(directory), "%s/%s", ROUNDIE_APP_DATA_DIRECTORY, id);
+    if (abi == 4) {
+        adopt_abi3_data(id, directory);
+    }
     roundie_elf_storage4_bind(abi == 4 ? directory : NULL);
     roundie_elf_deadline4_bind(abi == 4 ? id : NULL, elf_digest);
     roundie_boot_app_loaded(id, elf_digest);

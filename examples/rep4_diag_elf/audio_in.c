@@ -11,7 +11,8 @@
  *            RECORD_MS of audio is in: reads return whole frames, the
  *            counts add up (read + buffered = frames, no overrun), level
  *            events arrive with growing frame counts; a second open is BUSY.
- *            The 1 kHz content of this quiet audio is the reference.
+ *            The 1 kHz content of this quiet audio is the reference (its
+ *            quietest window, see WINDOW_BLOCKS).
  *   DUPLEX   audio_out at another rate is BUSY (one I2S clock); at 16 kHz it
  *            plays a 1 kHz sine while recording continues. After SETTLE_MS
  *            the 1 kHz content of TONE_MS of recording must be TONE_RATIO
@@ -29,7 +30,7 @@
  * phase, features, permission, rates, channels, microphones, buffer_bytes,
  * warmup_ms, tick_us, first_data_us, read_bytes, read_calls, read_ns,
  * level_events, overruns, quiet_abs0, quiet_abs1, quiet_1k0, quiet_1k1,
- * tone_1k0, tone_1k1, tone_blocks, out_busy, suspend_reason,
+ * tone_1k0, tone_1k1, quiet_mean0, tone_mean0, tone_blocks, out_busy, suspend_reason,
  * suspend_frames, close_free_us, after_close, busy_retries,
  * unexpected_status, unexpected_reason, unexpected_phase, slowest_us,
  * slowest_phase, slowest_service, slowest_kind, start_us, done=1. The 1 kHz
@@ -55,6 +56,10 @@ REP4_MANIFEST(rep4_manifest, REP_PERMISSION_MIC,
 #define TONE_RATIO 8
 #define VOLUME 60U
 #define BLOCK_FRAMES 256U /* sixteen 1 kHz periods at 16 kHz */
+/* 1 kHz levels are those of the quietest ~100 ms window, for the reference and
+ * for the tone alike: a burst of room noise raises some windows, not all, and
+ * a silent speaker leaves the tone's quietest window at the room's floor. */
+#define WINDOW_BLOCKS 6U
 #define READ_BYTES 2048U
 #define OUT_BYTES 1024U
 #define CLOSE_FREE_US 500000
@@ -90,6 +95,8 @@ typedef struct {
     uint64_t magnitude_sum; /* |I| + |Q| per block */
     uint64_t abs_sum;
     uint32_t samples;
+    uint64_t window_sum;  /* magnitude of the current WINDOW_BLOCKS */
+    uint64_t window_min;  /* the quietest complete window; UINT64_MAX: none */
 } detector_t;
 
 static struct {
@@ -127,6 +134,8 @@ static struct {
     uint32_t quiet_abs[2];
     uint32_t quiet_1k[2];
     uint32_t tone_1k[2];
+    uint32_t quiet_mean;
+    uint32_t tone_mean;
     uint32_t tone_blocks;
     uint32_t out_wave;
     int32_t out_busy;        /* audio_out at OTHER_RATE */
@@ -267,6 +276,8 @@ static void write_report(void)
     field("quiet_1k1", diag.quiet_1k[1]);
     field("tone_1k0", diag.tone_1k[0]);
     field("tone_1k1", diag.tone_1k[1]);
+    field("quiet_mean0", diag.quiet_mean);
+    field("tone_mean0", diag.tone_mean);
     field("tone_blocks", diag.tone_blocks);
     field("out_busy", diag.out_busy);
     field("suspend_reason", diag.suspend_reason);
@@ -308,6 +319,8 @@ static void detectors_reset(void)
         diag.detector[c].magnitude_sum = 0;
         diag.detector[c].abs_sum = 0;
         diag.detector[c].samples = 0;
+        diag.detector[c].window_sum = 0;
+        diag.detector[c].window_min = UINT64_MAX;
     }
     diag.blocks = 0;
     diag.block_fill = 0;
@@ -333,7 +346,13 @@ static void analyse(const int16_t *samples, uint32_t frames)
         if (diag.block_fill == BLOCK_FRAMES) {
             for (uint32_t c = 0; c < diag.channels; c++) {
                 detector_t *d = &diag.detector[c];
-                d->magnitude_sum += (uint32_t)(magnitude(d->i) + magnitude(d->q));
+                uint32_t block = (uint32_t)(magnitude(d->i) + magnitude(d->q));
+                d->magnitude_sum += block;
+                d->window_sum += block;
+                if ((diag.blocks + 1U) % WINDOW_BLOCKS == 0) {
+                    d->window_min = d->window_sum < d->window_min ? d->window_sum : d->window_min;
+                    d->window_sum = 0;
+                }
                 d->i = 0;
                 d->q = 0;
             }
@@ -346,6 +365,15 @@ static void analyse(const int16_t *samples, uint32_t frames)
 /* Amplitude in LSB of a sine whose |I| + |Q| per block averaged this much
  * (|I| + |Q| lies between N A / 2 and N A / sqrt 2: an estimate). */
 static uint32_t level_1k(uint32_t c)
+{
+    if (diag.detector[c].window_min == UINT64_MAX || diag.blocks == 0) {
+        return 0;
+    }
+    return (uint32_t)(diag.detector[c].window_min / WINDOW_BLOCKS * 2U / BLOCK_FRAMES);
+}
+
+/* The mean over the whole phase, reported beside it. */
+static uint32_t mean_1k(uint32_t c)
 {
     if (diag.blocks == 0) {
         return 0;
@@ -438,6 +466,7 @@ static void record_done(void)
                                 : (uint32_t)(diag.detector[c].abs_sum / diag.detector[c].samples);
         diag.quiet_1k[c] = level_1k(c);
     }
+    diag.quiet_mean = mean_1k(0);
     /* A live input is never digital zero. */
     check("quiet-live", diag.quiet_abs[0] > 0);
 
@@ -468,6 +497,7 @@ static void tone_done(void)
         }
     }
     diag.tone_blocks = diag.blocks;
+    diag.tone_mean = mean_1k(0);
     check("tone-blocks", diag.blocks >= TONE_MS * (RATE / 1000U) / BLOCK_FRAMES - 1U);
     /* The microphone hears the speaker (quiet reference at least 1 LSB). */
     check("tone-heard", best_tone >= (uint32_t)TONE_RATIO * (best_quiet > 0 ? best_quiet : 1U));
