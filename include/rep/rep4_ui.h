@@ -7,8 +7,8 @@
  * not proof that the widget exists on the screen.
  *
  *   view_open   the instance's one view (REP_ERR_BUSY for a second, or while
- *               a draw canvas is attached: until ui has a CANVAS widget the
- *               two exclude each other). The view handle is a subscription:
+ *               a draw canvas holds the whole view; a canvas in a CANVAS
+ *               widget shares it). The view handle is a subscription:
  *               widget input arrives on it as REP_UI_EVENT_INPUT. The view
  *               shows once its queued widgets are realised, and while the
  *               instance is in the foreground. handle_close() removes it
@@ -36,7 +36,13 @@
  * BUTTON and LIST take x, y, width and height (LIST inside the circle);
  * ARC_SLIDER, EDGE_BUTTON, DIALOG and CLOCK_HANDS are placed by the system
  * (all four zero), one of each per view. Text of LIST and DIALOG is
- * newline-separated ("a\nb", "message\nOK[\nCancel]"). */
+ * newline-separated ("a\nb", "message\nOK[\nCancel]").
+ *
+ * CANVAS (REP_UI_F_CANVAS) is a rectangle of the view (x, y, width, height
+ * inside the 360 x 360 view; no text, values or options but HIDDEN; one per
+ * view) that shows a draw canvas: pass its id to draw's canvas_attach. The
+ * canvas's frames keep their stride; the area drawn and submitted is the
+ * widget's width x height at the frame's origin. It takes no input in 1.0. */
 #ifndef REP_REP4_UI_H
 #define REP_REP4_UI_H
 #include "rep/rep4.h"
@@ -47,6 +53,7 @@ extern "C" {
 
 #define REP_UI_F_WIDGETS UINT32_C(0x01) /* LABEL, BUTTON */
 #define REP_UI_F_ROUND UINT32_C(0x02)   /* LIST, ARC_SLIDER, EDGE_BUTTON, DIALOG, CLOCK_HANDS */
+#define REP_UI_F_CANVAS UINT32_C(0x04)  /* CANVAS: a draw canvas in the view */
 
 #define REP_UI_TYPE_LABEL UINT16_C(2)
 #define REP_UI_TYPE_BUTTON UINT16_C(3)      /* activation: a tap */
@@ -55,6 +62,7 @@ extern "C" {
 #define REP_UI_TYPE_EDGE_BUTTON UINT16_C(6) /* activation: a tap */
 #define REP_UI_TYPE_DIALOG UINT16_C(7)      /* value: 1 first button, 2 second; then hidden */
 #define REP_UI_TYPE_CLOCK_HANDS UINT16_C(8) /* value: seconds of 12 h; activation with TAP or LONG_PRESS */
+#define REP_UI_TYPE_CANVAS UINT16_C(9)      /* a draw canvas; display only */
 
 #define REP_UI_PROP_TEXT UINT32_C(1)
 #define REP_UI_PROP_VISIBLE UINT32_C(2)

@@ -153,7 +153,18 @@ static bool interactive(uint32_t type)
 static bool single_per_view(uint32_t type)
 {
     return type == REP_UI_ARC_SLIDER || type == REP_UI_EDGE_BUTTON || type == REP_UI_DIALOG ||
-        type == REP_UI_CLOCK_HANDS;
+        type == REP_UI_CLOCK_HANDS || type == ROUNDIE_UI_CANVAS;
+}
+
+/* Format of a CANVAS request (roundie_ui_create_canvas()). */
+static bool canvas_format(const rep_ui_widget_v2_t *widget)
+{
+    const rep_ui_widget_t *base = &widget->base;
+    return base->version == 2 && base->struct_size == sizeof(*widget) && base->type == ROUNDIE_UI_CANVAS &&
+        (widget->options & ~REP_UI_OPTION_HIDDEN) == 0 && base->text_length == 0 &&
+        widget->value == 0 && widget->minimum == 0 && widget->maximum == 0 &&
+        base->x >= 0 && base->y >= 0 && base->width > 0 && base->height > 0 &&
+        base->width <= ROUNDIE_UI_WIDTH - base->x && base->height <= ROUNDIE_UI_HEIGHT - base->y;
 }
 
 /* Widgets with shadow state: realized value, requested value, pending count. */
@@ -331,13 +342,13 @@ bool roundie_ui_open(uint32_t generation, roundie_ui_event_sink_t sink)
     return valid;
 }
 
-uint32_t roundie_ui_create(uint32_t generation, const rep_ui_widget_v2_t *request)
+static uint32_t create(uint32_t generation, const rep_ui_widget_v2_t *request, bool canvas)
 {
     int64_t started = roundie_time_us();
     const rep_ui_widget_t *widget = &request->base;
     uint32_t items = 0;
     bool round = widget->version == 2;
-    bool format = round ? round_format(request, &items) :
+    bool format = canvas ? canvas_format(request) : round ? round_format(request, &items) :
         widget->version == 1 && widget->struct_size == sizeof(*widget) &&
         widget->type >= REP_UI_VIEW && widget->type <= REP_UI_BUTTON &&
         widget->x >= 0 && widget->x <= ROUNDIE_UI_WIDTH && widget->y >= 0 && widget->y <= ROUNDIE_UI_HEIGHT &&
@@ -416,6 +427,16 @@ uint32_t roundie_ui_create(uint32_t generation, const rep_ui_widget_v2_t *reques
     roundie_unlock(&lock);
     wake_gui(); /* the GUI picks the work up now (E5b) */
     return result;
+}
+
+uint32_t roundie_ui_create(uint32_t generation, const rep_ui_widget_v2_t *request)
+{
+    return create(generation, request, false);
+}
+
+uint32_t roundie_ui_create_canvas(uint32_t generation, const rep_ui_widget_v2_t *request)
+{
+    return create(generation, request, true);
 }
 
 int32_t roundie_ui_update(uint32_t generation, const rep_ui_update_t *update)

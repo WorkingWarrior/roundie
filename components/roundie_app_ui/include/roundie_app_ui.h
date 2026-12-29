@@ -9,6 +9,8 @@
  * at build time that the panel matches (docs/board-support.md). */
 #define ROUNDIE_UI_WIDTH 360
 #define ROUNDIE_UI_HEIGHT 360
+/* Widget type beyond ABI 3's set: ABI 4 ui's CANVAS (roundie_ui_create_canvas). */
+#define ROUNDIE_UI_CANVAS UINT32_C(9)
 #define ROUNDIE_UI_CENTER 180 /* x and y of the round glass's centre */
 #define ROUNDIE_UI_SAFE_RADIUS 176 /* round widgets keep every corner within it */
 
@@ -99,6 +101,17 @@ bool roundie_ui_open(uint32_t generation, roundie_ui_event_sink_t sink);
 /* Version-1 requests arrive widened, with zero round fields. The caller gates
  * version 2, REP_UI_VALUE and shadow reads on REP3_CAP_ROUND_UI. */
 uint32_t roundie_ui_create(uint32_t generation, const rep_ui_widget_v2_t *widget);
+/* ABI 4 ui only (not reachable from ABI 3): a version-2 request of type
+ * ROUNDIE_UI_CANVAS, a rectangle of the view (x, y, width, height inside it;
+ * no text or values; options HIDDEN at most; one per view) that shows a draw
+ * canvas. 0 when refused, as roundie_ui_create(). */
+uint32_t roundie_ui_create_canvas(uint32_t generation, const rep_ui_widget_v2_t *widget);
+/* GUI task: copies rows of a draw frame (RGB565, `stride` bytes a row) in
+ * the rectangle x, y, width, height of CANVAS `widget` of `generation` into
+ * the widget and invalidates it. False when no such realised widget exists
+ * or the rectangle is outside it (the frame is then not shown). */
+bool roundie_ui_render_canvas(uint32_t generation, uint32_t widget, const uint8_t *pixels, uint32_t stride,
+                              int32_t x, int32_t y, uint32_t width, uint32_t height);
 int32_t roundie_ui_update(uint32_t generation, const rep_ui_update_t *update);
 int32_t roundie_ui_destroy(uint32_t generation, uint32_t view);
 void roundie_ui_close_admission(uint32_t generation);

@@ -74,6 +74,12 @@ extern const rep_input_service_v1_t roundie_elf_input4_table;
 /* ABI 4 ui service v1 (ui4.c). The view hides at suspend and goes at stop. */
 #include "rep/rep4_ui.h"
 extern const rep_ui_service_v1_t roundie_elf_ui4_table;
+/* draw's canvas_attach: REP_OK when `widget` is a CANVAS widget of the
+ * caller's open view, with its size; REP_ERR_STALE when it is not the
+ * caller's widget, REP_ERR_INVALID for another type. */
+int32_t roundie_elf_ui4_canvas(uint32_t instance, uint32_t widget, uint16_t *width, uint16_t *height);
+/* ui's view_open: whether a draw canvas holds the whole view (widget 0). */
+bool roundie_elf_draw4_covers_view(void);
 /* ABI 4 draw service v1 (draw4.c). Frames are freed in its ended hook. */
 #include "rep/rep4_draw.h"
 extern const rep_draw_service_v1_t roundie_elf_draw4_table;

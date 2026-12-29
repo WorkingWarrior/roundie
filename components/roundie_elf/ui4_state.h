@@ -13,6 +13,8 @@ typedef struct {
     uint32_t widget;         /* bridge id; 0 free */
     uint16_t type;
     uint32_t activations;
+    uint16_t width;          /* CANVAS: its size (set by the service) */
+    uint16_t height;
 } rep4_ui_widget_t;
 
 typedef struct {

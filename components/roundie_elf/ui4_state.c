@@ -32,7 +32,7 @@ void rep4_ui_view_request(rep_ui_widget_v2_t *out, uint16_t width, uint16_t heig
 int32_t rep4_ui_spec_request(const rep_ui_spec_t *spec, uint32_t view, rep_ui_widget_v2_t *out)
 {
     memset(out, 0, sizeof(*out));
-    if (spec->type < REP_UI_TYPE_LABEL || spec->type > REP_UI_TYPE_CLOCK_HANDS || spec->reserved != 0 ||
+    if (spec->type < REP_UI_TYPE_LABEL || spec->type > REP_UI_TYPE_CANVAS || spec->reserved != 0 ||
         spec->text_length > REP_UI_TEXT_MAX) {
         return REP_ERR_INVALID;
     }
@@ -40,6 +40,12 @@ int32_t rep4_ui_spec_request(const rep_ui_spec_t *spec, uint32_t view, rep_ui_wi
      * version 2. */
     bool button = spec->type == REP_UI_TYPE_BUTTON;
     if (button && (spec->options != 0 || spec->value != 0 || spec->minimum != 0 || spec->maximum != 0)) {
+        return REP_ERR_INVALID;
+    }
+    /* CANVAS: geometry only (the bridge checks it), optionally HIDDEN. */
+    if (spec->type == REP_UI_TYPE_CANVAS &&
+        (spec->text_length != 0 || (spec->options & ~REP_UI_OPT_HIDDEN) != 0 || spec->value != 0 ||
+         spec->minimum != 0 || spec->maximum != 0)) {
         return REP_ERR_INVALID;
     }
     out->base.version = button ? 1 : 2;
@@ -116,7 +122,7 @@ bool rep4_ui_add(rep4_ui_t *ui, uint32_t widget, uint16_t type)
 {
     for (uint32_t i = 0; i < REP4_UI_WIDGETS; i++) {
         if (ui->widgets[i].widget == 0) {
-            ui->widgets[i] = (rep4_ui_widget_t){widget, type, 0};
+            ui->widgets[i] = (rep4_ui_widget_t){widget, type, 0, 0, 0};
             return true;
         }
     }

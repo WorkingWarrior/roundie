@@ -229,7 +229,10 @@ python3 tools/hardware_validation/run_rep4_diag.py --port /tmp/roundie.tty --log
 - `rep4_ui` (`examples/rep4_diag_elf/ui.c`, docs/device-services.md §12.2):
   not yet a runner mode. It opens a view, creates seven widgets, checks the
   refusals (a second view, a `draw` canvas while the view is open, the widget
-  limit, malformed specs and properties, closed handles), then logs
+  limit, malformed specs and properties, closed handles, a second `CANVAS`),
+  attaches a `draw` canvas to its `CANVAS` widget (and checks the refusals
+  for a button and an unknown id) and draws frames paced by FRAME_DONE until
+  the report (`canvas_frames`, `canvas_busy`), then logs
   `DIAG ui ready gen=G button=B list=L slider=S edge=E`. The smoke injects
   `UI PRESS` and `UI VALUE` for those ids (`tools/roundie_ui.py`, one
   injection at a time; not touch) and reads `ui.txt` 10 s after the start.

@@ -76,6 +76,14 @@ static bool canvas_open(void)
     return roundie_elf_sub_count(REP_SVC_DRAW, CANVAS_TOPIC) != 0;
 }
 
+bool roundie_elf_draw4_covers_view(void)
+{
+    roundie_lock(&draw_lock);
+    bool covers = draw.held && draw.widget == 0 && canvas_open();
+    roundie_unlock(&draw_lock);
+    return covers;
+}
+
 bool roundie_elf_draw4_take(roundie_elf_draw_frame_t *out)
 {
     rep4_draw_submit_t submit;
@@ -97,6 +105,7 @@ bool roundie_elf_draw4_take(roundie_elf_draw_frame_t *out)
     }
     memset(out, 0, sizeof(*out));
     out->instance = submit.instance;
+    out->widget = submit.widget;
     out->sequence = submit.sequence;
     out->pixels = pixels;
     out->stride = stride;
@@ -276,8 +285,17 @@ static int32_t draw_attach(uint32_t instance, uint32_t widget, uint32_t format, 
     if (result != REP_OK) {
         return result;
     }
-    if (roundie_elf_sub_count(REP_SVC_UI, UI_VIEW_TOPIC) != 0) {
-        return REP_ERR_BUSY; /* a ui view covers the view until ui has a CANVAS widget */
+    uint16_t width = 0;
+    uint16_t height = 0;
+    if (widget == 0) {
+        if (roundie_elf_sub_count(REP_SVC_UI, UI_VIEW_TOPIC) != 0) {
+            return REP_ERR_BUSY; /* the whole view is the ui view's; draw into a CANVAS widget */
+        }
+    } else {
+        result = roundie_elf_ui4_canvas(instance, widget, &width, &height);
+        if (result != REP_OK) {
+            return result;
+        }
     }
     if (!frames_allocate(instance, bytes)) {
         return REP_ERR_NO_MEMORY;
@@ -290,6 +308,9 @@ static int32_t draw_attach(uint32_t instance, uint32_t widget, uint32_t format, 
     }
     if (result == REP_OK) {
         rep4_draw_hold(&draw, instance, handle, frames);
+        if (widget != 0) {
+            rep4_draw_area(&draw, widget, width, height);
+        }
     }
     roundie_unlock(&draw_lock);
     *out = handle;
@@ -331,8 +352,8 @@ static int32_t draw_acquire(uint32_t instance, rep_handle_t canvas, rep_draw_fra
         frame.index = index;
         frame.stride = draw.info.stride;
         frame.format = REP_DRAW_FORMAT_RGB565;
-        frame.width = draw.info.width;
-        frame.height = draw.info.height;
+        frame.width = draw.width;
+        frame.height = draw.height;
         frame.pixels = frame_memory[index];
     }
     roundie_unlock(&draw_lock);
@@ -585,8 +606,8 @@ static int32_t draw_resource_draw(uint32_t instance, rep_handle_t canvas, uint32
     if (result == REP_OK) {
         pixels = (uint16_t *)frame_memory[index];
         stride = draw.info.stride;
-        width = draw.info.width;
-        height = draw.info.height;
+        width = draw.width; /* clipped to the canvas's area */
+        height = draw.height;
     }
     roundie_unlock(&draw_lock);
     if (result != REP_OK) {

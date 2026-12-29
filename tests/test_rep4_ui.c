@@ -59,8 +59,27 @@ static void test_spec(void)
     bad.reserved = 1;
     assert(rep4_ui_spec_request(&bad, 1, &request) == REP_ERR_INVALID);
     assert(rep4_ui_spec_request(&(rep_ui_spec_t){.type = 1}, 1, &request) == REP_ERR_INVALID); /* VIEW */
-    assert(rep4_ui_spec_request(&(rep_ui_spec_t){.type = 9}, 1, &request) == REP_ERR_INVALID);
     assert(rep4_ui_spec_request(&(rep_ui_spec_t){.type = 0}, 1, &request) == REP_ERR_INVALID);
+
+    rep_ui_spec_t canvas = spec(REP_UI_TYPE_CANVAS);
+    canvas.x = 80;
+    canvas.y = 90;
+    canvas.width = 200;
+    canvas.height = 120;
+    assert(rep4_ui_spec_request(&canvas, 3, &request) == REP_OK);
+    assert(request.base.version == 2 && request.base.type == 9 && request.base.parent == 3);
+    assert(request.base.width == 200 && request.base.height == 120 && request.options == 0);
+    canvas.options = REP_UI_OPT_HIDDEN;
+    assert(rep4_ui_spec_request(&canvas, 3, &request) == REP_OK);
+    canvas.options = REP_UI_OPT_TAP;
+    assert(rep4_ui_spec_request(&canvas, 3, &request) == REP_ERR_INVALID);
+    canvas.options = 0;
+    canvas.text_length = 1;
+    assert(rep4_ui_spec_request(&canvas, 3, &request) == REP_ERR_INVALID);
+    canvas.text_length = 0;
+    canvas.value = 1;
+    assert(rep4_ui_spec_request(&canvas, 3, &request) == REP_ERR_INVALID);
+    assert(rep4_ui_spec_request(&(rep_ui_spec_t){.type = 10}, 1, &request) == REP_ERR_INVALID);
 
     rep4_ui_view_request(&request, 360, 360);
     assert(request.base.version == 1 && request.base.type == REP_UI_VIEW && request.base.parent == 0);

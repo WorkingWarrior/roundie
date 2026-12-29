@@ -17,7 +17,7 @@
 #include "ui4_state.h"
 
 #define VIEW_TOPIC 1U
-#define DRAW_CANVAS_TOPIC 1U /* draw4.c CANVAS_TOPIC */
+_Static_assert(REP_UI_TYPE_CANVAS == ROUNDIE_UI_CANVAS, "ABI 4 CANVAS is the bridge's CANVAS");
 #define TRANSITION_TRIES 5U
 
 static const char *TAG = "ui4";
@@ -154,7 +154,7 @@ void roundie_elf_ui4_configure(uint16_t width, uint16_t height)
     if (width != ROUNDIE_UI_WIDTH || height != ROUNDIE_UI_HEIGHT) {
         return; /* the bridge validates the 360 x 360 contract space */
     }
-    if (roundie_elf_service_add(REP_SVC_UI, 0, REP_UI_F_WIDGETS | REP_UI_F_ROUND, &roundie_elf_ui4_table,
+    if (roundie_elf_service_add(REP_SVC_UI, 0, REP_UI_F_WIDGETS | REP_UI_F_ROUND | REP_UI_F_CANVAS, &roundie_elf_ui4_table,
                                 &ui4_ops)) {
         view_width = width;
         view_height = height;
@@ -212,8 +212,8 @@ static int32_t ui_view_open(uint32_t instance, uint32_t flags, rep_handle_t *out
     if (flags != 0) {
         return REP_ERR_INVALID;
     }
-    if (roundie_elf_sub_count(REP_SVC_DRAW, DRAW_CANVAS_TOPIC) != 0) {
-        return REP_ERR_BUSY; /* no CANVAS widget yet: a canvas is the whole view */
+    if (roundie_elf_draw4_covers_view()) {
+        return REP_ERR_BUSY; /* a draw canvas holds the whole view */
     }
     roundie_lock(&ui_lock);
     sync_locked();
@@ -274,6 +274,22 @@ static int32_t widget_check_locked(uint32_t instance, uint32_t widget, bool view
     return rep4_ui_find(&ui, widget) != NULL ? REP_OK : REP_ERR_STALE;
 }
 
+int32_t roundie_elf_ui4_canvas(uint32_t instance, uint32_t widget, uint16_t *width, uint16_t *height)
+{
+    roundie_lock(&ui_lock);
+    int32_t result = widget_check_locked(instance, widget, false);
+    const rep4_ui_widget_t *entry = result == REP_OK ? rep4_ui_find(&ui, widget) : NULL;
+    if (entry != NULL && entry->type != REP_UI_TYPE_CANVAS) {
+        result = REP_ERR_INVALID;
+    }
+    if (result == REP_OK) {
+        *width = entry->width;
+        *height = entry->height;
+    }
+    roundie_unlock(&ui_lock);
+    return result;
+}
+
 static int32_t ui_create(uint32_t instance, rep_handle_t view, const rep_ui_spec_t *spec, uint32_t *out_widget)
 {
     if (!roundie_elf_app_range(instance, out_widget, sizeof(*out_widget), true) ||
@@ -309,11 +325,17 @@ static int32_t ui_create(uint32_t instance, rep_handle_t view, const rep_ui_spec
     }
     uint32_t widget = 0;
     if (result == REP_OK) {
-        widget = roundie_ui_create(instance, &request);
+        widget = copy.type == REP_UI_TYPE_CANVAS ? roundie_ui_create_canvas(instance, &request) :
+            roundie_ui_create(instance, &request);
         result = widget != 0 ? REP_OK : refusal_status();
     }
     if (result == REP_OK && !rep4_ui_add(&ui, widget, copy.type)) {
         result = REP_ERR_LIMIT; /* not reached: the bridge holds as many */
+    }
+    if (result == REP_OK && copy.type == REP_UI_TYPE_CANVAS) {
+        rep4_ui_widget_t *entry = rep4_ui_find(&ui, widget);
+        entry->width = (uint16_t)copy.width; /* the bridge accepted 1..360 */
+        entry->height = (uint16_t)copy.height;
     }
     roundie_unlock(&ui_lock);
     *out_widget = result == REP_OK ? widget : 0;

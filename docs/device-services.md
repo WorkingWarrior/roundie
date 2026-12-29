@@ -1222,7 +1222,7 @@ property (recorded decision, roadmap P2); non-coalescible requests return
 EXPERIMENTAL until the ABI 4 freeze; the contract choices below are
 recorded here for confirmation, not frozen.
 
-- Features `WIDGETS | ROUND`. The service reuses the ABI 3 widget bridge
+- Features `WIDGETS | ROUND | CANVAS`. The service reuses the ABI 3 widget bridge
   (`components/roundie_app_ui`): the instance is the bridge generation, the
   GUI task realises the widgets, and ABI 4 adds no second widget tree.
 - `view_open(instance, 0, &view)`: one view per application; the view is a
@@ -1230,10 +1230,19 @@ recorded here for confirmation, not frozen.
   `REP_ERR_BUSY`. The view is shown when its creation command is applied.
   `handle_close(view)` removes the view and its widgets without blocking the
   callback; the bridge finishes at the next `ui` call or at stop.
-- The view and a `draw` canvas exclude each other (`REP_ERR_BUSY` either way)
-  until `ui` has the `CANVAS` widget (not implemented).
+- A `draw` canvas attached with widget 0 is the whole view: it and a `ui`
+  view exclude each other (`REP_ERR_BUSY` either way). A canvas attached to a
+  `CANVAS` widget shares the view.
+- `CANVAS` (2026-12-29): a rectangle of the view (x, y, width, height inside
+  360 × 360; no text or values; options `HIDDEN` at most; one per view, a
+  second is `REP_ERR_INVALID`). The bridge accepts it only from ABI 4 `ui`
+  (`roundie_ui_create_canvas()`), never from ABI 3 `create`. The GUI task
+  realises it as an `lv_canvas` with a width × height × 2 B RGB565 buffer in
+  PSRAM (black until the first frame), freed when the view is destroyed. It
+  takes no input in 1.0. `draw`'s `canvas_attach(widget)` draws into it
+  (§12.5).
 - `create(instance, view, &spec, &widget)` with `rep_ui_spec_t`
-  (LABEL, BUTTON, LIST, ARC_SLIDER, EDGE_BUTTON, DIALOG, CLOCK_HANDS); at most
+  (LABEL, BUTTON, LIST, ARC_SLIDER, EDGE_BUTTON, DIALOG, CLOCK_HANDS, CANVAS); at most
   `REP_UI_VIEW_WIDGETS` (7) widgets, then `REP_ERR_LIMIT`. Widget ids are the
   bridge's (32-bit, never reused while the firmware runs), not core handles;
   there is no per-widget destroy in 1.0.
@@ -1254,8 +1263,21 @@ injected input through the bridge diagnostics, not touch):** 52 checks pass,
 slider and list values committed (60, 2); input-to-delivery latency at most
 210 µs; callback maximum 923 µs; internal heap 112647 bytes before and after,
 UI bridge empty after unload (no widgets, no outstanding objects).
-**PENDING:** real touch, a visual check, suspend/resume with a view, the
-1.75C board, the `CANVAS` widget.
+**Measured, CANVAS (1.85B, firmware 0.3.230-canvas, `rep4_ui` diagnostic
+with `ui` and `draw` together, 2026-12-29):** 4555 checks pass, 0 fail
+(`trace-archive/e6/canvas/smoke-run2.out`, not committed); a 140 × 64
+`CANVAS` widget, `canvas_attach` to it (to a button `REP_ERR_INVALID`, to an
+unknown id `REP_ERR_STALE`, widget 0 with the view open `REP_ERR_BUSY`),
+frames of the widget's size, a dirty rectangle wider than the widget
+`REP_ERR_INVALID`; 4495 FRAME_DONE events in about 10 s, each frame drawn
+after the previous one's FRAME_DONE, none `REP_ERR_BUSY`; callback maximum
+16.5 ms (the attach callback, which allocates and zeroes the two 259 200 B
+frames, as in the `draw` smokes); internal heap unchanged during the run;
+bridge empty after unload. Run 1 failed one diagnostic check (a second
+`CANVAS` created as the seventh widget met `REP_ERR_LIMIT` first): the
+diagnostic now creates `CANVAS` sixth.
+**PENDING:** real touch, a visual check (the frames' pixels on the panel),
+suspend/resume with a view, the 1.75C board, input on a `CANVAS` widget.
 
 ### 12.3 `display`
 
@@ -1386,10 +1408,17 @@ XIP, frame time on both boards.
 `components/roundie_elf/draw4.c`, `draw4_state.c`, launcher `render.c`).**
 EXPERIMENTAL until the ABI 4 freeze.
 
-- `canvas_attach(instance, widget, format, frames, &handle)`: until `ui` has
-  a `CANVAS` widget, `widget` must be 0, an open `ui` view makes it
-  `REP_ERR_BUSY` (§12.2), and the canvas is the whole application view
-  (`describe()`: 360 × 360 logical pixels, RGB565, stride 720). One canvas per
+- `canvas_attach(instance, widget, format, frames, &handle)`: with `widget`
+  0 the canvas is the whole application view (`describe()`: 360 × 360
+  logical pixels, RGB565, stride 720) and an open `ui` view makes it
+  `REP_ERR_BUSY` (§12.2). With the id of the caller's `ui` `CANVAS` widget
+  the canvas is shown in that widget: frames keep the 720 B stride and
+  size, `frame_acquire` reports the widget's width and height, and the area
+  drawn, submitted (dirty rectangles inside it) and drawn by
+  `resource_draw` is that size at the frame's origin; the launcher copies
+  it into the widget instead of the view. Another widget type is
+  `REP_ERR_INVALID`, an id that is not the caller's `REP_ERR_STALE`. A frame
+  submitted after the widget's view is closed is completed and not shown. One canvas per
   instance (a second is `REP_ERR_BUSY`); the handle is a subscription handle,
   so `handle_close` detaches it.
 - Frames: 1 or 2 (`frames_max` 2), each 259 200 B in PSRAM, allocated at the

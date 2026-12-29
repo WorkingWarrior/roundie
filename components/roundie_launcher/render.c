@@ -388,6 +388,13 @@ static void view_present(void)
         return;
     }
     int64_t started = roundie_time_us();
+    if (frame.widget != 0) {
+        /* A canvas in an ABI 4 ui CANVAS widget; dropped if that is gone. */
+        (void)roundie_ui_render_canvas(frame.instance, frame.widget, frame.pixels, frame.stride, frame.x, frame.y,
+                                       frame.width, frame.height);
+        roundie_elf_draw4_done(&frame, elapsed_us(roundie_time_us(), started));
+        return;
+    }
     if (view == NULL) {
         view_pixels = calloc(ROUNDIE_UI_HEIGHT, VIEW_STRIDE);
         view = view_pixels != NULL ? lv_canvas_create(surface) : NULL;

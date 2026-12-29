@@ -9,7 +9,10 @@
  * refusals (reserved field, a forged view, a second ARC_SLIDER, text too
  * long, an unknown widget, VISIBLE 2, text on the slider, the view's
  * visibility); the view's colour. After LATE_US (the bridge's queue of 12
- * has drained): set VALUE and widget_state's requested value. It logs "DIAG ui ready gen=G button=B list=L slider=S edge=E" so
+ * has drained): set VALUE and widget_state's requested value; draw's
+ * canvas_attach to the button (INVALID), to an unknown id (STALE) and to the
+ * CANVAS widget (140 x 64 at the top), then solid frames paced by
+ * FRAME_DONE until the report. It logs "DIAG ui ready gen=G button=B list=L slider=S edge=E" so
  * the smoke can inject input through the bridge diagnostics (UI PRESS, UI
  * VALUE; not touch).
  *
@@ -19,7 +22,7 @@
  * ui.txt is written, one "key=value" per line: instance, pass, fail, failed,
  * features, events, coalesced, button, edge, list, slider (activations or
  * committed values as seen by widget_state), latency_us_max (input to
- * delivery), done=1. */
+ * delivery), canvas_frames (FRAME_DONE events), canvas_busy, done=1. */
 #include "rep/rep4.h"
 #include "rep/rep4_draw.h"
 #include "rep/rep4_storage.h"
@@ -27,8 +30,8 @@
 
 REP4_MANIFEST(rep4_manifest, 0,
               REP4_REQUIRE(REP_SVC_CORE, 1, 0, 0, 0),
-              REP4_REQUIRE(REP_SVC_UI, 1, 0, REP_UI_F_WIDGETS | REP_UI_F_ROUND, 0),
-              REP4_USE(REP_SVC_DRAW, 1, 0),
+              REP4_REQUIRE(REP_SVC_UI, 1, 0, REP_UI_F_WIDGETS | REP_UI_F_ROUND | REP_UI_F_CANVAS, 0),
+              REP4_REQUIRE(REP_SVC_DRAW, 1, 0, 0, 0),
               REP4_REQUIRE(REP_SVC_STORAGE, 1, 0, 0, 0));
 
 #define TIMEOUT_US 10000000U
@@ -38,10 +41,11 @@ REP4_MANIFEST(rep4_manifest, 0,
 
 static const rep_core_v1_t *core;
 static const rep_ui_service_v1_t *ui;
+static const rep_draw_service_v1_t *draw;
 static const rep_storage_service_v1_t *storage;
 static uint32_t instance;
 
-enum { LABEL, BUTTON, LIST, SLIDER, EDGE, CLOCK, LABEL2, WIDGETS };
+enum { LABEL, BUTTON, LIST, SLIDER, EDGE, CANVAS, CLOCK, WIDGETS }; /* CANVAS before the last: its second create meets the bridge, not LIMIT */
 
 static struct {
     uint32_t pass;
@@ -56,6 +60,12 @@ static struct {
     uint32_t coalesced;
     uint64_t latency_max_us;
     int32_t state[WIDGETS];
+    rep_handle_t canvas;
+    uint32_t canvas_width;
+    uint32_t canvas_height;
+    uint32_t canvas_frames;
+    uint32_t canvas_busy;
+    int stopped;
     rep_handle_t timeout;
     rep_handle_t late;
     rep_handle_t report_write;
@@ -187,6 +197,10 @@ static void write_report(void)
     int32_t list = state_value(LIST, 0);
     int32_t slider = state_value(SLIDER, 0);
     check("button-count", (uint32_t)button == diag.activations[BUTTON]);
+    diag.stopped = 1;
+    if (diag.canvas != 0) {
+        check("canvas-close", core->handle_close(instance, diag.canvas) == REP_OK);
+    }
     /* The view handle closes: its widgets are no longer the caller's. */
     check("view-close", core->handle_close(instance, diag.view) == REP_OK);
     check("set-closed", ui->set(instance, diag.widget[LABEL], REP_UI_PROP_VISIBLE, 0) == REP_ERR_STALE);
@@ -208,6 +222,8 @@ static void write_report(void)
     field("list", list);
     field("slider", slider);
     field("latency_us_max", (int64_t)diag.latency_max_us);
+    field("canvas_frames", diag.canvas_frames);
+    field("canvas_busy", diag.canvas_busy);
     text(report, sizeof(report), &report_length, "done=1\n");
     if (storage->write(instance, "ui.txt", report, report_length, &diag.report_write) != REP_OK) {
         log_line("DIAG ui report-write FAIL");
@@ -230,7 +246,7 @@ static void static_checks(void)
 
     const void *table = (const void *)0;
     if (core->service_get(instance, REP_SVC_DRAW, 1, 0, &table) == REP_OK) {
-        const rep_draw_service_v1_t *draw = table;
+        draw = table;
         rep_handle_t canvas = 0;
         check("draw-busy", draw->canvas_attach(instance, 0, REP_DRAW_FORMAT_RGB565, 1, &canvas) == REP_ERR_BUSY);
     }
@@ -247,7 +263,7 @@ static void static_checks(void)
     spec[CLOCK] = spec_of(REP_UI_TYPE_CLOCK_HANDS, 0, 0, 0, 0, "");
     spec[CLOCK].options = REP_UI_OPT_NO_SECONDS;
     spec[CLOCK].value = 3600;
-    spec[LABEL2] = spec_of(REP_UI_TYPE_LABEL, 100, 40, 160, 30, "second");
+    spec[CANVAS] = spec_of(REP_UI_TYPE_CANVAS, 110, 0, 140, 64, "");
 
     uint32_t widget = 0;
     rep_ui_spec_t bad = spec[LABEL];
@@ -262,19 +278,22 @@ static void static_checks(void)
         if (result != REP_OK || diag.widget[i] == 0) {
             check("create", 0);
         }
+        if (i == CANVAS) {
+            check("create-second-canvas", ui->create(instance, diag.view, &spec[CANVAS], &widget) == REP_ERR_INVALID);
+        }
         if (i == SLIDER) {
             check("create-second-slider", ui->create(instance, diag.view, &spec[SLIDER], &widget) == REP_ERR_INVALID);
         }
     }
-    check("create-limit", ui->create(instance, diag.view, &spec[LABEL2], &widget) == REP_ERR_LIMIT);
+    check("create-limit", ui->create(instance, diag.view, &spec[LABEL], &widget) == REP_ERR_LIMIT);
 
     char long_text[REP_UI_TEXT_MAX + 1U];
     for (uint32_t i = 0; i < sizeof(long_text); i++) {
         long_text[i] = 'x';
     }
     check("text-long", ui->set_text(instance, diag.widget[LABEL], long_text, sizeof(long_text)) == REP_ERR_INVALID);
-    check("text-max", ui->set_text(instance, diag.widget[LABEL2], long_text, REP_UI_TEXT_MAX) == REP_OK);
-    check("text", ui->set_text(instance, diag.widget[LABEL2], "ui 1.0", 6) == REP_OK);
+    check("text-max", ui->set_text(instance, diag.widget[LABEL], long_text, REP_UI_TEXT_MAX) == REP_OK);
+    check("text", ui->set_text(instance, diag.widget[LABEL], "ui 1.0", 6) == REP_OK);
     check("text-slider", ui->set_text(instance, diag.widget[SLIDER], "x", 1) == REP_ERR_INVALID);
     check("set-unknown", ui->set(instance, 12345U, REP_UI_PROP_VISIBLE, 1) == REP_ERR_STALE);
     check("set-visible-2", ui->set(instance, diag.widget[LABEL], REP_UI_PROP_VISIBLE, 2) == REP_ERR_INVALID);
@@ -289,8 +308,62 @@ static void static_checks(void)
 /* After the GUI task has drained the creates: the bridge's command queue
  * (12) is shorter than everything static_checks() submits in one callback;
  * a full queue is BUSY (backpressure), not an error of the request. */
+/* One frame into the CANVAS widget: a solid colour that changes per frame. */
+static void canvas_draw(void)
+{
+    if (diag.canvas == 0 || diag.stopped) {
+        return;
+    }
+    rep_draw_frame_t frame;
+    frame.struct_size = sizeof(frame);
+    int32_t result = draw->frame_acquire(instance, diag.canvas, &frame);
+    if (result == REP_ERR_BUSY) {
+        diag.canvas_busy++;
+        return;
+    }
+    if (result != REP_OK) {
+        check("canvas-acquire", 0);
+        return;
+    }
+    if (diag.canvas_frames == 0) {
+        check("canvas-size", frame.width == diag.canvas_width && frame.height == diag.canvas_height);
+    }
+    uint16_t colour = (uint16_t)(0x001fU + ((diag.canvas_frames * 0x0841U) & 0xffe0U));
+    for (uint32_t y = 0; y < frame.height; y++) {
+        uint16_t *row = (uint16_t *)((uint8_t *)frame.pixels + y * frame.stride);
+        for (uint32_t x = 0; x < frame.width; x++) {
+            row[x] = x < 4U || y < 4U ? 0xffffU : colour;
+        }
+    }
+    rep_draw_rect_t outside = {0, 0, (uint16_t)(frame.width + 1U), 1};
+    if (diag.canvas_frames == 0) {
+        check("canvas-outside", draw->frame_submit(instance, diag.canvas, frame.index, &outside) == REP_ERR_INVALID);
+    }
+    check("canvas-submit", draw->frame_submit(instance, diag.canvas, frame.index, (const rep_draw_rect_t *)0) ==
+                               REP_OK);
+}
+
+static void canvas_checks(void)
+{
+    if (draw == (const void *)0) {
+        check("canvas-draw", 0);
+        return;
+    }
+    rep_handle_t canvas = 0;
+    check("canvas-button", draw->canvas_attach(instance, diag.widget[BUTTON], REP_DRAW_FORMAT_RGB565, 2, &canvas) ==
+                               REP_ERR_INVALID);
+    check("canvas-unknown", draw->canvas_attach(instance, 12345U, REP_DRAW_FORMAT_RGB565, 2, &canvas) ==
+                                REP_ERR_STALE);
+    check("canvas-attach", draw->canvas_attach(instance, diag.widget[CANVAS], REP_DRAW_FORMAT_RGB565, 2,
+                                               &diag.canvas) == REP_OK && diag.canvas != 0);
+    diag.canvas_width = 140;
+    diag.canvas_height = 64;
+    canvas_draw();
+}
+
 static void late_checks(void)
 {
+    canvas_checks();
     check("set-value", ui->set(instance, diag.widget[SLIDER], REP_UI_PROP_VALUE, 10) == REP_OK);
     rep_ui_widget_state_t state;
     state.struct_size = sizeof(state);
@@ -385,6 +458,9 @@ static int32_t on_event(const rep_context_v4_t *context, const rep_event_v4_t *e
     (void)context;
     if (event->service == REP_SVC_UI && event->kind == REP_UI_EVENT_INPUT) {
         input(event);
+    } else if (event->service == REP_SVC_DRAW && event->kind == REP_DRAW_EVENT_FRAME_DONE) {
+        diag.canvas_frames++;
+        canvas_draw();
     } else if (event->service == REP_SVC_CORE && event->handle == diag.late && diag.late != 0) {
         late_checks();
     } else if (event->service == REP_SVC_CORE && event->handle == diag.timeout) {

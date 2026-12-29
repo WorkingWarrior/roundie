@@ -20,7 +20,8 @@ int32_t rep4_draw_admit(rep4_draw_t *draw, uint32_t widget, uint32_t format, uin
     if (draw->info.width == 0) {
         return REP_ERR_UNSUPPORTED;
     }
-    if (widget != 0 || format != REP_DRAW_FORMAT_RGB565 || frames == 0 || frames > draw->info.frames_max) {
+    (void)widget; /* the service checks it against ui (draw4.c) */
+    if (format != REP_DRAW_FORMAT_RGB565 || frames == 0 || frames > draw->info.frames_max) {
         return REP_ERR_INVALID;
     }
     if (draw->held && open) {
@@ -38,12 +39,22 @@ void rep4_draw_hold(rep4_draw_t *draw, uint32_t instance, rep_handle_t handle, u
     draw->instance = instance;
     draw->handle = handle;
     draw->frames = frames;
+    draw->widget = 0;
+    draw->width = draw->info.width;
+    draw->height = draw->info.height;
     for (uint32_t i = 0; i < REP4_DRAW_FRAMES_MAX; i++) {
         /* A frame of the previous canvas still being presented stays so. */
         if (draw->state[i] != REP4_FRAME_PRESENTING) {
             draw->state[i] = REP4_FRAME_FREE;
         }
     }
+}
+
+void rep4_draw_area(rep4_draw_t *draw, uint32_t widget, uint16_t width, uint16_t height)
+{
+    draw->widget = widget;
+    draw->width = width <= draw->info.width ? width : draw->info.width;
+    draw->height = height <= draw->info.height ? height : draw->info.height;
 }
 
 void rep4_draw_release(rep4_draw_t *draw)
@@ -85,11 +96,11 @@ int32_t rep4_draw_submit(rep4_draw_t *draw, uint32_t index, const rep_draw_rect_
     if (!draw->held || index >= draw->frames || draw->state[index] != REP4_FRAME_ACQUIRED) {
         return REP_ERR_INVALID;
     }
-    rep_draw_rect_t rect = {0, 0, draw->info.width, draw->info.height};
+    rep_draw_rect_t rect = {0, 0, draw->width, draw->height};
     if (dirty != NULL) {
         rect = *dirty;
         if (rect.width == 0 || rect.height == 0 || rect.x < 0 || rect.y < 0 ||
-            (uint32_t)rect.x + rect.width > draw->info.width || (uint32_t)rect.y + rect.height > draw->info.height) {
+            (uint32_t)rect.x + rect.width > draw->width || (uint32_t)rect.y + rect.height > draw->height) {
             return REP_ERR_INVALID;
         }
     }
@@ -105,6 +116,7 @@ int32_t rep4_draw_submit(rep4_draw_t *draw, uint32_t index, const rep_draw_rect_
     draw->submit.sequence = draw->sequence;
     draw->submit.rect = rect;
     draw->submit.submitted_us = now_us;
+    draw->submit.widget = draw->widget;
     return REP_OK;
 }
 

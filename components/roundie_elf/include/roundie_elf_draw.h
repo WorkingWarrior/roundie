@@ -11,9 +11,12 @@ void roundie_elf_draw4_configure(uint16_t width, uint16_t height);
 void roundie_elf_draw4_set_gui_wake(void (*wake)(void));
 
 /* A submitted frame for the GUI. `pixels` is the frame's first pixel (RGB565,
- * `stride` bytes per row); only the rectangle x, y, width, height changed. */
+ * `stride` bytes per row); only the rectangle x, y, width, height changed.
+ * `widget` 0: the frame is the whole application view; otherwise it is
+ * presented in that ui CANVAS widget (roundie_ui_render_canvas()). */
 typedef struct {
     uint32_t instance;
+    uint32_t widget;
     uint32_t sequence;
     const uint8_t *pixels;
     uint32_t stride;

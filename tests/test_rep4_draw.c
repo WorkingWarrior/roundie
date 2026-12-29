@@ -13,7 +13,8 @@ static void test_admit(void)
     assert(rep4_draw_admit(&draw, 0, REP_DRAW_FORMAT_RGB565, 2, false) == REP_ERR_UNSUPPORTED);
     rep4_draw_configure(&draw, 360, 360);
     assert(draw.info.stride == 720 && draw.info.frame_bytes == 259200 && draw.info.frames_max == 2);
-    assert(rep4_draw_admit(&draw, 1, REP_DRAW_FORMAT_RGB565, 2, false) == REP_ERR_INVALID);
+    /* A widget is the service's to check against ui (draw4.c). */
+    assert(rep4_draw_admit(&draw, 1, REP_DRAW_FORMAT_RGB565, 2, false) == REP_OK);
     assert(rep4_draw_admit(&draw, 0, 2, 2, false) == REP_ERR_INVALID);
     assert(rep4_draw_admit(&draw, 0, REP_DRAW_FORMAT_RGB565, 0, false) == REP_ERR_INVALID);
     assert(rep4_draw_admit(&draw, 0, REP_DRAW_FORMAT_RGB565, 3, false) == REP_ERR_INVALID);
@@ -65,7 +66,37 @@ static void test_cycle(void)
     assert(rep4_draw_submit(&draw, second, NULL, 5000) == REP_OK);
     assert(rep4_draw_acquire(&draw, &third) == REP_OK && third == first);
     assert(rep4_draw_take(&draw, &submit) && submit.rect.width == 360 && submit.rect.height == 360);
-    assert(submit.sequence == 2);
+    assert(submit.sequence == 2 && submit.widget == 0);
+}
+
+/* A canvas in a ui CANVAS widget: its area is the widget's size at the
+ * frame's origin; the submit names the widget. */
+static void test_widget_area(void)
+{
+    rep4_draw_t draw;
+    rep4_draw_configure(&draw, 360, 360);
+    rep4_draw_hold(&draw, 7, 0x11, 2);
+    assert(draw.widget == 0 && draw.width == 360 && draw.height == 360);
+    rep4_draw_area(&draw, 42, 200, 120);
+    assert(draw.widget == 42 && draw.width == 200 && draw.height == 120);
+    uint32_t index = 9;
+    assert(rep4_draw_acquire(&draw, &index) == REP_OK);
+    rep_draw_rect_t outside = {0, 100, 10, 21};
+    assert(rep4_draw_submit(&draw, index, &outside, 0) == REP_ERR_INVALID);
+    rep_draw_rect_t inside = {190, 110, 10, 10};
+    assert(rep4_draw_submit(&draw, index, &inside, 0) == REP_OK);
+    rep4_draw_submit_t submit;
+    assert(rep4_draw_take(&draw, &submit) && submit.widget == 42 && submit.rect.x == 190);
+    rep_event_v4_t event;
+    assert(rep4_draw_presented(&draw, submit.sequence, 1, 10, &event));
+    assert(rep4_draw_acquire(&draw, &index) == REP_OK);
+    assert(rep4_draw_submit(&draw, index, NULL, 20) == REP_OK); /* the whole widget */
+    assert(rep4_draw_take(&draw, &submit) && submit.rect.width == 200 && submit.rect.height == 120);
+    rep4_draw_area(&draw, 43, 400, 400); /* clamped to the configured size */
+    assert(draw.width == 360 && draw.height == 360);
+    /* A new hold is the whole view again. */
+    rep4_draw_hold(&draw, 7, 0x12, 1);
+    assert(draw.widget == 0 && draw.width == 360);
 }
 
 static void test_pause(void)
@@ -154,6 +185,7 @@ int main(void)
     test_blit();
     test_admit();
     test_cycle();
+    test_widget_area();
     test_pause();
     test_release();
     puts("rep4 draw: ok");

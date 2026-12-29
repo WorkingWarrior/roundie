@@ -115,6 +115,12 @@ void roundie_elf_input4_pointer(bool pressed, int32_t x, int32_t y) { (void)pres
 void roundie_elf_input4_cancel(void) { input4_cancels++; }
 bool roundie_elf_draw4_take(roundie_elf_draw_frame_t *out) { (void)out; return false; }
 void roundie_elf_draw4_done(const roundie_elf_draw_frame_t *frame, uint32_t copy_us) { (void)frame; (void)copy_us; }
+bool roundie_ui_render_canvas(uint32_t generation, uint32_t widget, const uint8_t *pixels, uint32_t stride,
+                              int32_t x, int32_t y, uint32_t width, uint32_t height)
+{
+    (void)generation; (void)widget; (void)pixels; (void)stride; (void)x; (void)y; (void)width; (void)height;
+    return false;
+}
 esp_err_t roundie_elf_control(uint32_t generation, roundie_elf_control_t operation)
 {
     assert(task == (void *)2 && generation == runtime.instance && operation == ROUNDIE_ELF_UNLOAD);

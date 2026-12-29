@@ -22,6 +22,7 @@ typedef struct {
     uint32_t sequence;
     rep_draw_rect_t rect;
     uint64_t submitted_us;
+    uint32_t widget;         /* the canvas's ui CANVAS widget; 0: the whole view */
 } rep4_draw_submit_t;
 
 typedef struct {
@@ -30,6 +31,9 @@ typedef struct {
     uint32_t instance;
     rep_handle_t handle;
     uint32_t frames;         /* in use by the canvas */
+    uint32_t widget;         /* ui CANVAS widget of the canvas; 0: the whole view */
+    uint16_t width;          /* the canvas's drawable area, at the frame's origin */
+    uint16_t height;
     bool paused;
     uint8_t state[REP4_DRAW_FRAMES_MAX];
     uint32_t sequence;       /* of the last submit */
@@ -41,7 +45,11 @@ void rep4_draw_configure(rep4_draw_t *draw, uint16_t width, uint16_t height);
 /* Checks canvas_attach's arguments. `open` says whether the held canvas is
  * still open (a closed one is released). */
 int32_t rep4_draw_admit(rep4_draw_t *draw, uint32_t widget, uint32_t format, uint32_t frames, bool open);
+/* `widget` is checked by the service (a ui CANVAS widget, or 0). */
 void rep4_draw_hold(rep4_draw_t *draw, uint32_t instance, rep_handle_t handle, uint32_t frames);
+/* After hold: the canvas draws into ui CANVAS `widget` of width x height
+ * (at most the configured size); hold sets 0 and the configured size. */
+void rep4_draw_area(rep4_draw_t *draw, uint32_t widget, uint16_t width, uint16_t height);
 /* The canvas ends: a frame the GUI presents still completes with
  * rep4_draw_presented(), without an event. */
 void rep4_draw_release(rep4_draw_t *draw);
