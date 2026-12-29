@@ -14,15 +14,14 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 # Checks examples/rep4_diag_elf/diag.c runs before its reclaim phase.
-REP4_DIAG_CHECKS = 34
+REP4_DIAG_CHECKS = 33
 from xtensa_toolchain import TOOLCHAIN
 LVGL = ROOT / "managed_components/lvgl__lvgl/lvgl.h"
 
 # lv_conf.h name -> (firmware Kconfig name, value as lv_conf.h spells it)
 LVGL_KCONFIG = {
     "LV_COLOR_DEPTH": ("CONFIG_LV_COLOR_DEPTH", None),
-    # Twice the firmware pool for 64-bit pointers (platform/linux/lv_conf.h).
-    "LV_MEM_SIZE": ("CONFIG_LV_MEM_SIZE_KILOBYTES", lambda kib: f"({2 * int(kib)} * 1024)"),
+    "LV_MEM_SIZE": ("CONFIG_LV_MEM_SIZE_KILOBYTES", lambda kib: f"({kib} * 1024)"),
     "LV_DEF_REFR_PERIOD": ("CONFIG_LV_DEF_REFR_PERIOD", None),
     "LV_DPI_DEF": ("CONFIG_LV_DPI_DEF", None),
     "LV_DRAW_SW_DRAW_UNIT_CNT": ("CONFIG_LV_DRAW_SW_DRAW_UNIT_CNT", None),
@@ -55,23 +54,26 @@ swipe {swipe}
 FAULT_SOURCE = "fault_elf/fault.c"
 # The firmware's fault build flags (examples/fault_elf/CMakeLists.txt).
 FAULT_CC = ("--cc", "cc -Wno-infinite-recursion -fno-optimize-sibling-calls")
-ENTRY = "rep_app_entry_v4"
 NATIVE_APPS = (
-    ("coin", "coin_elf/coin.c", ENTRY, "org.roundie.coin", "Moneta", ()),
-    ("watch", "watch4_elf/watch.c", ENTRY, "org.roundie.watch", "Zegarek", ()),
-    ("stopwatch", "stopwatch4_elf/stopwatch.c", ENTRY, "org.roundie.stopwatch", "Stoper", ()),
-    ("sound", "sound4_elf/sound.c", ENTRY, "org.roundie.sound", "Dźwięk", ()),
-    ("rep4-diag", "rep4_diag_elf/diag.c", ENTRY, "org.roundie.rep4diag", "ABI4 Diagnostics", ()),
-    ("hang", FAULT_SOURCE, ENTRY, "org.roundie.hang", "Hang", ("-DFAULT_KIND=1",)),
+    ("hello", "hello_elf/hello.c", "rep_app_entry", "org.roundie.hello", "Hello", ()),
+    ("watch", "watch_elf/watch.c", "rep_app_entry_v3", "org.roundie.watch", "Zegarek", ()),
+    ("stopwatch", "stopwatch_elf/stopwatch.c", "rep_app_entry_v3", "org.roundie.stopwatch", "Stoper", ()),
+    ("sound", "sound_elf/sound.c", "rep_app_entry_v3", "org.roundie.sound", "Dźwięk", ()),
+    ("event", "event_elf/event.c", "rep_app_entry_v2", "org.roundie.events", "Events", ()),
+    ("ui", "ui_elf/ui.c", "rep_app_entry_v3", "org.roundie.ui", "UI", ()),
+    ("round", "round_elf/round.c", "rep_app_entry_v3", "org.roundie.round", "Round", ()),
+    ("rep4-diag", "rep4_diag_elf/diag.c", "rep_app_entry_v4", "org.roundie.rep4diag", "ABI4 Diagnostics", ()),
+    ("hang", FAULT_SOURCE, "rep_app_entry_v2", "org.roundie.hang", "Hang", ("-DFAULT_KIND=1",)),
     # Faults the desktop attributes (docs/native-apps.md, N7): load, store, call, stack.
-    ("fault-load", FAULT_SOURCE, ENTRY, "org.roundie.fault.load", "Load", ("-DFAULT_KIND=2",)),
-    ("fault-store", FAULT_SOURCE, ENTRY, "org.roundie.fault.store", "Store", ("-DFAULT_KIND=3",)),
-    ("fault-fetch", FAULT_SOURCE, ENTRY, "org.roundie.fault.fetch", "Fetch", ("-DFAULT_KIND=5",)),
-    ("fault-stack", FAULT_SOURCE, ENTRY, "org.roundie.fault.stack", "Stack", ("-DFAULT_KIND=7", *FAULT_CC)),
+    ("fault-load", FAULT_SOURCE, "rep_app_entry_v2", "org.roundie.fault.load", "Load", ("-DFAULT_KIND=2",)),
+    ("fault-store", FAULT_SOURCE, "rep_app_entry_v2", "org.roundie.fault.store", "Store", ("-DFAULT_KIND=3",)),
+    ("fault-fetch", FAULT_SOURCE, "rep_app_entry_v2", "org.roundie.fault.fetch", "Fetch", ("-DFAULT_KIND=5",)),
+    ("fault-stack", FAULT_SOURCE, "rep_app_entry_v2", "org.roundie.fault.stack", "Stack",
+     ("-DFAULT_KIND=7", *FAULT_CC)),
     # Developer builds (N8): undefined behaviour traps; DWARF for GDB.
-    ("fault-undefined", FAULT_SOURCE, ENTRY, "org.roundie.fault.undefined", "Undefined",
+    ("fault-undefined", FAULT_SOURCE, "rep_app_entry_v2", "org.roundie.fault.undefined", "Undefined",
      ("-DFAULT_KIND=8", "--sanitize-undefined", "--debug")),
-    ("timer-debug", "timer_elf/timer.c", ENTRY, "org.roundie.timer", "Minutnik", ("--debug",)),
+    ("event-debug", "event_elf/event.c", "rep_app_entry_v2", "org.roundie.events", "Events", ("--debug",)),
 )
 
 # On the 1.85B panel: a swipe up from Home's bottom strip opens the list, and
@@ -82,7 +84,7 @@ CLOSE_APP = "down 10 180\nwait 50\nmove 60 182\nwait 50\nmove 150 185\nwait 50\n
 # M10: Home is the watch face. Boot and the end of an application show it;
 # the list is one swipe up away (docs/watch-face-platform.md).
 TO_LIST = "wait-nav HOME 5000\n" + HOME_TO_LIST + "wait-nav LIST 5000\n"
-# The Watch application, second on the list with Coin (1.85B).
+# The Watch application, second on the list with Hello (1.85B).
 OPEN_WATCH = TO_LIST + "tap 180 218\n"
 
 # Canvas points of the controls, in panel pixels of each profile.
@@ -214,7 +216,7 @@ class DesktopRunTests(unittest.TestCase):
                             "--output", str(package), "--id", app_id, "--name", title, "--version", "1.0.0",
                             "--target", "linux-x64.rep1"], check=True, capture_output=True)
             cls.native[stem] = package
-        cls.packages = [cls.native["coin"], cls.native["watch"]]
+        cls.packages = [cls.native["hello"], cls.native["watch"]]
 
     @classmethod
     def tearDownClass(cls):
@@ -718,20 +720,21 @@ echo "exit $?" >> app.log
     # ---- Native linux-x64.rep1 applications (docs/native-apps.md, M5a) ----------
 
     def test_native_apps_through_the_launcher(self):
-        """The real launcher starts Watch (UI, time, storage) from the list,
-        closes it back to the Home face and runs Coin from the list;
+        """The real launcher starts Watch (ABI 3, UI bridge) from the list,
+        closes it back to the Home face and runs Hello (ABI 1) from the list;
         both unload completely."""
         script = (OPEN_WATCH + "wait-app RUNNING 5000\nwait 500\nscreenshot watch.png\napp\n" + CLOSE_APP +
-                  "wait-app UNLOADED 5000\n" + TO_LIST + "app\ntap 180 135\nwait-app RUNNING 5000\n"
-                  "wait-nav ACTIVE 5000\nwait 300\n" + CLOSE_APP + "wait-app UNLOADED 5000\napp\nresources\nquit\n")
+                  "wait-app UNLOADED 5000\n" + TO_LIST + "app\ntap 180 135\nwait-nav RESULT 5000\n"
+                  "app\nresources\nquit\n")
         result, directory = self.run_desktop("1.85b", script, native=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertNotIn("runtime error", result.stderr)
         self.assertIn("native applications enabled", result.stderr)
-        self.assertIn('app state=RUNNING instance=1 abi=4', result.stdout)
-        self.assertIn('app state=UNLOADED instance=1 abi=4 completed=1 loader=0 result=0', result.stdout)
+        self.assertIn('app state=RUNNING instance=1 abi=3', result.stdout)
+        self.assertIn('app state=UNLOADED instance=1 abi=3 completed=1 loader=0 result=0', result.stdout)
         self.assertIn('outstanding=0 busy=0 error=""', result.stdout)
-        self.assertIn('app state=UNLOADED instance=2 abi=4 completed=2 loader=0 result=0', result.stdout)
+        self.assertIn("Hello from a native Roundie ELF application!", result.stderr)
+        self.assertIn('app state=UNLOADED instance=2 abi=1 completed=2 loader=0 result=42', result.stdout)
         self.assertIn("resources image_mappings=0", result.stdout)
         self.assertEqual(png_size(directory / "watch.png"), (360, 360))
 
@@ -750,7 +753,7 @@ echo "exit $?" >> app.log
                            result.stdout)
         self.assertEqual(audio, [("0", "0", "0", "0"), ("1", "0", "35", "1"), ("0", "1", "35", "0"),
                                  ("0", "1", "35", "0")])
-        self.assertIn('app state=UNLOADED instance=1 abi=4 completed=1 loader=0 result=0', result.stdout)
+        self.assertIn('app state=UNLOADED instance=1 abi=3 completed=1 loader=0 result=0', result.stdout)
         self.assertIn('outstanding=0 busy=0 error=""', result.stdout)
         rate = int(re.search(r"format=S16LE channels=2 freq=(\d+)", result.stderr).group(1))
         samples = array.array("h", (directory / "data/sdlaudio.raw").read_bytes())
@@ -786,7 +789,7 @@ echo "exit $?" >> app.log
                            result.stdout)
         self.assertEqual(audio, [("1", "0", "1", "1"), ("0", "1", "0", "0"), ("1", "1", "1", "1"),
                                  ("0", "2", "0", "0"), ("1", "2", "1", "1"), ("0", "3", "0", "0")])
-        self.assertIn('app state=UNLOADED instance=3 abi=4 completed=3 loader=0 result=0', result.stdout)
+        self.assertIn('app state=UNLOADED instance=3 abi=3 completed=3 loader=0 result=0', result.stdout)
         self.assertIn('outstanding=0 busy=0 error=""', result.stdout)
         self.assertIn("resources image_mappings=0", result.stdout)
 
@@ -794,8 +797,7 @@ echo "exit $?" >> app.log
         """Repeated load/start/stop/unload: no image mapping, descriptor or
         runtime resource outlives an instance (ASan leak check at exit)."""
         # Home to list costs 7 script lines per stopwatch cycle; 30 cycles fit the 512-line limit.
-        cycles = [("coin", "tap 180 135\nwait-app RUNNING 5000\nwait-nav ACTIVE 5000\nwait 100\n"
-                   "swipe 10 180 150 185 150\nwait-app UNLOADED 5000\n" + TO_LIST, 30),
+        cycles = [("hello", "tap 180 135\nwait-nav RESULT 5000\ntap 180 295\nwait-nav LIST 5000\n", 100),
                   ("stopwatch", "tap 180 135\nwait-app RUNNING 5000\nwait-nav ACTIVE 5000\nwait 100\n"
                    "swipe 10 180 150 185 150\nwait-app UNLOADED 5000\n" + TO_LIST, 30)]
         for stem, cycle, count in cycles:
@@ -825,7 +827,7 @@ echo "exit $?" >> app.log
         self.assertIn("has not returned for", result.stderr)
         self.assertIn("cannot be stopped safely", result.stderr)
         self.assertEqual(result.stdout.count("launcher state=EXITING painted=EXITING"), 2)
-        self.assertIn("app state=RUNNING instance=1 abi=4", result.stdout)
+        self.assertIn("app state=RUNNING instance=1 abi=2", result.stdout)
         self.assertEqual(png_size(directory / "hung.png"), (360, 360))
 
     # ---- Deterministic application tests in virtual time (M5b) -----------------
@@ -852,6 +854,71 @@ echo "exit $?" >> app.log
         for name in screenshots:
             self.assertEqual((first_directory / name).read_bytes(), (second_directory / name).read_bytes(), name)
         return first, first_directory
+
+    def test_events_lifecycle_in_virtual_time(self):
+        """Events (ABI 2): a 250 ms timer, a user event, suspend and resume
+        (RE1 commands), and the instance's resources reclaimed at unload."""
+        script = (TO_LIST + "tap 180 135\nwait-app RUNNING 5000\napp-stats\nwait 1000\napp-stats\n"
+                  "app-event 7\nwait 10\napp-stats\napp-control suspend\nwait-app SUSPENDED 1000\nwait 1000\n"
+                  "app-stats\napp-control resume\nwait-app RUNNING 1000\nwait 500\napp-stats\nscreenshot events.png\n"
+                  + CLOSE_APP + "wait-app UNLOADED 5000\nwait 200\napp\napp-stats\nresources\nquit\n")
+        result, _ = self.run_deterministic("event", script, ["events.png"])
+        stats = re.findall(r"app-stats instance=1 state=(\w+) events=(\d+) timers=(\d+) users=(\d+) ui=0 last=(\d+) "
+                           r"queue=0 dropped=0 coalesced=0 rejected=0 acquired=\d+ released=\d+ reclaimed=(\d+)",
+                           result.stdout)
+        self.assertEqual(stats, [("RUNNING", "0", "0", "0", "0", "0"), ("RUNNING", "4", "4", "0", "0", "0"),
+                                 ("RUNNING", "5", "4", "1", "7", "0"), ("SUSPENDED", "5", "4", "1", "7", "0"),
+                                 ("RUNNING", "7", "6", "1", "7", "0"), ("UNLOADED", "7", "6", "1", "7", "1")])
+        self.assertIn("app-control suspend result=ESP_OK", result.stdout)
+        self.assertIn('app state=UNLOADED instance=1 abi=2 completed=1 loader=0 result=0', result.stdout)
+        self.assertIn('outstanding=0 busy=0 error=""', result.stdout)
+        self.assertIn("resources image_mappings=0", result.stdout)
+
+    def test_ui_bridge_input_in_virtual_time(self):
+        """UI (ABI 3): two touches and one injected press reach the counter;
+        a press of an unknown widget is refused; the UI is destroyed at stop."""
+        script = (TO_LIST + "tap 180 135\nwait-app RUNNING 5000\nwait-nav ACTIVE 5000\nwait 3000\n"
+                  "tap 180 236\nwait 100\ntap 180 236\nwait 100\nui-press 5\nwait 100\nui-press 99\nwait 100\n"
+                  "app-stats\nscreenshot ui.png\n" + CLOSE_APP +
+                  "wait-app UNLOADED 5000\napp\napp-stats\nresources\nquit\n")
+        result, _ = self.run_deterministic("ui", script, ["ui.png"])
+        self.assertEqual(re.findall(r"ui-press accepted=(\d)", result.stdout), ["1", "0"])
+        self.assertEqual(result.stderr.count("ui counter: physical touch"), 2)
+        self.assertEqual(result.stderr.count("ui counter: injected event"), 1)
+        self.assertIn("ui stop: UI update/destroy admission close", result.stderr)
+        self.assertIn("app-stats instance=1 state=RUNNING events=6 timers=3 users=0 ui=3", result.stdout)
+        self.assertIn('app state=UNLOADED instance=1 abi=3 completed=1 loader=0 result=0', result.stdout)
+        self.assertIn('outstanding=0 busy=0 error=""', result.stdout)
+        self.assertIn("reclaimed=1", result.stdout)
+        self.assertIn("resources image_mappings=0", result.stdout)
+
+    def test_round_widgets_in_virtual_time(self):
+        """Round (ABI 3): list choice, slider value, edge button and dialog
+        through the RE1 value injection, one injection at a time."""
+        script = (TO_LIST + "tap 180 135\nwait-app RUNNING 5000\nwait-nav ACTIVE 5000\nwait 500\n"
+                  "screenshot r0.png\nui-value 4 2\nwait 100\nui-value 5 75\nwait 1200\nscreenshot r1.png\n"
+                  "ui-press 6\nwait 300\nscreenshot r2.png\nui-value 7 1\nwait 1200\nscreenshot r3.png\n"
+                  "app-stats\n" + CLOSE_APP + "wait-app UNLOADED 5000\napp\nresources\nquit\n")
+        shots = ["r0.png", "r1.png", "r2.png", "r3.png"]
+        result, directory = self.run_deterministic("round", script, shots)
+        self.assertEqual(re.findall(r"ui-(?:value|press) accepted=(\d)", result.stdout), ["1"] * 4)
+        images = {(directory / name).read_bytes() for name in shots}
+        self.assertEqual(len(images), 4)
+        self.assertIn("app-stats instance=1 state=RUNNING events=7 timers=3 users=0 ui=4", result.stdout)
+        self.assertIn("round destroy", result.stderr)
+        self.assertIn('outstanding=0 busy=0 error=""', result.stdout)
+        self.assertIn("resources image_mappings=0", result.stdout)
+
+    def test_stopwatch_timing_in_virtual_time(self):
+        """Stopwatch: start, lap after 2.5 s, stop after 1.2 s more; the
+        display and the lap are the same on every run."""
+        script = (TO_LIST + "tap 180 135\nwait-app RUNNING 5000\nwait-nav ACTIVE 5000\nwait 200\n"
+                  "tap 180 300\nwait 2500\ntap 180 96\nwait 1000\ntap 180 300\nwait 500\nscreenshot stopwatch.png\n"
+                  "app-stats\n" + CLOSE_APP + "wait-app UNLOADED 5000\napp\nresources\nquit\n")
+        result, _ = self.run_deterministic("stopwatch", script, ["stopwatch.png"])
+        self.assertIn("app-stats instance=1 state=RUNNING events=40 timers=37 users=0 ui=3", result.stdout)
+        self.assertIn('outstanding=0 busy=0 error=""', result.stdout)
+        self.assertIn("resources image_mappings=0", result.stdout)
 
     def test_watch_follows_the_emulated_rtc(self):
         """Watch: the 1.85B RTC set through RT1 and a wall-clock jump move the
@@ -898,32 +965,37 @@ echo "exit $?" >> app.log
         self.assertAlmostEqual(crossings / 2 / 0.2, 784, delta=20)
 
     def test_storage_survives_close_and_restart(self):
-        """REP Storage: Watch's theme, written when it is changed, is there
-        after a process restart, also when the process ended with the
-        application still running."""
-        change = (TO_LIST + "tap 180 135\nwait-app RUNNING 5000\nwait-nav ACTIVE 5000\nwait 500\n"
-                  "screenshot {0}0.png\nui-press 2\nwait 500\nscreenshot {0}1.png\n")
+        """REP Storage: Watch's theme, written when the closed instance
+        unloads, is there after a process restart; a change made before the
+        process ends with the application still running is lost, as after a
+        board reset."""
+        change = TO_LIST + "tap 180 135\nwait-app RUNNING 5000\nwait-nav ACTIVE 5000\nwait 500\nscreenshot {0}0.png\nui-press 2\nwait 500\n" \
+                 "screenshot {0}1.png\n"
         first, directory = self.run_desktop("1.85b", change.format("a") + CLOSE_APP +
-                                            "wait-app UNLOADED 5000\nquit\n",
+                                            "wait-app UNLOADED 5000\n" + TO_LIST + "wait 200\nquit\n",
                                             packages=[self.native["watch"]], native=True, virtual=True)
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
-        theme = directory / "data/storage/app-data/org.roundie.watch/theme"
-        self.assertEqual(theme.read_bytes(), bytes([1, 1]))
+        blob = (directory / "data/storage/packages/org.roundie.watch/data").read_bytes()
+        self.assertEqual(blob[:4], b"RPD1")
+        length = int.from_bytes(blob[4:8], "little")
+        self.assertEqual(blob[8:40], hashlib.sha256(blob[40:40 + length]).digest())
+        self.assertEqual(blob[40:], bytes([1, 1]))
         # The restarted process ends while the application runs.
         second, _ = self.run_desktop("1.85b", change.format("b") + "quit\n", install=False, native=True,
                                      virtual=True, directory=directory)
         self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
-        self.assertEqual(theme.read_bytes(), bytes([1, 2]))
-        third, _ = self.run_desktop("1.85b", TO_LIST + "tap 180 135\nwait-app RUNNING 5000\n"
-                                    "wait-nav ACTIVE 5000\nwait 500\nscreenshot c0.png\nquit\n",
-                                    install=False, native=True, virtual=True, directory=directory)
+        third, _ = self.run_desktop("1.85b", TO_LIST + "tap 180 135\nwait-app RUNNING 5000\nwait-nav ACTIVE 5000\nwait 500\n"
+                                    "screenshot c0.png\nquit\n", install=False, native=True, virtual=True,
+                                    directory=directory)
         self.assertEqual(third.returncode, 0, third.stdout + third.stderr)
         for result in (first, second, third):
+            self.assertNotIn("app_storage", result.stderr)
             self.assertNotIn("runtime error", result.stderr)
         shot = lambda name: (directory / name).read_bytes()
         self.assertNotEqual(shot("a0.png"), shot("a1.png"))
-        self.assertEqual(shot("a1.png"), shot("b0.png"))
-        self.assertEqual(shot("b1.png"), shot("c0.png"))
+        self.assertEqual(shot("a1.png"), shot("b0.png"))  # saved at close, read after restart
+        self.assertEqual(shot("b0.png"), shot("c0.png"))  # unsaved at the end of the process
+        self.assertEqual((directory / "data/storage/packages/org.roundie.watch/data").read_bytes(), blob)
 
     # ---- Application faults and developer builds (M5b) --------------------------
 
@@ -974,43 +1046,43 @@ echo "exit $?" >> app.log
         (directory / "script.txt").write_text(TO_LIST + "tap 180 135\nwait-app RUNNING 5000\n"
                                               "wait 1000\nquit\n")
         commands = ["set pagination off", "set debuginfod enabled off", "set breakpoint pending on",
-                    "break timer.c:on_event", "run", "bt", "kill", "quit"]
+                    "break event.c:event", "run", "bt", "kill", "quit"]
         arguments = [argument for command in commands for argument in ("-ex", command)]
         result = subprocess.run(["gdb", "-q", "-batch", "-nx", *arguments, "--args", str(self.binary), "--headless",
                                  "--board", "1.85b", "--data", str(directory / "data"), "--script", "script.txt",
-                                 "--native-apps", "--virtual-time", "--install", str(self.native["timer-debug"])],
+                                 "--native-apps", "--virtual-time", "--install", str(self.native["event-debug"])],
                                 cwd=directory, capture_output=True, text=True, timeout=300,
                                 env=dict(os.environ, ASAN_OPTIONS="detect_leaks=0", SDL_AUDIO_DRIVER="dummy"))
         output = result.stdout + result.stderr
-        self.assertRegex(output, r"hit Breakpoint 1, on_event \(context=0x[0-9a-f]+, event=0x[0-9a-f]+\) at "
-                                 r"\S*examples/timer_elf/timer\.c:\d+")
-        self.assertRegex(output, r"roundie_elf_step \(")
+        self.assertRegex(output, r"hit Breakpoint 1, event \(context=0x[0-9a-f]+, event=0x[0-9a-f]+\) at "
+                                 r"\S*examples/event_elf/event\.c:\d+")
+        self.assertRegex(output, r"#1 .* roundie_elf_step \(")
         self.assertNotIn("is not at the expected address", output)
 
     def test_native_apps_are_opt_in(self):
         """Without --native-apps every launch is refused and nothing is loaded."""
         script = TO_LIST + "tap 180 135\nwait-nav RESULT 5000\napp\nresources\nquit\n"
-        result, _ = self.run_desktop("1.85b", script, packages=[self.native["coin"]])
+        result, _ = self.run_desktop("1.85b", script, packages=[self.native["hello"]])
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("native applications are disabled", result.stderr)
         self.assertIn("app state=UNLOADED instance=0", result.stdout)
-        self.assertNotIn("coin ready", result.stderr)
+        self.assertNotIn("Hello from", result.stderr)
 
     def test_incompatible_and_interposing_packages_are_rejected(self):
         # An ESP32-S3 package or a truncated one fails installation.
         truncated = self.work / "truncated.rpk"
-        truncated.write_bytes(self.native["coin"].read_bytes()[:-100])
+        truncated.write_bytes(self.native["hello"].read_bytes()[:-100])
         rejected = [(truncated, None)]
         if (TOOLCHAIN / "xtensa-esp32s3-elf-gcc").exists():
             env = dict(os.environ, PATH=str(TOOLCHAIN) + os.pathsep + os.environ["PATH"])
-            target = self.work / "xtensa-coin"
-            subprocess.run(["cmake", "-S", str(ROOT / "examples/coin_elf"), "-B", str(target)],
+            target = self.work / "xtensa-hello"
+            subprocess.run(["cmake", "-S", str(ROOT / "examples/hello_elf"), "-B", str(target)],
                            check=True, capture_output=True, env=env)
             subprocess.run(["cmake", "--build", str(target)], check=True, capture_output=True, env=env)
-            esp = self.work / "coin-esp.rpk"
+            esp = self.work / "hello-esp.rpk"
             subprocess.run(["python3", str(ROOT / "tools/roundie_package.py"), "build",
-                            str(target / "coin.app.elf"), "--output", str(esp), "--id", "org.roundie.coin",
-                            "--name", "Moneta", "--version", "1.0.0"], check=True, capture_output=True)
+                            str(target / "hello.app.elf"), "--output", str(esp), "--id", "org.roundie.hello",
+                            "--name", "Hello", "--version", "1.0.0"], check=True, capture_output=True)
             rejected.append((esp, "package-incompatible"))
         for package, error in rejected:
             with self.subTest(package=package.name):
@@ -1025,18 +1097,18 @@ echo "exit $?" >> app.log
         # process's puts, the loader's binding check refuses it before the entry.
         source = self.work / "interpose.c"
         source.write_text(
-            '#include "rep/rep4.h"\n'
-            "REP4_MANIFEST(rep4_manifest, 0, REP4_REQUIRE(REP_SVC_CORE, 1, 0, 0, 0));\n"
-            "static int32_t pass(const rep_context_v4_t *c) { (void)c; return 0; }\n"
-            "static int32_t event(const rep_context_v4_t *c, const rep_event_v4_t *e) { (void)c; (void)e; return 0; }\n"
-            '__attribute__((visibility("default"))) int puts(const char *text) { (void)text; return 7; }\n'
-            "const rep_descriptor_v4_t *rep_app_entry_v4(const rep_core_v1_t *core)\n{\n"
-            "    static const rep_descriptor_v4_t d = {REP4_ABI, sizeof(d), 0, pass, event, 0, 0, 0, 0};\n"
-            '    return core != 0 && puts("x") == 7 ? &d : 0;\n}\n')
+            '#include "rep/rep_app_v3.h"\nREP3_APP_METADATA;\n'
+            "static int32_t pass(const rep_context_v2_t *c) { (void)c; return 0; }\n"
+            "static int32_t event(const rep_context_v2_t *c, const rep_event_v2_t *e) { (void)c; (void)e; return 0; }\n"
+            "REP2_EXPORT int puts(const char *text) { (void)text; return 7; }\n"
+            "REP2_EXPORT const rep_descriptor_v3_t *rep_app_entry_v3(const rep_api_v3_t *api)\n{\n"
+            "    static const rep_descriptor_v3_t d = {REP_ABI_V3, sizeof(d), pass, pass, event, pass, pass, pass,"
+            " pass, REP3_CAP_UI};\n"
+            '    return rep_abi_v3(REP_ABI_V3) == api && puts("x") == 7 ? &d : 0;\n}\n')
         binary = self.work / "interpose.app.so"
         package = self.work / "interpose.rpk"
         subprocess.run(["python3", str(ROOT / "tools/roundie_native_app.py"), str(source), "--entry",
-                        ENTRY, "-o", str(binary)], check=True, capture_output=True)
+                        "rep_app_entry_v3", "-o", str(binary)], check=True, capture_output=True)
         subprocess.run(["python3", str(ROOT / "tools/roundie_package.py"), "build", str(binary), "--output",
                         str(package), "--id", "org.roundie.interpose", "--name", "Interpose", "--version", "1.0.0",
                         "--target", "linux-x64.rep1"], check=True, capture_output=True)
@@ -1253,48 +1325,59 @@ echo "exit $?" >> app.log
                   "touch-fault none\nwait 4000\ntap 180 135\nwait 500\nexpect-nav LIST\nwait 1000\ntap 180 135\n"
                   "wait-nav RESULT 5000\ngauge-fault timeout\nwait 6000\n"
                   "gauge-fault none\nwait 6000\nquit\n")
-        result, _, _ = self.run_lab(script, packages=[self.native["coin"]])
+        result, _, _ = self.run_lab(script, packages=[self.native["hello"]])
         self.assertEqual(result.stderr.count("Touch read failed: ESP_ERR_TIMEOUT"), 1)
         gauge = re.findall(r"Gauge ([\w ]+), present=(\d)", result.stderr)
         self.assertEqual(gauge, [("valid", "1"), ("I2C error", "0"), ("valid", "1")])
 
     def test_lab_storage_faults(self):
-        """Storage: an I/O error fails a launch, a missing medium refuses
-        package work; with the fault cleared the same application starts."""
+        """Storage: too little space refuses an application's data write, an I/O
+        error fails a launch, a missing medium refuses package work; with the
+        fault cleared the same application starts."""
         back = "tap 180 295\nwait-nav LIST 3000\n"
-        script = (TO_LIST + "storage-fault io\ntap 180 135\nwait 1000\nstatus\nscreenshot io.png\n" + back +
+        script = (TO_LIST + "tap 180 135\nwait-app RUNNING 5000\nwait-nav ACTIVE 5000\nwait 500\nui-press 2\n"
+                  "wait 500\nstorage-limit 8\n" +
+                  CLOSE_APP + "wait-app UNLOADED 5000\n" + TO_LIST + "wait 200\nstorage-limit 0\n"
+                  "storage-fault io\ntap 180 135\nwait 1000\nstatus\nscreenshot io.png\n" + back +
                   "storage-fault absent\ntap 180 135\nwait 1000\nstatus\n" + back +
                   "storage-fault none\ntap 180 135\nwait-app RUNNING 5000\napp\nquit\n")
-        result, _, _ = self.run_lab(script, packages=[self.native["watch"]], native=True)
+        result, directory, _ = self.run_lab(script, packages=[self.native["watch"]], native=True)
+        self.assertIn("org.roundie.watch: 2 bytes not saved: error 257 (data-storage-reserve)", result.stderr)
+        self.assertFalse((directory / "data/storage/packages/org.roundie.watch/data").exists())
         launches = re.findall(r"launcher state=RESULT .* launch=(-?\d+)", result.stdout)
         self.assertEqual(launches, ["-1", "259"])  # ESP_FAIL from the I/O error, ESP_ERR_INVALID_STATE
-        self.assertIn("app state=RUNNING instance=1 abi=4", result.stdout)
+        self.assertIn("app state=RUNNING instance=2 abi=3", result.stdout)
 
     def test_lab_storage_call_faults_keep_data(self):
-        """REP Storage private files: Watch saves its theme when it is changed;
-        an open, write, fsync or rename that fails during that save leaves the
-        theme saved before and no temporary file; once the fault clears, the
-        next save replaces it. Each attempt starts after a software reset and
-        opens Watch from the list."""
-        start = TO_LIST + "tap 180 135\nwait-app RUNNING 5000\nwait-nav ACTIVE 5000\nwait 500\n"
-        press = "ui-press 2\nwait 500\n"
+        """REP Storage through the production package manager: Watch saves its
+        theme when it closes; an open, write, fsync or rename that fails during
+        that save is reported, the application unloads normally, no temporary
+        file is left and the theme saved before stays; once the fault clears,
+        the next save replaces it. Each attempt starts after a software reset
+        and opens Watch from the list."""
+        change = TO_LIST + "tap 180 135\nwait-app RUNNING 5000\nwait-nav ACTIVE 5000\nwait 500\nui-press 2\nwait 500\n"
         close = CLOSE_APP + "wait-app UNLOADED 5000\n" + TO_LIST + "wait 200\napp\n"
         calls = ("write", "fsync", "rename", "open")
-        script = start + press + close + "reboot sw\n"
+        script = change + close + "reboot sw\n"
         for call in calls:
             # The theme saved before is read at start (1), pressed to 2 and not saved.
-            script += start + f"storage-fault io {call}\nhw\n" + press + close + "storage-fault none\nreboot sw\n"
-        script += start + press + close + "quit\n"
+            script += change + f"storage-fault io {call}\nhw\n" + close + "storage-fault none\nreboot sw\n"
+        script += change + close + "quit\n"
         result, directory, states = self.run_lab(script, packages=[self.native["watch"]], native=True)
         self.assertEqual([state["storage"] for state in states], [f"io:{call}" for call in calls])
         self.assertEqual(result.stdout.count("ui-press accepted=1"), 6)
+        not_saved = re.findall(r"org\.roundie\.watch: 2 bytes not saved: error (-?\d+) \(([\w-]+)\)", result.stderr)
+        self.assertEqual(not_saved, [("-1", "data-commit")] * 3 + [("-1", "data-open")])
+        self.assertNotIn("data-corrupt", result.stderr)
         unloads = re.findall(r'app state=UNLOADED instance=1 .* error="([^"]*)"', result.stdout)
         self.assertEqual(unloads, [""] * 6)
-        # Every start read theme 1 (a save that had gone through would have
-        # moved it on), so the last save, without a fault, wrote 2.
-        files = directory / "data/storage/app-data/org.roundie.watch"
-        self.assertEqual((files / "theme").read_bytes(), bytes([1, 2]))
-        self.assertEqual([path.name for path in files.iterdir()], ["theme"])
+        # Every start read theme 1, so the last save, without a fault, wrote 2.
+        package = directory / "data/storage/packages/org.roundie.watch"
+        blob = (package / "data").read_bytes()
+        self.assertEqual(blob[:4], b"RPD1")
+        self.assertEqual(blob[8:40], hashlib.sha256(blob[40:]).digest())
+        self.assertEqual(blob[40:], bytes([1, 2]))
+        self.assertFalse((package / "data.tmp").exists())
 
     def test_lab_state_is_not_inherited(self):
         """lab-state is read only by the process a virtual reset starts. One
@@ -1352,7 +1435,7 @@ echo "exit $?" >> app.log
                 self.assertIn(line[5], ("1", "2"))
         self.assertIn("lab: buffered audio dropped", result.stderr)
         self.assertIn("write: output device unavailable (lab)", result.stderr)
-        self.assertIn('app state=UNLOADED instance=2 abi=4 completed=2 loader=0 result=0', result.stdout)
+        self.assertIn('app state=UNLOADED instance=2 abi=3 completed=2 loader=0 result=0', result.stdout)
         self.assertIn('outstanding=0 busy=0 error=""', result.stdout)
         self.assertIn("resources image_mappings=0", result.stdout)
 
@@ -1385,7 +1468,7 @@ echo "exit $?" >> app.log
                   CLOSE_APP + "wait 6000\nstatus\napp\nscreenshot hung.png\nquit\n")
         result, _, _ = self.run_lab(script, packages=[self.native["hang"]], native=True)
         self.assertIn("instance 1 has not returned for 5000 ms", result.stderr)
-        self.assertIn("app state=RUNNING instance=1 abi=4", result.stdout)
+        self.assertIn("app state=RUNNING instance=1 abi=2", result.stdout)
 
     def test_lab_panel_controls(self):
         """Each control of the panel is a lab command: clicks at frame pixels
