@@ -1347,7 +1347,7 @@ static rep4_service_t services4[SERVICES4_MAX] = {
     {REP_SVC_CORE, 1, 0, REP_SVC_PRESENT, 0, 0, 0, {0, 0}, &core_v1},
     {REP_SVC_STORAGE, 1, 0, REP_SVC_PRESENT, 0, 0, 0, {0, 0}, &roundie_elf_storage4_table},
 };
-static const roundie_elf_service_ops_t storage4_ops = {NULL, NULL, NULL, roundie_elf_storage4_released};
+static const roundie_elf_service_ops_t storage4_ops = {NULL, NULL, NULL, roundie_elf_storage4_released, NULL};
 /* services4_ops[i] belongs to services4[i]; written only before core4_ready. */
 static const roundie_elf_service_ops_t *services4_ops[SERVICES4_MAX] = {NULL, &storage4_ops};
 static uint32_t services4_count = SERVICES4_FIXED;
@@ -1377,6 +1377,17 @@ static void services4_hook(service_hook_t hook)
         }
         if (call != NULL) {
             call();
+        }
+    }
+}
+
+/* Executor only, outside the lock: the instance ended (section 8.4 step 8). */
+static void services4_ended(void)
+{
+    for (uint32_t i = 0; i < services4_count; i++) {
+        const roundie_elf_service_ops_t *ops = services4_ops[i];
+        if (ops != NULL && ops->ended != NULL) {
+            ops->ended();
         }
     }
 }
@@ -1823,6 +1834,7 @@ static void unload(void)
         rep4_core_end(&core4); /* after on_destroy, the last application code */
         roundie_unlock(&lock);
         core4_released();
+        services4_ended();
     }
     if (ui_owned) {
         if (!roundie_ui_retire(status.instance)) {

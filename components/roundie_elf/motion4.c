@@ -30,7 +30,7 @@ static void motion4_resumed(void)
     motion4_pause(false);
 }
 
-static const roundie_elf_service_ops_t motion4_ops = {motion4_stopped, motion4_suspended, motion4_resumed, NULL};
+static const roundie_elf_service_ops_t motion4_ops = {motion4_stopped, motion4_suspended, motion4_resumed, NULL, NULL};
 
 void roundie_elf_motion4_configure(const roundie_elf_motion_config_t *config)
 {

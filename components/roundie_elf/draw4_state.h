@@ -1,0 +1,58 @@
+#pragma once
+/* Pure state of the ABI 4 draw service (docs/device-services.md section
+ * 12.5, rep/rep4_draw.h): admission and the frames of the one canvas. */
+#include <stdbool.h>
+#include <stdint.h>
+#include "rep/rep4_draw.h"
+
+#define REP4_DRAW_FRAMES_MAX 2U
+
+typedef enum {
+    REP4_FRAME_FREE = 0,
+    REP4_FRAME_ACQUIRED,   /* the application draws into it */
+    REP4_FRAME_SUBMITTED,  /* waiting for the GUI */
+    REP4_FRAME_PRESENTING, /* the GUI copies it */
+} rep4_frame_state_t;
+
+/* A submitted frame as the GUI takes it. */
+typedef struct {
+    uint32_t instance;
+    rep_handle_t canvas;
+    uint32_t index;
+    uint32_t sequence;
+    rep_draw_rect_t rect;
+    uint64_t submitted_us;
+} rep4_draw_submit_t;
+
+typedef struct {
+    rep_draw_info_t info;    /* configured once */
+    bool held;               /* a canvas was granted */
+    uint32_t instance;
+    rep_handle_t handle;
+    uint32_t frames;         /* in use by the canvas */
+    bool paused;
+    uint8_t state[REP4_DRAW_FRAMES_MAX];
+    uint32_t sequence;       /* of the last submit */
+    bool pending;            /* a submit waits for the GUI or is presented */
+    rep4_draw_submit_t submit;
+} rep4_draw_t;
+
+void rep4_draw_configure(rep4_draw_t *draw, uint16_t width, uint16_t height);
+/* Checks canvas_attach's arguments. `open` says whether the held canvas is
+ * still open (a closed one is released). */
+int32_t rep4_draw_admit(rep4_draw_t *draw, uint32_t widget, uint32_t format, uint32_t frames, bool open);
+void rep4_draw_hold(rep4_draw_t *draw, uint32_t instance, rep_handle_t handle, uint32_t frames);
+/* The canvas ends: a frame the GUI presents still completes with
+ * rep4_draw_presented(), without an event. */
+void rep4_draw_release(rep4_draw_t *draw);
+void rep4_draw_pause(rep4_draw_t *draw, bool paused);
+/* REP_OK with the index of a free frame, now acquired; REP_ERR_BUSY. */
+int32_t rep4_draw_acquire(rep4_draw_t *draw, uint32_t *index);
+/* REP_OK: the frame waits for the GUI (`dirty` NULL: the whole canvas). */
+int32_t rep4_draw_submit(rep4_draw_t *draw, uint32_t index, const rep_draw_rect_t *dirty, uint64_t now_us);
+/* GUI: the waiting submit, now being presented; false without one. */
+bool rep4_draw_take(rep4_draw_t *draw, rep4_draw_submit_t *out);
+/* GUI: the taken submit `sequence` is presented (or dropped): its frame is
+ * free. True with the FRAME_DONE event to post to the canvas. */
+bool rep4_draw_presented(rep4_draw_t *draw, uint32_t sequence, uint32_t copy_us, uint64_t now_us,
+                         rep_event_v4_t *event);

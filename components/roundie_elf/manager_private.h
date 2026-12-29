@@ -71,6 +71,9 @@ extern const rep_motion_service_v1_t roundie_elf_motion4_table;
  * at suspend. */
 #include "rep/rep4_input.h"
 extern const rep_input_service_v1_t roundie_elf_input4_table;
+/* ABI 4 draw service v1 (draw4.c). Frames are freed in its ended hook. */
+#include "rep/rep4_draw.h"
+extern const rep_draw_service_v1_t roundie_elf_draw4_table;
 /* ABI 4 audio_out service v1 (audio4.c). Its hooks end the instance's
  * session (REP_AUDIO_OUT_END_STOPPED, _SUSPENDED) without waiting. */
 #include "rep/rep4_audio_out.h"
@@ -92,13 +95,17 @@ extern const rep_audio_in_service_v1_t roundie_elf_audio_in4_table;
  *   on_resume   after the core resumed, before the application's resume
  *               callback;
  *   released    a finished operation of this service is freed (its result
- *               may be dropped); the token is the operation's.
+ *               may be dropped); the token is the operation's;
+ *   ended       the instance ended: after on_destroy, the last application
+ *               code, and after every hold was released (section 8.4 step
+ *               8); memory lent to the instance is freed here.
  * None may wait for the application or call back into it. */
 typedef struct {
     void (*on_stop)(void);
     void (*on_suspend)(void);
     void (*on_resume)(void);
     void (*released)(uint32_t token);
+    void (*ended)(void);
 } roundie_elf_service_ops_t;
 /* Once at boot, before any application: a configured service (power,
  * display) joins the contracts this firmware offers, with its hooks (ops

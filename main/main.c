@@ -43,6 +43,7 @@
 #include "roundie_elf_power.h"
 #include "roundie_elf_motion.h"
 #include "roundie_elf_input.h"
+#include "roundie_elf_draw.h"
 #include "roundie_motion_sampler.h"
 #include "watchdog_gap.h"
 #include "input_latency.h"
@@ -1771,6 +1772,7 @@ void app_main(void)
     /* ABI 4 input service (section 12.4): the launcher's application surface
      * reports the pointer. */
     roundie_elf_input4_configure(CANVAS_WIDTH, CANVAS_HEIGHT);
+    roundie_elf_draw4_configure(CANVAS_WIDTH, CANVAS_HEIGHT);
     if (!roundie_recovery_active() && !storage_mode) {
         motion4_start(board);
     }
@@ -1955,6 +1957,7 @@ void app_main(void)
     roundie_launcher_set_gui_wake(gui_wake);
     roundie_watchface_set_gui_wake(gui_wake);
     roundie_elf_power4_set_gui_wake(gui_wake);
+    roundie_elf_draw4_set_gui_wake(gui_wake);
 #endif
     /* E5b.1: with interrupts for every input, LVGL reads touch only while a
      * touch is in progress; otherwise GUI_POLL_MS polls touch and BOOT. */

@@ -85,7 +85,7 @@ static void input4_stopped(void)
     roundie_unlock(&input_lock);
 }
 
-static const roundie_elf_service_ops_t input4_ops = {input4_stopped, input4_suspended, input4_resumed, NULL};
+static const roundie_elf_service_ops_t input4_ops = {input4_stopped, input4_suspended, input4_resumed, NULL, NULL};
 
 void roundie_elf_input4_configure(uint16_t width, uint16_t height)
 {

@@ -37,7 +37,7 @@ static void power4_suspended(void)
     power4_end(REP_POWER_LEASE_SUSPENDED);
 }
 
-static const roundie_elf_service_ops_t power4_ops = {power4_stopped, power4_suspended, NULL, NULL};
+static const roundie_elf_service_ops_t power4_ops = {power4_stopped, power4_suspended, NULL, NULL, NULL};
 
 void roundie_elf_power4_configure(uint32_t features)
 {

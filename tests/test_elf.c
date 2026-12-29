@@ -634,9 +634,9 @@ static void abi4_second_resume(void)
 }
 
 static const roundie_elf_service_ops_t abi4_test_ops = {abi4_test_stop, abi4_test_suspend, abi4_test_resume,
-                                                        abi4_release_hook};
+                                                        abi4_release_hook, NULL};
 static const roundie_elf_service_ops_t abi4_second_ops = {abi4_second_stop, abi4_second_suspend,
-                                                          abi4_second_resume, NULL};
+                                                          abi4_second_resume, NULL, NULL};
 static const rep_table_header_t abi4_test_table = {ABI4_TEST_SERVICE, 1, 0, sizeof(rep_table_header_t), 0};
 static const rep_table_header_t abi4_second_table = {ABI4_HOOK_SERVICE, 1, 0, sizeof(rep_table_header_t), 0};
 

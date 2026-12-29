@@ -61,7 +61,7 @@ static void audio_in4_suspended(void)
     audio_in4_end(REP_AUDIO_IN_END_SUSPENDED);
 }
 
-static const roundie_elf_service_ops_t audio_in4_ops = {audio_in4_stopped, audio_in4_suspended, NULL, NULL};
+static const roundie_elf_service_ops_t audio_in4_ops = {audio_in4_stopped, audio_in4_suspended, NULL, NULL, NULL};
 
 void roundie_elf_audio_in4_configure(void)
 {

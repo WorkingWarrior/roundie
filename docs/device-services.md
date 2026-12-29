@@ -1342,6 +1342,51 @@ returns `REP_ERR_BUSY`. Frames are lent buffers (§10.1 rule 4). Scaling to the
 panel is the system's job. **PENDING (E6):** frame count, PSRAM bandwidth with
 XIP, frame time on both boards.
 
+**Implementation, draw 1.0 canvas (E6, 2026-12-29; `include/rep/rep4_draw.h`,
+`components/roundie_elf/draw4.c`, `draw4_state.c`, launcher `render.c`).**
+EXPERIMENTAL until the ABI 4 freeze.
+
+- `canvas_attach(instance, widget, format, frames, &handle)`: until ABI 4 has
+  `ui`, `widget` must be 0 and the canvas is the whole application view
+  (`describe()`: 360 × 360 logical pixels, RGB565, stride 720). One canvas per
+  instance (a second is `REP_ERR_BUSY`); the handle is a subscription handle,
+  so `handle_close` detaches it.
+- Frames: 1 or 2 (`frames_max` 2), each 259 200 B in PSRAM, allocated at the
+  instance's first attach and freed by the new service `ended` hook, which the
+  manager calls after `rep4_core_end` (teardown step 8, after `on_destroy` and
+  after every hold). A late write into a frame therefore stays in valid memory.
+- `frame_submit`: one submit at a time (`REP_ERR_BUSY` while the previous one is
+  not presented); a dirty rectangle must lie inside the canvas; NULL is the
+  whole canvas. Suspended: acquire and submit are `REP_ERR_BUSY`.
+- Presentation: the GUI task takes the submit under a hold (section 8.4 step 6;
+  refused once the instance stops, and the submit is then dropped), copies the
+  rectangle into a GUI-owned 259 200 B view buffer (an `lv_canvas` on the
+  application surface, created on the first present and freed when the surface
+  hides), invalidates that area, releases the hold and posts `FRAME_DONE`
+  (state event of the canvas handle; payload index, sequence, submit-to-present
+  µs, copy µs). `draw` is the first service that uses holds.
+- **Decision to confirm (owner):** frames are *not* counted against
+  `heap_quota_bytes` (rule 10.1.5): two frames (518 400 B) cannot fit the
+  default 4 096 B quota. They are budgeted per service instead: at most one
+  canvas of at most two frames per instance. Alternatives: raise the quota for
+  draw applications, or count frames against a separate declared lent-buffer
+  quota.
+- Not yet implemented: `resource_load`, package resource sections, I4/I8
+  palettes (next E6 piece).
+- Validation: host unit tests (`tests/test_rep4_draw.c`); `rep4_draw` diag app
+  (`examples/rep4_diag_elf/draw.c`).
+- **Measured (1.85B, 0.3.225-draw, one 12 s smoke, 2026-12-29;
+  `trace-archive/e6/draw/`):** 1248 checks pass, 0 fail; 408 full frames at
+  34.1 fps; application full-frame render 15.0 ms (max 15.2); the GUI copy of
+  a full frame 19.9 ms (max 21.7), submit-to-present 20.5 ms (max 46.0);
+  PSRAM 530 KB lower while the canvas exists, back to the pre-launch level
+  after unload; stop and unload clean. The copy (PSRAM to PSRAM, about
+  13 MB/s, in the GUI task) dominates the frame and blocks the GUI task for
+  its duration: navigation responsiveness during drawing is not measured yet
+  (PENDING), and presenting straight from the frame or copying only the dirty
+  rectangle is the first candidate if it fails the gate. Not checked: the
+  picture itself (no camera), the 1.75C, PSRAM bandwidth with XIP.
+
 ### 12.6 `audio_out`
 
 v3 semantics (non-blocking `write`, ring, drain, volume as percent of a system

@@ -8,6 +8,8 @@
 #include "roundie_app_ui.h"
 #include "roundie_watchface.h"
 #include "roundie_elf_input.h"
+#include "roundie_elf_draw.h"
+#include <stdlib.h>
 
 static roundie_thread_t gui_task;
 static lv_obj_t *screen;
@@ -21,6 +23,8 @@ static lv_obj_t *exit_pill; /* swipe feedback, then "Zamykanie..." */
 static lv_obj_t *top;       /* top-edge swipe zone on the top layer, home only */
 static lv_obj_t *quick;     /* quick settings panel on the top layer */
 static lv_obj_t *surface;   /* the running application's view: ABI 4 input */
+static lv_obj_t *view;      /* ABI 4 draw: the presented frames, on surface */
+static uint8_t *view_pixels; /* view's RGB565 buffer (PSRAM: over the internal threshold) */
 static lv_obj_t *quick_battery;
 static lv_obj_t *quick_brightness;
 static const roundie_launcher_quick_t *quick_actions;
@@ -361,6 +365,50 @@ static void surface_touched(lv_event_t *event)
     lv_point_t point;
     lv_indev_get_point(indev, &point);
     roundie_elf_input4_pointer(code != LV_EVENT_RELEASED, point.x, point.y);
+}
+
+#define VIEW_STRIDE (ROUNDIE_UI_WIDTH * 2)
+
+static void view_delete(void)
+{
+    if (view != NULL) {
+        lv_obj_delete(view);
+        view = NULL;
+    }
+    free(view_pixels);
+    view_pixels = NULL;
+}
+
+/* ABI 4 draw: copies the submitted rectangle into the view. The view keeps
+ * the rest, so a partial submit updates only its rectangle. */
+static void view_present(void)
+{
+    roundie_elf_draw_frame_t frame;
+    if (!roundie_elf_draw4_take(&frame)) {
+        return;
+    }
+    int64_t started = roundie_time_us();
+    if (view == NULL) {
+        view_pixels = calloc(ROUNDIE_UI_HEIGHT, VIEW_STRIDE);
+        view = view_pixels != NULL ? lv_canvas_create(surface) : NULL;
+        if (view == NULL) {
+            view_delete();
+        } else {
+            lv_canvas_set_buffer(view, view_pixels, ROUNDIE_UI_WIDTH, ROUNDIE_UI_HEIGHT, LV_COLOR_FORMAT_RGB565);
+            lv_obj_set_pos(view, 0, 0);
+            lv_obj_remove_flag(view, LV_OBJ_FLAG_CLICKABLE);
+        }
+    }
+    if (view != NULL && frame.x + frame.width <= ROUNDIE_UI_WIDTH && frame.y + frame.height <= ROUNDIE_UI_HEIGHT) {
+        for (uint32_t row = 0; row < frame.height; row++) {
+            uint32_t y = (uint32_t)frame.y + row;
+            memcpy(view_pixels + y * VIEW_STRIDE + (uint32_t)frame.x * 2U,
+                   frame.pixels + y * frame.stride + (uint32_t)frame.x * 2U, (size_t)frame.width * 2U);
+        }
+        lv_area_t area = {frame.x, frame.y, frame.x + frame.width - 1, frame.y + frame.height - 1};
+        lv_obj_invalidate_area(view, &area);
+    }
+    roundie_elf_draw4_done(&frame, elapsed_us(roundie_time_us(), started));
 }
 
 static void refresh_clicked(lv_event_t *event)
@@ -846,6 +894,7 @@ void roundie_launcher_gui_pump(bool safe)
         if (!viewing && !lv_obj_has_flag(surface, LV_OBJ_FLAG_HIDDEN)) {
             roundie_elf_input4_cancel();
             lv_obj_add_flag(surface, LV_OBJ_FLAG_HIDDEN);
+            view_delete();
         } else if (viewing) {
             lv_obj_remove_flag(surface, LV_OBJ_FLAG_HIDDEN);
         }
@@ -866,6 +915,9 @@ void roundie_launcher_gui_pump(bool safe)
         int64_t applied_at = roundie_time_us();
         roundie_launcher_painted(model.state, model.request, model.generation, applied_at,
             elapsed_us(applied_at, model.changed_us));
+    }
+    if (surface != NULL && !lv_obj_has_flag(surface, LV_OBJ_FLAG_HIDDEN)) {
+        view_present();
     }
     /* After the paint: on entering Home it loads the face screen; on leaving
      * it the launcher screen is already loaded and the face is hidden. */

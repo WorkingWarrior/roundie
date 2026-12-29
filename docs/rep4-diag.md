@@ -211,6 +211,13 @@ python3 tools/hardware_validation/run_rep4_diag.py --port /tmp/roundie.tty --log
   logs "DIAG input gesture <id> end=UP|CANCEL recognized=<n> x= y=" per
   gesture and writes `input.txt` 20 s after the start. Touch the screen
   during those 20 s to exercise gestures.
+- `rep4_draw` (`examples/rep4_diag_elf/draw.c`, docs/device-services.md
+  §12.5): not yet a runner mode. It checks describe, the attach and submit
+  arguments, one canvas and a second `BUSY`, two frames and a third `BUSY`,
+  then animates a translucent sprite over a gradient (crossing the edges),
+  double buffered and paced by `FRAME_DONE`, and writes `draw.txt` 12 s after
+  the start (frames, fps, application draw time, submit-to-present and copy
+  times).
 - `audio_out`: the audio output service (docs/device-services.md §12.6),
   application `rep4_audio_out` (`examples/rep4_diag_elf/audio_out.c`), run
   `--cycles` times; it plays quiet tones on the speaker. It checks describe
