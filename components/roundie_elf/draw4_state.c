@@ -2,7 +2,7 @@
 #include <string.h>
 #include "draw4_state.h"
 
-void rep4_draw_configure(rep4_draw_t *draw, uint16_t width, uint16_t height)
+void rep4_draw_configure(rep4_draw_t *draw, uint16_t width, uint16_t height, uint32_t frame_quota)
 {
     memset(draw, 0, sizeof(*draw));
     draw->info.struct_size = sizeof(draw->info);
@@ -13,6 +13,7 @@ void rep4_draw_configure(rep4_draw_t *draw, uint16_t width, uint16_t height)
     draw->info.stride = (uint32_t)width * 2U;
     draw->info.frame_bytes = draw->info.stride * height;
     draw->info.alignment = 4;
+    draw->frame_quota = frame_quota;
 }
 
 int32_t rep4_draw_admit(rep4_draw_t *draw, uint32_t widget, uint32_t format, uint32_t frames, bool open)
@@ -23,6 +24,9 @@ int32_t rep4_draw_admit(rep4_draw_t *draw, uint32_t widget, uint32_t format, uin
     (void)widget; /* the service checks it against ui (draw4.c) */
     if (format != REP_DRAW_FORMAT_RGB565 || frames == 0 || frames > draw->info.frames_max) {
         return REP_ERR_INVALID;
+    }
+    if ((uint64_t)frames * draw->info.frame_bytes > draw->frame_quota) {
+        return REP_ERR_LIMIT;
     }
     if (draw->held && open) {
         return REP_ERR_BUSY;

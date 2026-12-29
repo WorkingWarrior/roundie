@@ -24,6 +24,10 @@ static rep4_draw_t draw;
 /* Frames of the current instance: allocated and freed by the executor,
  * assigned under draw_lock (the GUI reads them in take). */
 static uint8_t *frame_memory[REP4_DRAW_FRAMES_MAX];
+/* Allocated but not zeroed yet: the first acquire zeroes it, so attach does
+ * not pay for every frame in one callback (a frame is about 8 ms of PSRAM
+ * writes on the 1.85B). */
+static bool frame_blank[REP4_DRAW_FRAMES_MAX];
 static uint32_t frame_instance;
 static void (*_Atomic gui_wake)(void);
 
@@ -165,6 +169,7 @@ static void draw4_ended(void)
     for (uint32_t i = 0; i < REP4_DRAW_FRAMES_MAX; i++) {
         freed[i] = frame_memory[i];
         frame_memory[i] = NULL;
+        frame_blank[i] = false;
     }
     frame_instance = 0;
     /* Every handle is closed by now; a DONE slot left is freed here. A
@@ -215,7 +220,7 @@ void roundie_elf_draw4_configure(uint16_t width, uint16_t height)
         return;
     }
     rep4_draw_t configured;
-    rep4_draw_configure(&configured, width, height);
+    rep4_draw_configure(&configured, width, height, CONFIG_ROUNDIE_REP4_FRAME_QUOTA_BYTES);
     uint32_t features = REP_DRAW_F_CANVAS;
     if (atomic_load(&resource_reader) != NULL) {
         features |= REP_DRAW_F_RESOURCES;
@@ -239,29 +244,37 @@ static int32_t draw_describe(uint32_t instance, rep_draw_info_t *out)
     return written < 0 ? written : REP_OK;
 }
 
-/* Executor (the caller's callback): both frames of the instance, once. */
-static bool frames_allocate(uint32_t instance, uint32_t bytes)
+/* Executor (the caller's callback): the first `count` frames of the
+ * instance; frames from an earlier canvas of the instance are kept. Only
+ * frames in use are allocated, so the frame quota counts real memory. A new
+ * frame is zeroed by its first acquire. */
+static bool frames_allocate(uint32_t instance, uint32_t bytes, uint32_t count)
 {
+    uint8_t *held[REP4_DRAW_FRAMES_MAX];
     roundie_lock(&draw_lock);
-    bool allocated = frame_instance == instance && frame_memory[0] != NULL;
-    roundie_unlock(&draw_lock);
-    if (allocated) {
-        return true;
-    }
-    uint8_t *frames[REP4_DRAW_FRAMES_MAX];
     for (uint32_t i = 0; i < REP4_DRAW_FRAMES_MAX; i++) {
-        frames[i] = heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-        if (frames[i] == NULL) {
+        held[i] = frame_instance == instance ? frame_memory[i] : NULL;
+    }
+    roundie_unlock(&draw_lock);
+    uint8_t *added[REP4_DRAW_FRAMES_MAX] = {NULL};
+    for (uint32_t i = 0; i < count; i++) {
+        if (held[i] != NULL) {
+            continue;
+        }
+        added[i] = heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (added[i] == NULL) {
             for (uint32_t j = 0; j < i; j++) {
-                heap_caps_free(frames[j]);
+                heap_caps_free(added[j]);
             }
             return false;
         }
-        memset(frames[i], 0, bytes);
     }
     roundie_lock(&draw_lock);
-    for (uint32_t i = 0; i < REP4_DRAW_FRAMES_MAX; i++) {
-        frame_memory[i] = frames[i];
+    for (uint32_t i = 0; i < count; i++) {
+        if (added[i] != NULL) {
+            frame_memory[i] = added[i];
+            frame_blank[i] = true;
+        }
     }
     frame_instance = instance;
     roundie_unlock(&draw_lock);
@@ -297,7 +310,7 @@ static int32_t draw_attach(uint32_t instance, uint32_t widget, uint32_t format, 
             return result;
         }
     }
-    if (!frames_allocate(instance, bytes)) {
+    if (!frames_allocate(instance, bytes, frames)) {
         return REP_ERR_NO_MEMORY;
     }
     rep_handle_t handle = 0;
@@ -356,9 +369,18 @@ static int32_t draw_acquire(uint32_t instance, rep_handle_t canvas, rep_draw_fra
         frame.height = draw.height;
         frame.pixels = frame_memory[index];
     }
+    bool blank = result == REP_OK && frame_blank[index];
+    if (blank) {
+        frame_blank[index] = false;
+    }
+    uint32_t bytes = draw.info.frame_bytes;
     roundie_unlock(&draw_lock);
     if (result != REP_OK) {
         return result;
+    }
+    if (blank) {
+        /* Acquired: only this caller uses the frame until it submits it. */
+        memset(frame.pixels, 0, bytes);
     }
     int32_t written = rep4_struct_write(out, sizeof(frame), &frame, sizeof(frame));
     return written < 0 ? written : REP_OK;

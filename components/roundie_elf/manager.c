@@ -797,27 +797,26 @@ static void release_audio(void)
  * operations from other tasks (section 8.2). */
 static rep4_core_t core4;
 static bool core4_ready;
-/* The queue's totals run since boot; status reports this instance's share. */
-static uint32_t core4_dropped_base;
+/* The queue's totals run since boot; status reports this instance's share.
+ * ABI 4 has no stream FIFO (X1), so it drops nothing. */
 static uint32_t core4_coalesced_base;
 
 static void core4_event_counters(uint32_t *depth, uint32_t *dropped, uint32_t *coalesced)
 {
     const rep4_event_queue_t *queue = &core4.events;
-    uint32_t pending = queue->stream_count;
+    uint32_t pending = 0;
     for (uint32_t i = 0; i < REP4_EVENT_RECORDS; i++) {
         if (queue->records[i].state == REP4_RECORD_PENDING) {
             pending++;
         }
     }
     *depth = pending;
-    *dropped = queue->total_dropped - core4_dropped_base;
+    *dropped = 0;
     *coalesced = queue->total_coalesced - core4_coalesced_base;
 }
 
 static void core4_event_counters_rebase(void)
 {
-    core4_dropped_base = core4.events.total_dropped;
     core4_coalesced_base = core4.events.total_coalesced;
 }
 
@@ -1484,6 +1483,7 @@ static void core4_boot(void)
     limits.timer_quota = CONFIG_ROUNDIE_REP4_TIMER_QUOTA;
     limits.timer_min_period_us = CONFIG_ROUNDIE_REP4_TIMER_MIN_PERIOD_US;
     limits.heap_quota_bytes = CONFIG_ROUNDIE_REP4_HEAP_QUOTA_BYTES;
+    limits.frame_quota_bytes = CONFIG_ROUNDIE_REP4_FRAME_QUOTA_BYTES;
     limits.callback_budget_us = CALLBACK_BUDGET_US;
     limits.alloc_alignment = CORE4_ALLOC_ALIGNMENT;
     rep4_core_init(&core4, services4, services4_count, seeds, &limits);
@@ -2184,7 +2184,7 @@ uint32_t roundie_elf_step(int64_t now_us)
             /* Leases and sessions end, sensors pause (section 11.2): their
              * completions wait like any. */
             services4_hook(SERVICE_HOOK_SUSPEND);
-            /* Stream events are dropped; completions and state are held. */
+            /* Completions and state are held. */
             roundie_lock(&lock);
             rep4_core_suspend(&core4);
             roundie_unlock(&lock);

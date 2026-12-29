@@ -470,6 +470,8 @@ All of these are small; none is a framework.
   8-slot class are used only by `rep4_events.c` and its test. Motion carries
   loss through `sequence`/`gap` in state records. Keep it only if `input`
   (MOVE) is confirmed as its first user; otherwise remove it before freeze.
+  **Closed 2026-12-29:** the user chose MOVE as the current position; the FIFO
+  is removed (`rep4_events.c`, §9.2 of `device-services.md`).
 - **X2. Holds and T_ack with no production holder.** They are used only by
   `RE1 HOLD` (`main/elf_diagnostics.c:266`); F4 already says "remove or
   justify".

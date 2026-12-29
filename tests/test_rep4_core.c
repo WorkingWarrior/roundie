@@ -220,16 +220,18 @@ static void test_service_info_and_limits(void)
     rep4_core_limits(&core, &limits);
     assert(limits.struct_size == sizeof(limits) && limits.timer_quota == TEST_TIMER_QUOTA);
     assert(limits.timer_min_period_us == TEST_MIN_PERIOD_US && limits.max_handles == REP4_HANDLE_SLOTS);
-    assert(limits.event_queue_capacity == REP4_EVENT_STREAM_CAPACITY && limits.alloc_alignment == 8);
+    assert(limits.event_queue_capacity == 0 && limits.alloc_alignment == 8);
     assert(limits.callback_budget_us == 70000 && limits.heap_quota_bytes == 2048);
     assert(limits.max_operations == REP4_EVENT_RECORDS && limits.reserved[0] == 0);
     /* Out-of-range configuration is clamped to what the core can hold. */
     uint32_t seeds[REP4_HANDLE_SLOTS] = {0};
-    rep_limits_t wild = {.timer_quota = 1000, .timer_min_period_us = 0, .reserved = {7, 7, 7}};
+    rep_limits_t wild = {.timer_quota = 1000, .timer_min_period_us = 0, .frame_quota_bytes = 518400,
+                         .reserved = {7, 7}};
     rep4_core_init(&core, services, 1, seeds, &wild);
     rep4_core_limits(&core, &limits);
     assert(limits.timer_quota == REP4_TIMER_SLOTS && limits.timer_min_period_us == 1);
-    assert(limits.reserved[0] == 0 && limits.reserved[2] == 0);
+    assert(limits.frame_quota_bytes == 518400);
+    assert(limits.reserved[0] == 0 && limits.reserved[1] == 0);
 }
 
 static uint32_t expirations_of(const rep_event_v4_t *event)

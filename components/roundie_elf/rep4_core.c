@@ -158,7 +158,7 @@ void rep4_core_init(rep4_core_t *core, const rep4_service_t *services, uint32_t 
     core->service_count = service_count;
     core->limits = *limits;
     core->limits.struct_size = sizeof(core->limits);
-    core->limits.event_queue_capacity = REP4_EVENT_STREAM_CAPACITY;
+    core->limits.event_queue_capacity = 0; /* no stream FIFO (X1) */
     core->limits.max_operations = REP4_EVENT_RECORDS;
     core->limits.max_handles = REP4_HANDLE_SLOTS;
     if (core->limits.timer_quota == 0 || core->limits.timer_quota > REP4_TIMER_SLOTS) {
@@ -450,7 +450,6 @@ int32_t rep4_core_handle_close(rep4_core_t *core, rep_handle_t handle)
     bool was_live = false;
     int32_t result = rep4_handles_close(&core->handles, core->instance, handle, REP_OK, &resource, &was_live);
     if (result == REP_OK && was_live) {
-        rep4_events_purge_handle(&core->events, handle);
         if (timer != NULL) {
             free_timer(core, timer);
         }

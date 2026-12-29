@@ -105,7 +105,7 @@ static void test_output(void)
     rep_limits_t limits;
     memset(&limits, 0xEE, sizeof(limits));
     limits.struct_size = sizeof(limits);
-    rep_limits_t source = {sizeof(rep_limits_t), 8, 16, 32, 50000, 50000, 4, 16384, 4, {0, 0, 0}};
+    rep_limits_t source = {sizeof(rep_limits_t), 8, 16, 32, 50000, 50000, 4, 16384, 4, 518400, {0, 0}};
     assert(rep4_struct_write(&limits, sizeof(rep_limits_t), &source, sizeof(source)) == REP_OK);
     assert(memcmp(&limits, &source, sizeof(limits)) == 0);
 }

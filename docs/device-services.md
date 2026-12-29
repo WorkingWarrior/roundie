@@ -832,8 +832,7 @@ typedef struct {
     uint32_t payload_length; /* 0..24 */
     uint64_t monotonic_us;   /* when the reported state held */
     int32_t status;          /* final status or reason */
-    uint32_t dropped;        /* with F_DROPPED: stream events lost since the
-                                previous stream event delivered */
+    uint32_t dropped;        /* reserved, 0: no stream FIFO (X1) */
     uint8_t data[24];        /* per-kind data struct */
 } rep_event_v4_t;            /* 64 B */
 ```
@@ -864,33 +863,24 @@ read with `service_info`.
 | **Terminal notices** (session and lease `COMPLETED`, §9.1) | terminal record reserved at admission | exactly once | cannot overflow: one record per handle |
 | **Completions** | terminal record reserved at admission | exactly once | cannot overflow: bounded by `max_operations` |
 | **State** (battery, display state, time change, service state, timer ticks) | state record per source | latest value, `F_COALESCED` | cannot overflow: one per source |
-| **Stream** (input moves, audio levels; motion batches when `read_batch` exists) | per-instance FIFO | best effort | drop oldest; `F_DROPPED` and `dropped` on the next stream event delivered |
-
-**Stream FIFO status (X1; user decision 2026-12-10).** No production service
-posts to the stream FIFO yet: motion and audio levels use state records
-(loss shown by `sequence` and gaps). The FIFO stays until `draw` and `input`
-are designed and tested (E6); its first expected user is `input` MOVE. If E6
-does not use it, it is removed before the ABI 4 freeze.
+**Stream FIFO removed (X1; user decision 2026-12-29).** ABI 4 has no stream
+class. Input moves, motion and audio levels are state records: the latest
+value, loss shown by `F_COALESCED`, `sequence` and gaps. E6 gave the FIFO no
+user (`input` 1.0 delivers MOVE as the current position, the user's choice
+of 2026-12-29), so the dispatcher no longer has one. `limits.event_queue_capacity`
+is 0, `REP_EVENT_F_DROPPED` is never set and `dropped` is 0; the fields stay
+reserved in the 64-byte event for a later minor that may define a stream
+class as an additional mechanism.
 
 Input `DOWN`/`UP`/`CANCEL` are terminal-or-state records of a gesture table, so
 a gesture always ends with `UP` or `CANCEL` (roadmap E2).
 
-The FIFO holds only stream events. Its capacity is `limits.event_queue_capacity`.
 Terminal and state records together are bounded by `max_operations`.
 
-`dropped` counts per instance FIFO, not per source: it is the number of stream
-events lost (overflow, or discarded at suspend) since the previous stream event
-was delivered, and it is attached to the next stream event delivered, whatever
-its source. A per-source count would need storage per source in a FIFO that
-has none; an application that needs per-source loss uses `read_batch` rings.
-Purging a handle's stream events when it closes or becomes terminal is not a
-loss and is not counted.
-
-**Suspend and resume.** At suspend, delivery pauses; the FIFO is discarded and
-counted in `dropped`; stream events posted while suspended are counted too.
+**Suspend and resume.** At suspend, delivery pauses; nothing is discarded.
 Terminal and state records keep what they hold, and state records keep
-coalescing. At resume, every record still pending and the next stream event
-carry `F_GAP`. At stop the dispatcher forgets every record and stream event.
+coalescing. At resume, every record still pending carries `F_GAP`. At stop the
+dispatcher forgets every record.
 
 Implementation: `components/roundie_elf/rep4_events.c` (pure, under the
 runtime lock), verified by T8 on host (§16) and wired into the runtime (F5).
@@ -913,8 +903,8 @@ of its newest update. Consequences:
   others), a state record that waited `REP4_EVENT_STATE_MAX_WAIT` (8,
   EXPERIMENTAL) deliveries is delivered next, oldest wait first; after such a
   delivery the next one follows sequence order, so aged records take at most
-  every second delivery and never hold back completions, terminal notices or
-  stream events (with more than about 8 sources updating faster than the
+  every second delivery and never hold back completions or terminal
+  notices (with more than about 8 sources updating faster than the
   executor, a state record may then wait longer than the bound) (verified on
   host by `test_state_starvation_bounded`, on desktop by the diagnostic flood,
   see `docs/rep4-diag.md`); completions and terminal notices carry the
@@ -927,8 +917,8 @@ of its newest update. Consequences:
 
 ### 9.4 Producers and a stalled application (SPECIFIED)
 
-- Posting never blocks and never allocates. A producer that finds the FIFO
-  full drops the oldest stream event. Posting wakes the executor, which
+- Posting never blocks and never allocates; a state record coalesces instead
+  of queueing. Posting wakes the executor, which
   delivers up to a measured number of events per wake. Sources faster than
   the measured rate are offered only as `read_batch` rings.
 - Implementation (IMPLEMENTED; verified on host only). Producers on any task
@@ -950,16 +940,16 @@ of its newest update. Consequences:
   4 ms batch plus up to 10 ms of yield, using at most about 30 % of its core;
   for c = 50 µs that is about 80 events per 14 ms. A post reaches an idle
   executor without the poll delay. Expected load: IMU 100-400 Hz, touch about
-  60-120 Hz, audio frames about 50 Hz and storage completions; all fit, but
-  the 8-entry stream FIFO overflows if a single callback blocks the executor
-  for more than 8 producer periods (oldest dropped, `F_DROPPED` reported).
+  60-120 Hz, audio frames about 50 Hz and storage completions; all fit, and
+  a callback that blocks the executor only coalesces state records
+  (`F_COALESCED`); nothing queues behind it.
   Pending experiment: on both boards, measure post-to-callback latency, events
   per second at c = 10, 50 and 500 µs, the GUI frame gap and io_worker
   progress under a saturating stream; accept when the GUI gap stays at or
   below 33 ms and io_worker is never starved for more than one batch.
 - Admission of an operation, session or gesture reserves its terminal record;
   if it cannot, the call fails with `REP_ERR_LIMIT` and produces no event.
-  Reserved records are outside the FIFO, so admitted operations can never
+  Every event has a reserved record, so admitted operations can never
   starve input or timers. (Today one 8-slot FIFO holds everything and drops the
   newest event when full, `manager.c:929-933`; suspend and stop empty it,
   `manager.c:783, 1030`.)
@@ -975,13 +965,14 @@ of its newest update. Consequences:
 
 `core.limits()` reports `event_queue_capacity`, `max_operations`,
 `max_handles`, `callback_budget_us`, `timer_min_period_us`, `timer_quota`,
-`heap_quota_bytes`, `alloc_alignment`. Service descriptors report their own
+`heap_quota_bytes`, `alloc_alignment`, `frame_quota_bytes`. Service descriptors report their own
 quotas. The values are set from E0-style measurements per device and may
 change between firmware versions; applications read them, never hard-code them.
 Until F8 the firmware takes the configurable ones from Kconfig
 (`ROUNDIE_REP4_*`, menu "ABI 4 runtime limits"); those defaults are
-placeholders, not platform limits. `event_queue_capacity`, `max_operations`
-and `max_handles` are the sizes of the core's static tables.
+placeholders, not platform limits. `max_operations` and `max_handles` are the
+sizes of the core's static tables; `event_queue_capacity` is 0 (no stream
+FIFO, X1).
 
 ## 10. Buffers and memory
 
@@ -1019,8 +1010,10 @@ ever needs the application's memory to stay valid (rule 2).
    suspend or preemption change the handle state only; the memory is freed at
    teardown step 8, after the last application code has run. A write into a
    revoked frame is harmless.
-5. **Instance memory accounting.** Lent buffers count against
-   `heap_quota_bytes`.
+5. **Instance memory accounting.** Lent buffers count against an instance
+   quota. Draw frames have their own, `frame_quota_bytes` (user decision
+   2026-12-29), because a frame is about 60 times the core heap quota; other
+   lent buffers count against `heap_quota_bytes`.
 
 ### 10.2 DMA, cache, placement (SPECIFIED)
 
@@ -1355,7 +1348,7 @@ mechanism).
 ### 12.4 `input`
 
 Raw pointer events inside the application's view or a canvas, in logical
-coordinates: gesture records with `DOWN`, `MOVE` (stream), `UP`, `CANCEL`,
+coordinates: gesture records with `DOWN`, `MOVE`, `UP`, `CANCEL`,
 gesture id, and `SWIPE`/`LONG_PRESS` recognitions. System edge gestures take
 precedence; the application then receives `CANCEL`. `F_POINTER` (one pointer)
 is in the baseline; `F_BUTTONS` reports 0 buttons on both boards (BOOT is the
@@ -1376,10 +1369,9 @@ the ABI 4 freeze.
   previous gesture's id and end (`UP`/`CANCEL`). MOVE is coalesced, and the
   end of a gesture survives coalescing in the next gesture's payload; a
   gesture that begins and ends between two deliveries shows only as a jump of
-  the id. **Decision taken for 1.0 (to confirm before the freeze):** MOVE is
-  not a stream record as the paragraph above says. Consequence under X1: the
-  stream FIFO (§9.2) still has no user and is removed before the freeze unless
-  another service takes it.
+  the id. **Decision (user, 2026-12-29):** the application receives only the
+  current position, not every move in order; the stream FIFO is removed
+  (§9.2, X1).
 - `LONG_PRESS` once on a MOVE after 500 ms within 12 px of the start, kept to
   the end; `SWIPE_*` on UP for at least 60 px along one axis, twice the cross
   travel, within 800 ms.
@@ -1435,12 +1427,15 @@ EXPERIMENTAL until the ABI 4 freeze.
   hides), invalidates that area, releases the hold and posts `FRAME_DONE`
   (state event of the canvas handle; payload index, sequence, submit-to-present
   µs, copy µs). `draw` is the first service that uses holds.
-- **Decision to confirm (owner):** frames are *not* counted against
-  `heap_quota_bytes` (rule 10.1.5): two frames (518 400 B) cannot fit the
-  default 4 096 B quota. They are budgeted per service instead: at most one
-  canvas of at most two frames per instance. Alternatives: raise the quota for
-  draw applications, or count frames against a separate declared lent-buffer
-  quota.
+- **Frame quota (user decision 2026-12-29).** Frames count against
+  `limits.frame_quota_bytes`, apart from `heap_quota_bytes` (rule 10.1.5).
+  `canvas_attach` fails with `REP_ERR_LIMIT` when `frames × frame_bytes`
+  exceeds it, and allocates only the frames asked for (kept for a later
+  canvas of the instance, freed at teardown). Value: Kconfig
+  `ROUNDIE_REP4_FRAME_QUOTA_BYTES`, default 518 400 B, two frames of the
+  logical 360 × 360 RGB565 canvas (259 200 B each). Both boards draw that
+  canvas (the 1.75C panel, 466 × 466, shows it upscaled), so the value is the
+  same on both; it is the current use, not a measured PSRAM budget.
 - Resources (`REP_DRAW_F_RESOURCES`, offered when the firmware registers a
   reader; both boards and the desktop do): `resource_load(instance, index,
   &operation)` is an operation (section 8.2) on the application's own package

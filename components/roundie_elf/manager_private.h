@@ -3,6 +3,13 @@
 #include "roundie_platform.h"
 #include "rep/rep4_storage.h"
 
+/* PSRAM for draw frames per instance, apart from heap_quota_bytes (user
+ * decision 2026-12-29). Kconfig sets it on the device; this default serves
+ * host builds: two 360 x 360 RGB565 frames, the logical canvas of both boards. */
+#ifndef CONFIG_ROUNDIE_REP4_FRAME_QUOTA_BYTES
+#define CONFIG_ROUNDIE_REP4_FRAME_QUOTA_BYTES 518400
+#endif
+
 /* One persistent system executor; no direct invocation by diagnostics/GUI. */
 bool roundie_elf_prepare(void);
 void roundie_elf_cancel_prepare(void);

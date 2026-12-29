@@ -41,11 +41,9 @@ void rep4_events_init(rep4_event_queue_t *queue)
 void rep4_events_reset(rep4_event_queue_t *queue)
 {
     uint32_t sequence = queue->next_sequence;
-    uint32_t total_dropped = queue->total_dropped;
     uint32_t total_coalesced = queue->total_coalesced;
     memset(queue, 0, sizeof(*queue));
     queue->next_sequence = sequence;
-    queue->total_dropped = total_dropped;
     queue->total_coalesced = total_coalesced;
 }
 
@@ -108,59 +106,11 @@ int32_t rep4_events_post_terminal(rep4_event_queue_t *queue, uint32_t index, con
     record->sequence = take_sequence(queue);
     record->state = REP4_RECORD_PENDING;
     record->posted = true;
-    if ((event->flags & REP_EVENT_F_TERMINAL) != 0 && event->handle != 0) {
-        rep4_events_purge_handle(queue, event->handle);
-    }
     return REP_OK;
-}
-
-int32_t rep4_events_post_stream(rep4_event_queue_t *queue, const rep_event_v4_t *event)
-{
-    if (queue == NULL || !valid_payload(event)) {
-        return REP_ERR_INVALID;
-    }
-    uint32_t sequence = take_sequence(queue);
-    if (queue->suspended) {
-        queue->dropped++;
-        queue->total_dropped++;
-        return REP_OK;
-    }
-    if (queue->stream_count == REP4_EVENT_STREAM_CAPACITY) {
-        queue->stream_head = (queue->stream_head + 1U) % REP4_EVENT_STREAM_CAPACITY;
-        queue->stream_count--;
-        queue->dropped++;
-        queue->total_dropped++;
-    }
-    uint32_t tail = (queue->stream_head + queue->stream_count) % REP4_EVENT_STREAM_CAPACITY;
-    queue->stream[tail].sequence = sequence;
-    queue->stream[tail].event = *event;
-    queue->stream_count++;
-    return REP_OK;
-}
-
-void rep4_events_purge_handle(rep4_event_queue_t *queue, rep_handle_t handle)
-{
-    if (queue == NULL || handle == 0) {
-        return;
-    }
-    uint32_t kept = 0;
-    for (uint32_t i = 0; i < queue->stream_count; i++) {
-        rep4_stream_entry_t entry = queue->stream[(queue->stream_head + i) % REP4_EVENT_STREAM_CAPACITY];
-        if (entry.event.handle == handle) {
-            continue;
-        }
-        queue->stream[(queue->stream_head + kept) % REP4_EVENT_STREAM_CAPACITY] = entry;
-        kept++;
-    }
-    queue->stream_count = kept;
 }
 
 void rep4_events_suspend(rep4_event_queue_t *queue)
 {
-    queue->dropped += queue->stream_count;
-    queue->total_dropped += queue->stream_count;
-    queue->stream_count = 0;
-    queue->stream_head = 0;
     queue->suspended = true;
 }
 
@@ -170,7 +120,6 @@ void rep4_events_resume(rep4_event_queue_t *queue)
         return;
     }
     queue->suspended = false;
-    queue->stream_gap = true;
     for (uint32_t i = 0; i < REP4_EVENT_RECORDS; i++) {
         if (queue->records[i].state == REP4_RECORD_PENDING) {
             queue->records[i].event.flags |= REP_EVENT_F_GAP;
@@ -206,24 +155,6 @@ bool rep4_events_next(rep4_event_queue_t *queue, rep_event_v4_t *out)
         record = aged;
     }
     queue->aged_last = aged != NULL;
-    bool stream = queue->stream_count > 0 && aged == NULL &&
-        (record == NULL || earlier(queue->stream[queue->stream_head].sequence, record->sequence));
-    if (stream) {
-        *out = queue->stream[queue->stream_head].event;
-        queue->stream_head = (queue->stream_head + 1U) % REP4_EVENT_STREAM_CAPACITY;
-        queue->stream_count--;
-        if (queue->dropped > 0) {
-            out->flags |= REP_EVENT_F_DROPPED;
-            out->dropped = queue->dropped;
-            queue->dropped = 0;
-        }
-        if (queue->stream_gap) {
-            out->flags |= REP_EVENT_F_GAP;
-            queue->stream_gap = false;
-        }
-        queue->deliveries++;
-        return true;
-    }
     if (record == NULL) {
         return false;
     }
@@ -237,9 +168,6 @@ bool rep4_events_pending(const rep4_event_queue_t *queue)
 {
     if (queue == NULL || queue->suspended) {
         return false;
-    }
-    if (queue->stream_count > 0) {
-        return true;
     }
     for (uint32_t i = 0; i < REP4_EVENT_RECORDS; i++) {
         if (queue->records[i].state == REP4_RECORD_PENDING) {

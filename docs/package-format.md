@@ -111,8 +111,8 @@ a tampered record, ABI 4 in RPK1, RPK2 without a record),
 
 ### Resources (RPK2; EXPERIMENTAL)
 
-**Architectural decision (E6, 2026-12-29, reversible until the ABI 4
-freeze).** An RPK2 package may end with a resource section: palette images
+**Architectural decision (E6, 2026-12-29; accepted by the user 2026-12-29,
+format may still change until the ABI 4 freeze).** An RPK2 package may end with a resource section: palette images
 outside the ELF, loaded by the draw service's `resource_load`
 (docs/device-services.md §12.5). Envelope offset 56 (4 bytes, reserved zero
 until now) holds the section length S; bytes 60..63 stay reserved zero. The

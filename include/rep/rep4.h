@@ -115,7 +115,7 @@ typedef struct {
 #define REP_EVENT_DATA_SIZE 24U
 #define REP_EVENT_F_GUARANTEED UINT32_C(0x01) /* terminal notice or completion */
 #define REP_EVENT_F_COALESCED UINT32_C(0x02)  /* replaced earlier undelivered updates */
-#define REP_EVENT_F_DROPPED UINT32_C(0x04)    /* stream events were dropped; see dropped */
+#define REP_EVENT_F_DROPPED UINT32_C(0x04)    /* reserved: ABI 4 has no stream FIFO, never set */
 #define REP_EVENT_F_GAP UINT32_C(0x08)        /* delivery was paused (suspend) */
 #define REP_EVENT_F_TERMINAL UINT32_C(0x10)   /* last event for this handle */
 
@@ -141,14 +141,14 @@ typedef struct {
     uint32_t payload_length; /* 0..REP_EVENT_DATA_SIZE */
     uint64_t monotonic_us;   /* when the reported state held */
     int32_t status;          /* final status or reason */
-    uint32_t dropped;        /* with F_DROPPED: stream events lost before this one */
+    uint32_t dropped;        /* reserved, 0 (no stream FIFO) */
     uint8_t data[REP_EVENT_DATA_SIZE];
 } rep_event_v4_t;
 
 /* Runtime limits of this device and firmware; measured, never hard-code them. */
 typedef struct {
     uint32_t struct_size;
-    uint32_t event_queue_capacity; /* stream events held per instance */
+    uint32_t event_queue_capacity; /* 0: no stream FIFO; events are records */
     uint32_t max_operations;       /* terminal and state records per instance */
     uint32_t max_handles;          /* open handles per instance, all services */
     uint32_t callback_budget_us;
@@ -156,7 +156,8 @@ typedef struct {
     uint32_t timer_quota;
     uint32_t heap_quota_bytes;
     uint32_t alloc_alignment;      /* minimum alignment of core alloc() */
-    uint32_t reserved[3];
+    uint32_t frame_quota_bytes;    /* draw frames (PSRAM), apart from heap_quota_bytes */
+    uint32_t reserved[2];
 } rep_limits_t;
 
 #define REP_SYS_F_24H UINT32_C(0x1)

@@ -104,6 +104,7 @@ typedef struct {
     rep_table_header_t header; /* REP_SVC_DRAW, major 1 */
     int32_t (*describe)(uint32_t instance, rep_draw_info_t *out);
     /* REP_ERR_INVALID: widget not 0, an unknown format, frames not 1..frames_max;
+     * REP_ERR_LIMIT: frames x frame_bytes exceeds limits.frame_quota_bytes;
      * REP_ERR_BUSY: the instance already has a canvas; REP_ERR_NO_MEMORY. */
     int32_t (*canvas_attach)(uint32_t instance, uint32_t widget, uint32_t format, uint32_t frames,
                              rep_handle_t *out);

@@ -33,6 +33,17 @@ config ROUNDIE_REP4_HEAP_QUOTA_BYTES
         Covers every core alloc() block and its 16-byte bookkeeping. There is
         no limit on the number of blocks. Reported by core limits().
 
+config ROUNDIE_REP4_FRAME_QUOTA_BYTES
+    int "Draw frame quota per instance in bytes"
+    range 0 4194304
+    default 518400
+    help
+        PSRAM for the frames of an instance's draw canvas, apart from the heap
+        quota. The default holds two 360 x 360 RGB565 frames (259200 bytes
+        each), the logical canvas of both boards. canvas_attach fails with
+        REP_ERR_LIMIT when frames x frame_bytes exceeds it. Reported by core
+        limits() as frame_quota_bytes.
+
 config ROUNDIE_REP4_CALLBACK_BUDGET_US
     int "Callback budget in microseconds"
     range 1000 1000000

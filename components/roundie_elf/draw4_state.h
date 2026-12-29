@@ -27,6 +27,7 @@ typedef struct {
 
 typedef struct {
     rep_draw_info_t info;    /* configured once */
+    uint32_t frame_quota;    /* limits.frame_quota_bytes */
     bool held;               /* a canvas was granted */
     uint32_t instance;
     rep_handle_t handle;
@@ -41,8 +42,10 @@ typedef struct {
     rep4_draw_submit_t submit;
 } rep4_draw_t;
 
-void rep4_draw_configure(rep4_draw_t *draw, uint16_t width, uint16_t height);
-/* Checks canvas_attach's arguments. `open` says whether the held canvas is
+/* `frame_quota`: bytes of frames an instance may hold (limits). */
+void rep4_draw_configure(rep4_draw_t *draw, uint16_t width, uint16_t height, uint32_t frame_quota);
+/* Checks canvas_attach's arguments; REP_ERR_LIMIT when `frames` frames
+ * exceed the frame quota. `open` says whether the held canvas is
  * still open (a closed one is released). */
 int32_t rep4_draw_admit(rep4_draw_t *draw, uint32_t widget, uint32_t format, uint32_t frames, bool open);
 /* `widget` is checked by the service (a ui CANVAS widget, or 0). */

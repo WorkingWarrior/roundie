@@ -11,7 +11,7 @@ static void test_admit(void)
     rep4_draw_t draw;
     memset(&draw, 0, sizeof(draw));
     assert(rep4_draw_admit(&draw, 0, REP_DRAW_FORMAT_RGB565, 2, false) == REP_ERR_UNSUPPORTED);
-    rep4_draw_configure(&draw, 360, 360);
+    rep4_draw_configure(&draw, 360, 360, 2U * 259200U);
     assert(draw.info.stride == 720 && draw.info.frame_bytes == 259200 && draw.info.frames_max == 2);
     /* A widget is the service's to check against ui (draw4.c). */
     assert(rep4_draw_admit(&draw, 1, REP_DRAW_FORMAT_RGB565, 2, false) == REP_OK);
@@ -26,10 +26,23 @@ static void test_admit(void)
     assert(!draw.held);
 }
 
+/* Frames count against limits.frame_quota_bytes, apart from the heap quota. */
+static void test_frame_quota(void)
+{
+    rep4_draw_t draw;
+    rep4_draw_configure(&draw, 360, 360, 259200U);
+    assert(rep4_draw_admit(&draw, 0, REP_DRAW_FORMAT_RGB565, 2, false) == REP_ERR_LIMIT);
+    assert(rep4_draw_admit(&draw, 0, REP_DRAW_FORMAT_RGB565, 1, false) == REP_OK);
+    rep4_draw_configure(&draw, 360, 360, 0);
+    assert(rep4_draw_admit(&draw, 0, REP_DRAW_FORMAT_RGB565, 1, false) == REP_ERR_LIMIT);
+    /* Arguments are checked before the quota. */
+    assert(rep4_draw_admit(&draw, 0, REP_DRAW_FORMAT_RGB565, 3, false) == REP_ERR_INVALID);
+}
+
 static void test_cycle(void)
 {
     rep4_draw_t draw;
-    rep4_draw_configure(&draw, 360, 360);
+    rep4_draw_configure(&draw, 360, 360, 2U * 259200U);
     rep4_draw_hold(&draw, 7, 0x11, 2);
     uint32_t first = 9;
     uint32_t second = 9;
@@ -74,7 +87,7 @@ static void test_cycle(void)
 static void test_widget_area(void)
 {
     rep4_draw_t draw;
-    rep4_draw_configure(&draw, 360, 360);
+    rep4_draw_configure(&draw, 360, 360, 2U * 259200U);
     rep4_draw_hold(&draw, 7, 0x11, 2);
     assert(draw.widget == 0 && draw.width == 360 && draw.height == 360);
     rep4_draw_area(&draw, 42, 200, 120);
@@ -102,7 +115,7 @@ static void test_widget_area(void)
 static void test_pause(void)
 {
     rep4_draw_t draw;
-    rep4_draw_configure(&draw, 360, 360);
+    rep4_draw_configure(&draw, 360, 360, 2U * 259200U);
     rep4_draw_hold(&draw, 7, 0x11, 1);
     uint32_t index = 9;
     assert(rep4_draw_acquire(&draw, &index) == REP_OK);
@@ -117,7 +130,7 @@ static void test_pause(void)
 static void test_release(void)
 {
     rep4_draw_t draw;
-    rep4_draw_configure(&draw, 360, 360);
+    rep4_draw_configure(&draw, 360, 360, 2U * 259200U);
     rep4_draw_hold(&draw, 7, 0x11, 2);
     uint32_t index = 9;
     rep4_draw_submit_t submit;
@@ -184,6 +197,7 @@ int main(void)
 {
     test_blit();
     test_admit();
+    test_frame_quota();
     test_cycle();
     test_widget_area();
     test_pause();
