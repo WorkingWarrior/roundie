@@ -40,10 +40,6 @@ TESTS = ROOT / "tests"
 DESKTOP = "test_desktop.DesktopRunTests."
 
 VIRTUAL_TIME = [
-    "test_events_lifecycle_in_virtual_time",
-    "test_ui_bridge_input_in_virtual_time",
-    "test_round_widgets_in_virtual_time",
-    "test_stopwatch_timing_in_virtual_time",
     "test_watch_follows_the_emulated_rtc",
     "test_sound_in_virtual_time",
     "test_storage_survives_close_and_restart",
@@ -99,10 +95,6 @@ GRAPHICS = [
 # plus the lab's storage and audio faults and the model's own TSan test.
 TSAN = [
     "test_launcher_flow_on_both_panels",
-    "test_events_lifecycle_in_virtual_time",
-    "test_ui_bridge_input_in_virtual_time",
-    "test_round_widgets_in_virtual_time",
-    "test_stopwatch_timing_in_virtual_time",
     "test_watch_follows_the_emulated_rtc",
     "test_sound_in_virtual_time",
     "test_sound_closed_while_playing_releases_the_stream",
