@@ -451,7 +451,7 @@ class Runner:
         if self.args.board and self.args.board != board:
             problems.append(f"board is {board}, not {self.args.board} (RTC presence)")
         checks["elf"] = self.call("elf")
-        if checks["elf"]["loader"] != "1.3.5":
+        if checks["elf"]["loader"] != "2.1.0":
             problems.append("unexpected loader")
         checks["launcher"] = self.call("launcher", "NAV")
         checks["ui"] = self.call("ui")

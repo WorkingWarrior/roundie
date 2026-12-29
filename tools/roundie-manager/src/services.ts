@@ -28,7 +28,7 @@ export class DeviceService {
       ['NEW', 'PENDING_VERIFY', 'VALID', 'INVALID', 'ABORTED', 'UNDEFINED', 'NO_METADATA'].includes(String(ota.ota_state)) &&
       integer(safe.safe, 1) && integer(safe.failures, 3) && integer(safe.trial, 1) &&
       integer(safe.persistence, 1) && integer(safe.stage, 4) && integer(safe.latch) &&
-      safe.version === ota.version && safe.running === ota.running && elf.loader === '1.3.5' &&
+      safe.version === ota.version && safe.running === ota.running && elf.loader === '2.1.0' &&
       integer(elf.state, 11) && integer(elf.busy, 1) && integer(elf.code) && integer(elf.data),
       'Unexpected device or unsupported REP diagnostics. No package writes permitted.');
     const statusMs = performance.now() - started;

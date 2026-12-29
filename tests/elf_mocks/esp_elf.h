@@ -15,6 +15,6 @@ typedef struct {
     int (*entry)(int, char **);
 } esp_elf_t;
 int esp_elf_init(esp_elf_t *image);
-int esp_elf_relocate(esp_elf_t *image, const uint8_t *bytes);
+int esp_elf_relocate(esp_elf_t *image, const uint8_t *bytes, size_t size);
 void esp_elf_deinit(esp_elf_t *image);
 void elf_set_symbol_resolver(uintptr_t (*resolver)(const char *));

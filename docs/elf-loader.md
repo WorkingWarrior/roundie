@@ -3,7 +3,8 @@
 **Milestone 3D:** [PackageManager](package-manager.md) reuses this exact preflight
 at install and every launch. It reopens committed RPK1, checks full/payload
 digests and ABI/platform, then submits separately owned ELF bytes to the existing
-RUN/START executor. Loader 1.3.5 and executable PSRAM mapping are unchanged.
+RUN/START executor. At that milestone the loader (1.3.5) and
+executable PSRAM mapping were unchanged.
 RE1 raw ELF development staging remains available. No package file is unloaded
 or deleted when runtime ownership retires.
 
@@ -14,7 +15,7 @@ ABI 1/2 binaries keep their original entry/import contracts. The new
 [UI bridge](app-ui.md) never retains pointers into an application image.
 
 **Milestone 3B extension:** [application lifecycle](app-lifecycle.md) retains the
-same pinned 1.3.5 loader, executable-memory/cache path and strict relocation
+same pinned loader (1.3.5 then), executable-memory/cache path and strict relocation
 preflight. ABI metadata now selects exactly one versioned entry/import pair;
 ABI 1 RUN remains one-shot, ABI 2 START retains the relocated image across
 callbacks. Loaded/suspended/stopped instances exclude RO1/RE1 writes until
@@ -27,16 +28,35 @@ development proof, not the full REP runtime or a production trust boundary.
 ## Integration
 
 **Architectural decision:** REP v0.4 §§8–11/23, official
-`espressif/elf_loader` **1.3.5**, exact manifest and dependency lock. Registry
-hash: `1c4ca126b277369585e75419f42d8aa3dee5b6b12a5fad6afd86a568fb6506f2`;
-upstream source revision: `4962410c80a51cd5822da1d8d2041eb4285265f1`.
+`espressif/elf_loader` **2.1.0** (owner's decision, 2026-12-29; it replaced
+1.3.5), exact manifest and dependency lock. Registry hash:
+`fdd946751b18002ea8dffc1768ce835b78c5a8f36476e9cbbc59e527ff038be1`;
+upstream source revision: `cc06c1c383ba78f913596a176a4513c07657ede5`.
 No managed source or IDF installation is modified/copied into REP.
 
-Sources: [registry](https://components.espressif.com/components/espressif/elf_loader/versions/1.3.5/readme),
-[pinned implementation](https://github.com/espressif/esp-iot-solution/tree/4962410c80a51cd5822da1d8d2041eb4285265f1/components/elf_loader),
-[official examples](https://github.com/espressif/esp-iot-solution/tree/4962410c80a51cd5822da1d8d2041eb4285265f1/examples/elf_loader).
-Target build verifies source integration with pinned IDF v6.1; physical evidence
-is separate below.
+Source: [registry](https://components.espressif.com/components/espressif/elf_loader/versions/2.1.0/readme).
+Target build verifies source integration with pinned IDF v6.1. The physical
+evidence below was recorded with 1.3.5 and has **not** been repeated on 2.1.0.
+
+### What 2.1.0 changes for REP
+
+- `esp_elf_relocate()` takes the image length, runs its own structural check of
+  the same bytes (4-byte aligned) and returns relocation failures. The REP
+  preflight stays: it is stricter.
+- Xtensa `GLOB_DAT`/`JMP_SLOT` apply the addend (upstream issue 813). REP still
+  refuses a nonzero addend for every type but `RTLD`.
+- Data sections are placed with their own alignment inside one data allocation.
+- The loader now knows `.got.loc` and the constructor/destructor arrays. REP
+  refuses all of them in preflight, and only `.text`, `.bss`, `.data`,
+  `.rodata` and `.data.rel.ro` count as application memory.
+  An ELF that still carries `.got.loc` (the SDK build strips it) was accepted
+  with 1.3.5 and is now refused (`unsupported-got-loc-section`).
+- Constructors run only from `esp_elf_request()`, which REP does not call, so
+  `esp_elf_deinit()` runs no destructors either.
+- Not fixed in 2.1.0: upstream issue 854 (`R_XTENSA_RELATIVE` to the end of a
+  section relocates to zero). REP preflight already refuses such an image
+  (`relative-value`). An end address equal to the start of the next section
+  still follows the next section, as with 1.3.5.
 
 ## Format and validation
 
@@ -54,9 +74,8 @@ Section-based loading does not use it. Program-file bounds are still checked.
 The retained `.got` is not loaded; referenced/relocated addresses must map to
 supported sections.
 
-**Verified source limitation:** upstream accepts no input length and ignores
-the arch-relocator return in its relocation loop. REP must preflight every
-file. Production validation is allocation-free and checks magic/class/endian,
+REP preflights every file before the loader sees it, independently of the
+loader's own checks. Production validation is allocation-free and checks magic/class/endian,
 Xtensa/type/version, header sizes/counts/alignment, all table/file ranges,
 overflow, bounded strings, symbol/string links, ABI metadata, entry name/address,
 imports, declared memory and relocation types/indices/targets/alignment/values.
@@ -64,7 +83,8 @@ TLS, REL, constructor/destructor arrays and unsupported addends are rejected.
 
 Loaded sections: text, BSS, data, rodata, data.rel.ro. Their virtual ranges may
 not overlap. Text's rounded four-byte copy and data alignment padding are
-bounded according to the pinned loader's actual allocation formula. Validation
+bounded. The loader's single data allocation adds at most alignment minus one
+bytes per section, which the free-PSRAM reserve margin covers. Validation
 uses subtraction checks before dereferencing. Upstream performs the relocations.
 
 Accepted Xtensa types: RTLD (2, upstream no-op), GLOB_DAT (3), JMP_SLOT (4),
