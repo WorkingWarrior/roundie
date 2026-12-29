@@ -379,8 +379,12 @@ State when handed over (branch `eabi`, firmware 0.3.242-abi4 on the 1.85B):
   use ABI 1–3 must move to ABI 4 equivalents, not be deleted.
 - **Done 2026-12-29 (host):** tests and tools moved to ABI 4, ABI 1-3
   packages refused with `package-abi-removed`, ABI 1-3 code, headers and demos
-  removed, `*4_elf` directories renamed. Board validation is recorded below
-  when run.
+  removed, `*4_elf` directories renamed. Six firmware configurations
+  build without warnings. On the 1.85B (0.3.244-abi4only, `ota_0`, VALID, ELF
+  SHA-256 `7447432d…11dfa`) coin, minutnik, sound, stopwatch and watch each
+  launched and closed with no application or UI error (injected launcher
+  commands; picture, touch and audio not checked). 1.85B `rep` against
+  `92ab92a`: image 10,048 bytes smaller, static DIRAM 976 bytes smaller.
 - **No longer checked:** the ABI 2 mailbox, ABI 3 capability and event-sink
   faults and GUI-failure unload, the bridge's stale-event check, the demo
   applications, the injected UI input stress and delivery criterion of
