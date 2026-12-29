@@ -87,10 +87,11 @@ def held_keys():
 
 
 def ancestors(pid=None):
-    """This process and its parents, up to init."""
+    """This process and its parents, including PID 1: in a container it is an
+    ordinary process (the test runner, for one) that can hold a lock."""
     chain = []
     pid = pid or os.getpid()
-    while pid > 1 and pid not in chain:
+    while pid > 0 and pid not in chain:
         chain.append(pid)
         try:
             stat = Path(f"/proc/{pid}/stat").read_text()
