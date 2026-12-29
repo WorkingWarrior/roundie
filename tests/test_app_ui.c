@@ -318,7 +318,8 @@ int main(int argc, char **argv)
     roundie_ui_gui_bind();
     current_task = (void *)1;
     bridge_tests();
-    assert(elf_regression_main(3, argv) == 0);
+    roundie_elf_set_allowed(true);
+    roundie_elf_bind_executor((void *)1);
     FILE *file = fopen(argv[3], "rb");
     assert(file != NULL);
     fixture_size = fread(fixture, 1, sizeof(fixture), file);

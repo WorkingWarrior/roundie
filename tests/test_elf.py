@@ -69,8 +69,7 @@ class ElfTests(unittest.TestCase):
                             # Holds the storage worker at a chosen point.
                             "-DTEST_ELF_WRAP_IO", "-Wl,--wrap=roundie_io_opendir", "-Wl,--wrap=roundie_elf_op_finish",
                             "-o", executable], check=True)
-            subprocess.run([executable, str(Path(example) / "hello.app.elf"), str(Path(event) / "event.app.elf"),
-                            str(Path(probe) / "probe.app.elf")], check=True, timeout=20)
+            subprocess.run([executable, str(Path(probe) / "probe.app.elf")], check=True, timeout=20)
             staging = str(Path(temporary) / "staging")
             staging_command = ["cc", "-std=gnu2x", "-Wall", "-Wextra", "-Werror", "-g",
                             "-fsanitize=address,undefined", "-ffunction-sections", "-Wl,--gc-sections",

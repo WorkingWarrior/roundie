@@ -294,7 +294,6 @@ static unsigned live_bytes;
 static unsigned allocations_live;
 static unsigned load_count;
 static unsigned deinit_count;
-static unsigned callback_count;
 static unsigned mode;
 static bool fail_alloc;
 static bool fail_task;
@@ -302,18 +301,8 @@ static bool fail_queue;
 static bool fail_send;
 static TaskHandle_t current_task = (void *)1;
 static uintptr_t (*resolve)(const char *);
-static const rep_api_t *app_api;
-static uint32_t previous_instance;
 static int64_t mock_clock = 100000;
 static int64_t mock_step = 1000; /* 0 freezes time for the budget tests. */
-static uint32_t event_cost_us;   /* Mock time a USER event callback takes. */
-static unsigned runtime_mode;
-static const rep_api_v2_t *runtime_api;
-static uint32_t runtime_callbacks[7];
-static uint32_t values[32];
-static unsigned value_count;
-static uint32_t old_timer;
-static void *runtime_memory;
 
 static unsigned digests;
 bool roundie_elf_crash_digest(const uint8_t *bytes, size_t size, uint8_t digest[32])
@@ -376,157 +365,6 @@ int esp_elf_init(esp_elf_t *elf)
 {
     memset(elf, 0, sizeof(*elf));
     return mode == 3 ? -12 : 0;
-}
-
-static int32_t callback(const rep_app_context_t *context)
-{
-    callback_count++;
-    assert(context->event == REP_EVENT_START && context->instance != previous_instance);
-    if (previous_instance != 0) {
-        assert(app_api->alloc(previous_instance, 4) == NULL);
-    }
-    previous_instance = context->instance;
-    assert(!roundie_elf_prepare());
-    assert(!roundie_elf_execute(NULL, 0));
-    assert(app_api->log(context->instance, (void *)1, 5) == -1);
-    assert(app_api->alloc(context->instance, 4097) == NULL);
-    fail_alloc = true;
-    assert(app_api->alloc(context->instance, 8) == NULL);
-    fail_alloc = false;
-    void *a = app_api->alloc(context->instance, 32);
-    assert(a != NULL);
-    memcpy(a, "hello", 5);
-    assert(app_api->log(context->instance, a, 5) == 0);
-    assert(app_api->monotonic_ms(context->instance) != 0);
-    current_task = (void *)2;
-    assert(app_api->alloc(context->instance, 4) == NULL);
-    assert(app_api->release(context->instance, a) == -1);
-    current_task = (void *)1;
-    assert(app_api->release(context->instance, a) == 0);
-    assert(app_api->release(context->instance, a) == -1);
-    /* Intentionally retained SDK memory must be reclaimed after callback. */
-    assert(app_api->alloc(context->instance, 64) != NULL);
-    assert(app_api->alloc(context->instance, 64) != NULL);
-    return mode == 6 ? -7 : 42;
-}
-
-static rep_app_descriptor_t descriptor = {REP_ABI_VERSION, sizeof(descriptor), callback};
-static const rep_app_descriptor_t *entry(const rep_api_t *table)
-{
-    app_api = table;
-    assert(rep_abi_v1(1) == table && rep_abi_v1(99) == NULL);
-    if (mode == 4) {
-        return NULL;
-    }
-    descriptor.abi_version = mode == 5 ? 99 : REP_ABI_VERSION;
-    return &descriptor;
-}
-
-static int32_t runtime_init(const rep_context_v2_t *context)
-{
-    runtime_callbacks[0]++;
-    assert(roundie_elf_crash_current_phase() == ROUNDIE_ELF_PHASE_CALLBACK);
-    assert(context->abi_version == 2 && context->struct_size == sizeof(*context));
-    assert(runtime_api->alloc(context->instance, 0) == NULL);
-    assert(runtime_api->alloc(context->instance, UINT32_MAX) == NULL);
-    assert(runtime_api->alloc(context->instance - 1, 1) == NULL);
-    runtime_memory = runtime_api->alloc(context->instance, 32);
-    assert(runtime_memory != NULL);
-    assert(runtime_api->release(context->instance, (void *)1) == -1);
-    assert(runtime_api->timer_cancel(context->instance, old_timer) == -1);
-    uint32_t handle = runtime_api->timer_start(context->instance, 50);
-    assert(handle != 0 && runtime_api->timer_start(context->instance, 50) == 0);
-    assert(runtime_api->timer_cancel(context->instance - 1, handle) == -1);
-    assert(runtime_api->timer_cancel(context->instance, handle) == 0);
-    assert(runtime_api->timer_cancel(context->instance, handle) == -1);
-    old_timer = handle;
-    /* Exhaust both allocation-count and aggregate limits without overflow. */
-    void *a = runtime_api->alloc(context->instance, 32);
-    void *b = runtime_api->alloc(context->instance, 32);
-    void *c = runtime_api->alloc(context->instance, 4000);
-    assert(a != NULL && b != NULL && c != NULL);
-    assert(runtime_api->alloc(context->instance, 1) == NULL);
-    assert(runtime_api->release(context->instance, a) == 0);
-    assert(runtime_api->release(context->instance, a) == -1);
-    assert(runtime_api->release(context->instance, b) == 0);
-    assert(runtime_api->release(context->instance, c) == 0);
-    return runtime_mode == 1 ? -11 : 0;
-}
-
-static int32_t runtime_start(const rep_context_v2_t *context)
-{
-    runtime_callbacks[1]++;
-    assert(roundie_elf_crash_current_phase() == ROUNDIE_ELF_PHASE_CALLBACK);
-    assert(runtime_api->timer_start(context->instance, 250) != 0);
-    return runtime_mode == 2 ? -12 : 0;
-}
-
-static int32_t runtime_event(const rep_context_v2_t *context, const rep_event_v2_t *event)
-{
-    runtime_callbacks[2]++;
-    assert(callback_active);
-    assert(roundie_elf_crash_current_phase() == ROUNDIE_ELF_PHASE_CALLBACK);
-    /* ABI 2 knows only these; the event example returns -4 for any other. */
-    assert(event->type == REP2_EVENT_TIMER || event->type == REP2_EVENT_USER);
-    unsigned before = runtime_callbacks[2];
-    roundie_elf_step(esp_timer_get_time()); /* Callback recursion is refused. */
-    assert(before == runtime_callbacks[2]);
-    if (event->type == REP2_EVENT_USER) {
-        assert(value_count < 32);
-        values[value_count++] = event->value;
-        mock_clock += event_cost_us;
-    }
-    if (runtime_mode == 10) {
-        unsigned deinit_before = deinit_count;
-        roundie_elf_set_allowed(false);
-        assert(roundie_elf_post(context->instance, 9) == ESP_ERR_INVALID_STATE);
-        roundie_elf_step(esp_timer_get_time());
-        assert(deinit_count == deinit_before && image.ptext != NULL);
-    }
-    return runtime_mode == 5 ? -15 : 0;
-}
-
-static int32_t runtime_suspend(const rep_context_v2_t *context)
-{
-    (void)context;
-    runtime_callbacks[3]++;
-    return runtime_mode == 6 ? -16 : 0;
-}
-static int32_t runtime_resume(const rep_context_v2_t *context)
-{
-    (void)context;
-    runtime_callbacks[4]++;
-    return runtime_mode == 7 ? -17 : 0;
-}
-static int32_t runtime_stop(const rep_context_v2_t *context)
-{
-    runtime_callbacks[5]++;
-    assert(roundie_elf_crash_current_phase() == ROUNDIE_ELF_PHASE_CALLBACK);
-    assert(runtime_api->alloc(context->instance, 8) == NULL);
-    assert(roundie_elf_post(context->instance, 8) == ESP_ERR_INVALID_STATE);
-    return runtime_mode == 8 ? -18 : 0;
-}
-static int32_t runtime_destroy(const rep_context_v2_t *context)
-{
-    runtime_callbacks[6]++;
-    assert(roundie_elf_crash_current_phase() == ROUNDIE_ELF_PHASE_CALLBACK);
-    if (runtime_memory != NULL && runtime_mode != 11) {
-        assert(runtime_api->release(context->instance, runtime_memory) == 0);
-    }
-    runtime_memory = NULL;
-    return runtime_mode == 9 ? -19 : 0;
-}
-static rep_descriptor_v2_t runtime_descriptor = {
-    2, sizeof(runtime_descriptor), runtime_init, runtime_start, runtime_event,
-    runtime_suspend, runtime_resume, runtime_stop, runtime_destroy,
-};
-static const rep_descriptor_v2_t *runtime_entry(const rep_api_v2_t *table)
-{
-    runtime_api = table;
-    assert(rep_abi_v2(2) == table && rep_abi_v2(1) == NULL && rep_abi_v1(1) == NULL);
-    runtime_descriptor.struct_size = runtime_mode == 3 ? 4 : sizeof(runtime_descriptor);
-    runtime_descriptor.on_event = runtime_mode == 4 ? NULL : runtime_event;
-    return &runtime_descriptor;
 }
 
 /* ABI 4 host application driving the manager's core v1 table. abi4_mode:
@@ -1601,12 +1439,103 @@ static int32_t input_event(uint32_t id, const rep_event_v4_t *event)
     return REP_OK;
 }
 
+/* The plain application (mode 13): one periodic timer, and a chosen callback
+ * fails or the system withdraws permission from inside one. Modes 4 and 5 of
+ * `mode` make its entry return no descriptor or one of another ABI. */
+#define ABI4_PLAIN 13U
+#define PLAIN_PERIOD_US 250000
+typedef enum {
+    PLAIN_OK,
+    PLAIN_INIT,
+    PLAIN_START,
+    PLAIN_EVENT,
+    PLAIN_SUSPEND,
+    PLAIN_RESUME,
+    PLAIN_STOP,
+    PLAIN_DESTROY,
+    PLAIN_REVOKE, /* on_event: permission withdrawn under the callback */
+    PLAIN_CASES,
+} plain_fail_t;
+static plain_fail_t plain_fail;
+static uint32_t plain_previous;      /* the last instance that ran */
+static rep_handle_t plain_old_timer; /* its timer */
+static bool plain_second_timer;      /* on_start arms a second one, due with it */
+
+static int32_t plain_init(uint32_t id)
+{
+    const rep_core_v1_t *core = abi4_core;
+    assert(roundie_elf_crash_current_phase() == ROUNDIE_ELF_PHASE_CALLBACK);
+    assert(!roundie_elf_prepare());
+    assert(!roundie_elf_execute(NULL, 0));
+    if (plain_previous != 0 && plain_previous != id) {
+        assert(core->alloc(plain_previous, 4, &abi4_data.memory) == REP_ERR_INVALID);
+        assert(core->handle_close(id, plain_old_timer) == REP_ERR_STALE);
+    }
+    plain_previous = id;
+    assert(core->log(id, REP_LOG_INFO, (const char *)1, 5) == REP_ERR_INVALID);
+    fail_alloc = true;
+    assert(core->alloc(id, 8, &abi4_data.memory) == REP_ERR_NO_MEMORY && abi4_data.memory == NULL);
+    fail_alloc = false;
+    assert(core->alloc(id, UINT32_MAX, &abi4_data.memory) == REP_ERR_LIMIT);
+    assert(core->alloc(id, 32, &abi4_data.memory) == REP_OK);
+    current_task = (void *)2;
+    assert(core->alloc(id, 4, &abi4_data.kept) == REP_ERR_INVALID);
+    assert(core->release(id, abi4_data.memory) == REP_ERR_INVALID);
+    current_task = (void *)1;
+    assert(core->release(id, abi4_data.memory) == REP_OK);
+    assert(core->release(id, abi4_data.memory) == REP_ERR_STALE);
+    /* Kept on purpose: the system reclaims it after on_destroy. */
+    assert(core->alloc(id, 64, &abi4_data.kept) == REP_OK);
+    assert(core->alloc(id, 64, &abi4_data.memory) == REP_OK);
+    return plain_fail == PLAIN_INIT ? -7 : REP_OK;
+}
+
+static int32_t plain_start(uint32_t id)
+{
+    assert(abi4_core->timer_start(id, PLAIN_PERIOD_US, 0, &abi4_data.timers[0]) == REP_OK);
+    plain_old_timer = abi4_data.timers[0];
+    if (plain_second_timer) {
+        assert(abi4_core->timer_start(id, PLAIN_PERIOD_US, 0, &abi4_data.timers[1]) == REP_OK);
+    }
+    return plain_fail == PLAIN_START ? -12 : REP_OK;
+}
+
+static int32_t plain_event(const rep_context_v4_t *context)
+{
+    assert(roundie_elf_crash_current_phase() == ROUNDIE_ELF_PHASE_CALLBACK);
+    unsigned before = abi4_calls[2];
+    roundie_elf_step(esp_timer_get_time()); /* Callback recursion is refused. */
+    assert(before == abi4_calls[2]);
+    mock_clock += abi4_event_cost_us;
+    if (plain_fail == PLAIN_REVOKE) {
+        unsigned deinit_before = deinit_count;
+        roundie_elf_set_allowed(false);
+        roundie_elf_step(esp_timer_get_time());
+        assert(deinit_count == deinit_before && image.ptext != NULL);
+        assert(abi4_core->alloc(context->instance, 8, &abi4_data.memory) == REP_ERR_STOPPING);
+    }
+    return plain_fail == PLAIN_EVENT ? -15 : REP_OK;
+}
+
+static int32_t plain_callback(unsigned which, const rep_context_v4_t *context)
+{
+    assert(roundie_elf_crash_current_phase() == ROUNDIE_ELF_PHASE_CALLBACK);
+    if (which == 5) {
+        assert(abi4_core->alloc(context->instance, 8, &abi4_data.memory) == REP_ERR_STOPPING);
+    }
+    const plain_fail_t failing[] = {[3] = PLAIN_SUSPEND, [4] = PLAIN_RESUME, [5] = PLAIN_STOP, [6] = PLAIN_DESTROY};
+    return plain_fail == failing[which] ? -16 - (int32_t)which : REP_OK;
+}
+
 static int32_t abi4_init(const rep_context_v4_t *context)
 {
     const rep_core_v1_t *core = abi4_core;
     uint32_t id = context->instance;
     abi4_calls[0]++;
     assert(context->abi == REP4_ABI && context->struct_size == sizeof(*context));
+    if (abi4_mode == ABI4_PLAIN) {
+        return plain_init(id);
+    }
     if (abi4_mode == 1) {
         assert(core->alloc(id, 32, &abi4_data.kept) == REP_OK);
         return -5; /* destroy runs; the system frees the allocation */
@@ -1692,6 +1621,9 @@ static int32_t abi4_start(const rep_context_v4_t *context)
     uint32_t id = context->instance;
     rep_handle_t *timers = abi4_data.timers;
     abi4_calls[1]++;
+    if (abi4_mode == ABI4_PLAIN) {
+        return plain_start(id);
+    }
     if (abi4_mode == 12) {
         return REP_OK; /* optional callbacks absent: nothing to start */
     }
@@ -1768,6 +1700,9 @@ static int32_t abi4_start(const rep_context_v4_t *context)
 static int32_t abi4_event(const rep_context_v4_t *context, const rep_event_v4_t *event)
 {
     abi4_calls[2]++;
+    if (abi4_mode == ABI4_PLAIN) {
+        return plain_event(context);
+    }
     if (abi4_mode == 6) {
         return storage_event(context->instance, event);
     }
@@ -1823,6 +1758,9 @@ static int32_t abi4_event(const rep_context_v4_t *context, const rep_event_v4_t 
 static int32_t abi4_suspend(const rep_context_v4_t *context)
 {
     abi4_calls[3]++;
+    if (abi4_mode == ABI4_PLAIN) {
+        return plain_callback(3, context);
+    }
     if (abi4_mode == 10 || abi4_mode == 11) {
         return REP_OK; /* suspended repeatedly: no timers */
     }
@@ -1835,6 +1773,9 @@ static int32_t abi4_suspend(const rep_context_v4_t *context)
 static int32_t abi4_resume(const rep_context_v4_t *context)
 {
     abi4_calls[4]++;
+    if (abi4_mode == ABI4_PLAIN) {
+        return plain_callback(4, context);
+    }
     if (abi4_mode == 10) {
         /* Resources may be acquired again after RESUME. */
         if (audio_action == AUDIO_ACT_OPEN) {
@@ -1861,6 +1802,9 @@ static int32_t abi4_stop(const rep_context_v4_t *context)
     const rep_core_v1_t *core = abi4_core;
     uint32_t id = context->instance;
     abi4_calls[5]++;
+    if (abi4_mode == ABI4_PLAIN) {
+        return plain_callback(5, context);
+    }
     if (abi4_mode == 6) {
         storage_teardown(id, false);
         return REP_OK;
@@ -1974,6 +1918,9 @@ static int32_t abi4_stop(const rep_context_v4_t *context)
 static int32_t abi4_destroy(const rep_context_v4_t *context)
 {
     abi4_calls[6]++;
+    if (abi4_mode == ABI4_PLAIN) {
+        return plain_callback(6, context);
+    }
     if (abi4_mode == 6) {
         storage_teardown(context->instance, true);
     }
@@ -1998,6 +1945,10 @@ static uint32_t abi4_descriptor_tail; /* bytes of tail the descriptor claims */
 static const rep_descriptor_v4_t *abi4_entry(const rep_core_v1_t *core)
 {
     abi4_core = core;
+    if (mode == 4) {
+        return NULL;
+    }
+    abi4_image.descriptor.abi = mode == 5 ? 99U : REP4_ABI;
     abi4_image.descriptor.struct_size = abi4_mode == 2 ? 8U :
         (uint32_t)sizeof(rep_descriptor_v4_t) + abi4_descriptor_tail;
     return &abi4_image.descriptor;
@@ -2053,6 +2004,9 @@ int esp_elf_relocate(esp_elf_t *elf, const uint8_t *bytes)
     }
     if (status.abi_version == REP4_ABI) {
         abi4_relocate(elf);
+        if (mode == 7) {
+            roundie_elf_set_allowed(false);
+        }
         return 0;
     }
 #ifdef ROUNDIE_UI_INTEGRATION
@@ -2062,37 +2016,7 @@ int esp_elf_relocate(esp_elf_t *elf, const uint8_t *bytes)
         return 0;
     }
 #endif
-    uintptr_t first = (uintptr_t)entry < (uintptr_t)callback ? (uintptr_t)entry : (uintptr_t)callback;
-    uintptr_t last = (uintptr_t)entry > (uintptr_t)callback ? (uintptr_t)entry : (uintptr_t)callback;
-    elf->sec[ELF_SEC_TEXT] = (esp_elf_sec_t){first, last - first + 16, 0};
-    elf->sec[ELF_SEC_RODATA] = (esp_elf_sec_t){(uintptr_t)&descriptor, sizeof(descriptor), 0};
-    typedef const rep_app_descriptor_t *(*rep_entry_t)(const rep_api_t *);
-    rep_entry_t address = entry;
-    memcpy(&elf->entry, &address, sizeof(address));
-    if (status.abi_version == 2) {
-        const uintptr_t functions[] = {(uintptr_t)runtime_entry, (uintptr_t)runtime_init,
-            (uintptr_t)runtime_start, (uintptr_t)runtime_event, (uintptr_t)runtime_suspend,
-            (uintptr_t)runtime_resume, (uintptr_t)runtime_stop, (uintptr_t)runtime_destroy};
-        first = functions[0];
-        last = first;
-        for (unsigned i = 1; i < sizeof(functions) / sizeof(functions[0]); i++) {
-            if (functions[i] < first) {
-                first = functions[i];
-            }
-            if (functions[i] > last) {
-                last = functions[i];
-            }
-        }
-        elf->sec[ELF_SEC_TEXT] = (esp_elf_sec_t){first, last - first + 16, 0};
-        elf->sec[ELF_SEC_RODATA] = (esp_elf_sec_t){(uintptr_t)&runtime_descriptor, sizeof(runtime_descriptor), 0};
-        typedef const rep_descriptor_v2_t *(*entry_v2_t)(const rep_api_v2_t *);
-        entry_v2_t entry_v2 = runtime_entry;
-        memcpy(&elf->entry, &entry_v2, sizeof(entry_v2));
-    }
-    if (mode == 7) {
-        roundie_elf_set_allowed(false);
-    }
-    return 0;
+    return -22;
 }
 void esp_elf_deinit(esp_elf_t *elf)
 {
@@ -2364,8 +2288,7 @@ static void executor_after_sleep(bool recheck_fails)
         assert(after.lost == 0x01U);
         uint8_t *again = heap_caps_malloc(fixture_size, 0);
         memcpy(again, fixture, fixture_size);
-        assert(roundie_elf_start(again, fixture_size) == ESP_ERR_NOT_SUPPORTED ||
-               roundie_elf_submit(again, fixture_size) == ESP_ERR_NOT_SUPPORTED);
+        assert(roundie_elf_start(again, fixture_size) == ESP_ERR_NOT_SUPPORTED);
         heap_caps_free(again);
     } else {
         assert(load_count == loads + 1U);
@@ -2382,7 +2305,7 @@ static void validation_tests(void)
     roundie_elf_info_t info;
     char error[ROUNDIE_ELF_ERROR_SIZE];
     assert(roundie_elf_validate(fixture, fixture_size, &info, error));
-    assert(info.imports == 1 && info.relocations > 0);
+    assert(info.imports == 0 && info.relocations > 0);
     for (size_t size = 0; size < fixture_size; size++) {
         assert(!roundie_elf_validate(fixture, size, &info, error));
     }
@@ -2402,7 +2325,11 @@ static void validation_tests(void)
         Elf32_Shdr sh;
         unsigned offset = header.e_shoff + i * sizeof(sh);
         memcpy(&sh, fixture + offset, sizeof(sh));
-        if (sh.sh_type == SHT_PROGBITS && sh.sh_flags == SHF_ALLOC && sh.sh_size > 12) {
+        Elf32_Shdr strings;
+        memcpy(&strings, fixture + header.e_shoff + header.e_shstrndx * sizeof(strings), sizeof(strings));
+        /* The manifest (.rep.abi) is read from the file, not loaded. */
+        if (sh.sh_type == SHT_PROGBITS && sh.sh_flags == SHF_ALLOC && sh.sh_size > 12 &&
+            strcmp((const char *)fixture + strings.sh_offset + sh.sh_name, ".rodata") == 0) {
             /* A physically observed loader limitation: rounded text must not
              * absorb the beginning of adjacent readonly application data. */
             roundie_elf_info_t valid;
@@ -2493,70 +2420,76 @@ static void control_step(roundie_elf_control_t operation)
     assert(result.control_submitted == result.control_completed);
 }
 
-static bool clock_now(roundie_elf_clock_t *out)
+static void abi4_load(unsigned app_mode, const unsigned char *bytes, size_t size)
 {
-    *out = (roundie_elf_clock_t){esp_timer_get_time(), 20000, 0, 1};
-    return true;
-}
-
-/* As after an ABI 3 clock application (the watch home): its clock
- * subscription must not carry over to a following ABI 2 application.
- * Firmware 0.3.53 delivered a clock event to the event example on the 1.85B
- * after a time sync (M8), and the example returned -4. */
-static void clock_leak_tests(void)
-{
-    runtime_mode = 0;
-    memset(runtime_callbacks, 0, sizeof(runtime_callbacks));
-    clock_app = true;
-    clock_sent = false;
-    clock_check_us = 0;
-    roundie_elf_set_clock_source(clock_now);
+    abi4_mode = app_mode;
+    memset(abi4_calls, 0, sizeof(abi4_calls));
+    memset(&abi4_data, 0, sizeof(abi4_data));
     roundie_elf_set_allowed(true);
     assert(roundie_elf_prepare());
-    assert(roundie_elf_execute(fixture, fixture_size));
-    assert(status.state == ROUNDIE_ELF_RUNNING);
-    for (unsigned i = 0; i < 4; i++) {
-        roundie_elf_step(esp_timer_get_time());
-    }
-    assert(status.state == ROUNDIE_ELF_RUNNING && mailbox.count == 0);
-    roundie_elf_set_clock_source(NULL);
+    assert(roundie_elf_execute(bytes, size));
+}
+
+/* Unloaded with nothing left: memory, handles, events, ELF image. */
+static void abi4_unloaded(uint32_t generation)
+{
+    assert(status.state == ROUNDIE_ELF_UNLOADED && live_bytes == 0 && allocations_live == 0);
+    roundie_elf_status_t result;
+    roundie_elf_status(&result);
+    assert(result.resources_outstanding == 0 && result.queue_depth == 0 && result.alloc_bytes == 0);
+    assert(core4.phase == REP4_PHASE_IDLE && rep4_handles_count(&core4.handles, generation) == 0);
+    assert(!rep4_core_next(&core4, &abi4_data.events[0]));
+    /* No call path into the unloaded instance: the table refuses its id. */
+    abi4_data.limits.struct_size = sizeof(abi4_data.limits);
+    assert(abi4_core->limits(generation, &abi4_data.limits) == REP_ERR_INVALID);
+    unsigned callbacks = status.callbacks;
+    roundie_elf_step(esp_timer_get_time());
+    assert(status.callbacks == callbacks);
+}
+
+/* The plain application running, or gone when its launch failed. */
+static uint32_t plain_load(plain_fail_t fail)
+{
+    plain_fail = fail;
+    abi4_event_cost_us = 0;
+    abi4_load(ABI4_PLAIN, fixture, fixture_size);
+    return status.instance;
+}
+
+static void plain_unload(uint32_t generation)
+{
     control_step(ROUNDIE_ELF_STOP);
     control_step(ROUNDIE_ELF_UNLOAD);
-    assert(status.state == ROUNDIE_ELF_UNLOADED && live_bytes == 0 && allocations_live == 0);
+    abi4_unloaded(generation);
+}
+
+/* One timer period later: exactly one on_event, costing cost_us. */
+static void plain_dispatch(uint32_t cost_us)
+{
+    unsigned before = abi4_calls[2];
+    abi4_event_cost_us = cost_us;
+    mock_clock += PLAIN_PERIOD_US;
+    roundie_elf_step(esp_timer_get_time());
+    assert(abi4_calls[2] == before + 1);
+    abi4_event_cost_us = 0;
 }
 
 /* E5b: after a step, the executor's wait hint is the instance's next real
- * deadline, short while events are left, and none (wait for a wake) when
- * nothing is due: suspended, unloaded. A UI error wakes the executor. */
+ * deadline, and none (wait for a wake) when nothing is due: suspended,
+ * unloaded. A UI error wakes the executor. */
 static void wait_hint_tests(void)
 {
-    runtime_mode = 0;
-    memset(runtime_callbacks, 0, sizeof(runtime_callbacks));
     int64_t saved_step = mock_step;
     mock_step = 0;
-    roundie_elf_set_allowed(true);
-    assert(roundie_elf_prepare());
-    assert(roundie_elf_execute(fixture, fixture_size));
-    assert(status.state == ROUNDIE_ELF_RUNNING && status.timer_handle != 0);
-    int64_t now = esp_timer_get_time();
-    uint32_t hint = roundie_elf_step(now);
-    assert(timer_due_us > now && hint == (uint32_t)(timer_due_us - now) && hint <= 250000U);
-    /* Two posts, one delivery per step: the second must not wait for the
-     * timer, whose deadline is later. */
-    assert(roundie_elf_post(status.instance, 1) == ESP_OK);
-    assert(roundie_elf_post(status.instance, 2) == ESP_OK);
-    assert(roundie_elf_step(now) == ROUNDIE_ELF_WAIT_SHORT_US);
-    assert(roundie_elf_step(now) == hint && mailbox.count == 0);
+    uint32_t generation = plain_load(PLAIN_OK);
+    assert(status.state == ROUNDIE_ELF_RUNNING);
+    uint32_t hint = roundie_elf_step(mock_clock);
+    assert(hint == PLAIN_PERIOD_US);
+    mock_clock += 100000;
+    assert(roundie_elf_step(mock_clock) == PLAIN_PERIOD_US - 100000);
     /* Due: delivered at once, then the next period is the hint. */
-    mock_clock = timer_due_us;
-    assert(roundie_elf_step(mock_clock) == 250000U);
-    /* The clock check of a clock application is a deadline too. */
-    clock_app = true;
-    clock_check_us = mock_clock + 1000;
-    roundie_elf_set_clock_source(clock_now);
-    assert(roundie_elf_step(mock_clock) == 1000U); /* earlier than the timer */
-    clock_app = false;
-    roundie_elf_set_clock_source(NULL);
+    mock_clock += PLAIN_PERIOD_US - 100000;
+    assert(roundie_elf_step(mock_clock) == PLAIN_PERIOD_US && abi4_calls[2] == 1);
 #ifndef ROUNDIE_UI_INTEGRATION
     assert(ui_error_wake == roundie_elf_wake);
     unsigned gives = wake_gives;
@@ -2565,10 +2498,8 @@ static void wait_hint_tests(void)
 #endif
     control_step(ROUNDIE_ELF_SUSPEND);
     assert(status.state == ROUNDIE_ELF_SUSPENDED && roundie_elf_step(mock_clock) == ROUNDIE_ELF_WAIT_NONE);
-    control_step(ROUNDIE_ELF_STOP);
-    control_step(ROUNDIE_ELF_UNLOAD);
-    assert(status.state == ROUNDIE_ELF_UNLOADED && roundie_elf_step(mock_clock) == ROUNDIE_ELF_WAIT_NONE);
-    assert(live_bytes == 0 && allocations_live == 0);
+    plain_unload(generation);
+    assert(roundie_elf_step(mock_clock) == ROUNDIE_ELF_WAIT_NONE);
     mock_step = saved_step;
 }
 
@@ -2579,37 +2510,17 @@ static roundie_elf_budget_t budget_now(void)
     return counters;
 }
 
-/* Posts one USER event costing cost_us and steps until it is dispatched; a
- * TIMER event queued ahead of it is dispatched first at no cost. */
-static void budget_dispatch(uint32_t generation, uint32_t value, uint32_t cost_us)
-{
-    unsigned before = value_count;
-    event_cost_us = cost_us;
-    assert(roundie_elf_post(generation, value) == ESP_OK);
-    for (unsigned i = 0; i < 4 && value_count == before; i++) {
-        roundie_elf_step(esp_timer_get_time());
-    }
-    assert(value_count == before + 1 && values[before] == value);
-    event_cost_us = 0;
-}
-
-/* Deterministic callback budget and mailbox cases (M9): mock time advances
- * only by the cost a callback declares, so each duration is exact. */
+/* Deterministic callback budget cases (M9): mock time advances only by the
+ * cost a callback declares, so each duration is exact. */
 static void budget_tests(void)
 {
-    runtime_mode = 0;
-    memset(runtime_callbacks, 0, sizeof(runtime_callbacks));
-    value_count = 0;
     roundie_elf_budget_t boot_before;
     roundie_elf_budget(NULL, &boot_before);
     mock_step = 0;
-    roundie_elf_set_allowed(true);
-    assert(roundie_elf_prepare());
-    uint32_t generation = status.instance;
-    assert(roundie_elf_execute(fixture, fixture_size));
+    uint32_t generation = plain_load(PLAIN_OK);
     assert(status.state == ROUNDIE_ELF_RUNNING);
     roundie_elf_budget_t counters = budget_now();
-    assert(counters.instance == generation && counters.dropped == 0 && counters.discarded == 0);
+    assert(counters.instance == generation);
     for (unsigned i = 1; i < ROUNDIE_ELF_BUDGET_BUCKETS; i++) {
         assert(counters.buckets[i] == 0);
     }
@@ -2619,7 +2530,7 @@ static void budget_tests(void)
     const unsigned expected[] = {0, 1, 2, 3, 3, 4};
     for (unsigned i = 0; i < sizeof(costs) / sizeof(costs[0]); i++) {
         roundie_elf_budget_t previous = budget_now();
-        budget_dispatch(generation, i, costs[i]);
+        plain_dispatch(costs[i]);
         counters = budget_now();
         assert(counters.buckets[expected[i]] == previous.buckets[expected[i]] + 1);
         for (unsigned bucket = 1; bucket < ROUNDIE_ELF_BUDGET_BUCKETS; bucket++) {
@@ -2635,88 +2546,36 @@ static void budget_tests(void)
     /* 4: a series of expensive callbacks is counted; the budget is soft and
      * the application keeps running (a native callback cannot be preempted). */
     for (uint32_t i = 0; i < 5; i++) {
-        budget_dispatch(generation, 10 + i, 90000);
+        plain_dispatch(90000);
     }
     for (uint32_t i = 0; i < 3; i++) {
-        budget_dispatch(generation, 20 + i, 150000);
+        plain_dispatch(150000);
     }
     counters = budget_now();
     assert(counters.buckets[3] == 2 + 5 && counters.buckets[4] == 1 + 3);
     assert(counters.callback_max_us == 150000 && status.state == ROUNDIE_ELF_RUNNING);
     assert(counters.callbacks == status.callbacks);
 
-    /* Drain a due timer with time frozen, so nothing else enters the queue. */
-    for (unsigned i = 0; i < 4; i++) {
-        roundie_elf_step(esp_timer_get_time());
-    }
-    assert(mailbox.count == 0);
-
-    /* 5: overflow refuses the newest event and keeps the queued ones. */
-    value_count = 0;
-    for (uint32_t i = 0; i < ROUNDIE_ELF_EVENT_CAPACITY; i++) {
-        assert(roundie_elf_post(generation, 100 + i) == ESP_OK);
-    }
-    assert(roundie_elf_post(generation, 199) == ESP_ERR_NO_MEM);
-    counters = budget_now();
-    assert(counters.queue_peak == ROUNDIE_ELF_EVENT_CAPACITY && counters.dropped == 1);
-
-    /* 6: backpressure clears after one dispatch; the queue keeps FIFO order. */
-    roundie_elf_step(esp_timer_get_time());
-    assert(value_count == 1 && values[0] == 100);
-    assert(roundie_elf_post(generation, 108) == ESP_OK);
-    assert(roundie_elf_post(generation, 199) == ESP_ERR_NO_MEM);
-    for (unsigned i = 0; i < ROUNDIE_ELF_EVENT_CAPACITY && mailbox.count != 0; i++) {
-        roundie_elf_step(esp_timer_get_time());
-    }
-    assert(mailbox.count == 0 && value_count == ROUNDIE_ELF_EVENT_CAPACITY + 1);
-    for (unsigned i = 0; i < value_count; i++) {
-        assert(values[i] == 100 + i);
-    }
-    counters = budget_now();
-    assert(counters.dropped == 2 && counters.queue_peak == ROUNDIE_ELF_EVENT_CAPACITY);
-
-    /* Latency: the third of three queued 30 ms events waits for two. */
-    value_count = 0;
-    event_cost_us = 30000;
-    for (uint32_t i = 0; i < 3; i++) {
-        assert(roundie_elf_post(generation, i) == ESP_OK);
-    }
-    for (unsigned i = 0; i < 3; i++) {
-        roundie_elf_step(esp_timer_get_time());
-    }
-    event_cost_us = 0;
-    assert(value_count == 3 && budget_now().latency_max_us >= 60000);
-
-    /* 7: an event for a previous instance is rejected as stale. */
-    uint32_t rejected = budget_now().rejected;
-    assert(roundie_elf_post(generation - 1, 0) == ESP_ERR_INVALID_STATE);
-    assert(budget_now().rejected == rejected + 1);
-
-    /* 8: stop with pending events discards them without a callback. */
-    uint32_t event_callbacks = runtime_callbacks[2];
-    for (uint32_t i = 0; i < 3; i++) {
-        assert(roundie_elf_post(generation, 200 + i) == ESP_OK);
-    }
-    control_step(ROUNDIE_ELF_STOP);
-    assert(status.state == ROUNDIE_ELF_STOPPED && runtime_callbacks[2] == event_callbacks);
-    counters = budget_now();
-    assert(counters.discarded == 3);
-    /* Refused: the post from runtime_stop and this one after stop. */
-    assert(roundie_elf_post(generation, 1) == ESP_ERR_INVALID_STATE);
-    assert(budget_now().rejected == rejected + 3);
-    control_step(ROUNDIE_ELF_UNLOAD);
-    assert(status.state == ROUNDIE_ELF_UNLOADED && live_bytes == 0 && allocations_live == 0);
-    assert(budget_now().discarded == 3);
-
+    plain_unload(generation);
     /* Boot totals accumulate across instances; the next instance resets. */
     roundie_elf_budget_t boot;
     roundie_elf_budget(&counters, &boot);
     assert(boot.callbacks >= boot_before.callbacks + counters.callbacks);
-    assert(boot.dropped == boot_before.dropped + 2 && boot.discarded == boot_before.discarded + 3);
     assert(boot.callback_max_us >= 150000);
+
+    /* Latency: of two events due together, the second waits for the first. */
+    plain_second_timer = true;
+    generation = plain_load(PLAIN_OK);
+    plain_second_timer = false;
+    abi4_event_cost_us = 60000;
+    mock_clock += PLAIN_PERIOD_US;
+    roundie_elf_step(mock_clock);
+    roundie_elf_step(mock_clock);
+    abi4_event_cost_us = 0;
+    assert(abi4_calls[2] == 2 && budget_now().latency_max_us >= 60000);
+    plain_unload(generation);
     mock_step = 1000;
-    value_count = 0;
-    puts("Executor budget/mailbox PASS: 8 deterministic cases with exact boundaries; soft budget");
+    puts("Executor budget PASS: deterministic cases with exact boundaries; soft budget");
 }
 
 /* M9.1 origin classification: overflow first, then PC in the loaded text,
@@ -2906,14 +2765,8 @@ static void crash_tests(void)
     roundie_elf_crash_report_t report;
     assert(!roundie_elf_crash_last(&report) && crash_valid() && crash_retained.loaded == 0);
 
-    runtime_mode = 0;
-    memset(runtime_callbacks, 0, sizeof(runtime_callbacks));
-    value_count = 0;
-    roundie_elf_set_allowed(true);
-    assert(roundie_elf_prepare());
-    uint32_t generation = status.instance;
     unsigned digests_before = digests;
-    assert(roundie_elf_execute(fixture, fixture_size));
+    uint32_t generation = plain_load(PLAIN_OK);
     assert(status.state == ROUNDIE_ELF_RUNNING && digests == digests_before + 1);
     assert(crash_valid() && crash_retained.loaded == 1 && crash_retained.fault == 0);
     const roundie_elf_crash_context_t *context = &crash_retained.context;
@@ -2967,8 +2820,7 @@ static void crash_tests(void)
     roundie_elf_crash_fault(&fault);
     roundie_elf_crash_boot();
     assert(roundie_elf_crash_fresh() && roundie_elf_crash_attributed_digest(true) == NULL);
-    assert(roundie_elf_prepare());
-    assert(roundie_elf_execute(fixture, fixture_size));
+    plain_load(PLAIN_OK);
     assert(crash_retained.loaded == 1 && crash_retained.fault == 0 &&
            crash_retained.context.instance == status.instance);
     control_step(ROUNDIE_ELF_STOP);
@@ -2998,134 +2850,6 @@ static void crash_tests(void)
     crash_classify_tests();
     puts("ELF crash record PASS: context, panic details, restart persistence, torn record, address map, "
          "phase, origin classification");
-}
-
-static void runtime_tests(const char *path)
-{
-    FILE *source = fopen(path, "rb");
-    assert(source != NULL);
-    fixture_size = fread(fixture, 1, sizeof(fixture), source);
-    assert(fclose(source) == 0);
-    assert(roundie_elf_submit(fixture, fixture_size) == ESP_ERR_INVALID_ARG);
-    clock_leak_tests();
-    wait_hint_tests();
-    budget_tests();
-    crash_tests();
-    for (runtime_mode = 0; runtime_mode <= 11; runtime_mode++) {
-        memset(runtime_callbacks, 0, sizeof(runtime_callbacks));
-        value_count = 0;
-        roundie_elf_set_allowed(true);
-        assert(roundie_elf_prepare());
-        uint32_t generation = status.instance;
-        assert(roundie_elf_execute(fixture, fixture_size));
-        if (runtime_mode >= 1 && runtime_mode <= 4) {
-            assert(status.state == ROUNDIE_ELF_UNLOADED && status.error[0] != '\0');
-            assert(runtime_callbacks[6] == (runtime_mode <= 2 ? 1U : 0U));
-            assert(runtime_callbacks[5] == (runtime_mode == 2 ? 1U : 0U));
-        } else {
-            assert(status.state == ROUNDIE_ELF_RUNNING && live_bytes != 0);
-            assert(runtime_callbacks[0] == 1 && runtime_callbacks[1] == 1);
-            assert(roundie_elf_control(generation, ROUNDIE_ELF_RESUME) == ESP_ERR_INVALID_STATE);
-            assert(roundie_elf_post(generation - 1, 0) == ESP_ERR_INVALID_STATE);
-            for (uint32_t i = 0; i < ROUNDIE_ELF_EVENT_CAPACITY; i++) {
-                assert(roundie_elf_post(generation, i) == ESP_OK);
-            }
-            assert(roundie_elf_post(generation, 9) == ESP_ERR_NO_MEM);
-            current_task = (void *)2;
-            roundie_elf_step(esp_timer_get_time());
-            assert(runtime_callbacks[2] == 0);
-            current_task = (void *)1;
-            for (uint32_t i = 0; i < ROUNDIE_ELF_EVENT_CAPACITY; i++) {
-                roundie_elf_step(esp_timer_get_time());
-            }
-            if (runtime_mode == 5 || runtime_mode == 10) {
-                assert(status.state == ROUNDIE_ELF_UNLOADED);
-                assert(value_count == 1);
-            } else {
-                assert(value_count == ROUNDIE_ELF_EVENT_CAPACITY);
-                for (unsigned i = 0; i < value_count; i++) {
-                    assert(values[i] == i);
-                }
-                assert(post_event(generation, REP2_EVENT_TIMER, status.timer_handle, mock_clock) == ESP_OK);
-                assert(post_event(generation, REP2_EVENT_TIMER, status.timer_handle, mock_clock) == ESP_OK);
-                assert(mailbox.count == 1 && mailbox.coalesced == 1);
-                assert(roundie_elf_post(generation, 42) == ESP_OK);
-                control_step(ROUNDIE_ELF_SUSPEND); /* Serviceable with queued events. */
-                if (runtime_mode == 6) {
-                    assert(status.state == ROUNDIE_ELF_UNLOADED);
-                } else {
-                    assert(status.state == ROUNDIE_ELF_SUSPENDED && mailbox.count == 0);
-                    assert(roundie_elf_control(generation, ROUNDIE_ELF_SUSPEND) == ESP_ERR_INVALID_STATE);
-                    assert(roundie_elf_post(generation, 8) == ESP_ERR_INVALID_STATE);
-                    unsigned callbacks_before = status.callbacks;
-                    mock_clock += 1000000;
-                    roundie_elf_step(esp_timer_get_time());
-                    assert(status.callbacks == callbacks_before);
-                    if (runtime_mode != 11) {
-                        control_step(ROUNDIE_ELF_RESUME);
-                    }
-                    if (runtime_mode == 7) {
-                        assert(status.state == ROUNDIE_ELF_UNLOADED);
-                    } else {
-                        if (runtime_mode != 11) {
-                            mock_clock += 300000;
-                            roundie_elf_step(esp_timer_get_time());
-                            assert(status.timers_delivered == 1);
-                        }
-                        control_step(ROUNDIE_ELF_STOP); /* Both running and suspended. */
-                        assert(status.state == (runtime_mode == 8 ? ROUNDIE_ELF_UNLOADED : ROUNDIE_ELF_STOPPED));
-                        assert(roundie_elf_post(generation, 1) == ESP_ERR_INVALID_STATE);
-                        if (status.state != ROUNDIE_ELF_UNLOADED) {
-                            control_step(ROUNDIE_ELF_STOP); /* Idempotent, no callback duplication. */
-                            assert(runtime_callbacks[5] == 1);
-                            control_step(ROUNDIE_ELF_UNLOAD);
-                        }
-                    }
-                }
-            }
-        }
-        assert(status.state == ROUNDIE_ELF_UNLOADED && live_bytes == 0 && allocations_live == 0);
-        assert(rep_abi_v2(2) == NULL && runtime_api->timer_cancel(generation, old_timer) == -1);
-        unsigned callbacks_before = status.callbacks;
-        control_step(ROUNDIE_ELF_UNLOAD);
-        assert(status.callbacks == callbacks_before);
-        roundie_elf_status_t result;
-        roundie_elf_status(&result);
-        assert(result.resources_outstanding == 0 && result.queue_depth == 0);
-        assert(result.timer_handle == 0 && result.subscriptions == 0);
-        assert(result.before.internal_free == result.after.internal_free);
-        assert(roundie_elf_post(generation, 42) == ESP_ERR_INVALID_STATE);
-        roundie_elf_step(esp_timer_get_time());
-        assert(status.callbacks == callbacks_before);
-    }
-    puts("ABI2 production lifecycle/events/resources PASS: 12 bounded modes; no Xtensa execution on host");
-}
-
-static void abi4_load(unsigned app_mode, const unsigned char *bytes, size_t size)
-{
-    abi4_mode = app_mode;
-    memset(abi4_calls, 0, sizeof(abi4_calls));
-    memset(&abi4_data, 0, sizeof(abi4_data));
-    roundie_elf_set_allowed(true);
-    assert(roundie_elf_prepare());
-    assert(roundie_elf_execute(bytes, size));
-}
-
-/* Unloaded with nothing left: memory, handles, events, ELF image. */
-static void abi4_unloaded(uint32_t generation)
-{
-    assert(status.state == ROUNDIE_ELF_UNLOADED && live_bytes == 0 && allocations_live == 0);
-    roundie_elf_status_t result;
-    roundie_elf_status(&result);
-    assert(result.resources_outstanding == 0 && result.queue_depth == 0 && result.alloc_bytes == 0);
-    assert(core4.phase == REP4_PHASE_IDLE && rep4_handles_count(&core4.handles, generation) == 0);
-    assert(!rep4_core_next(&core4, &abi4_data.events[0]));
-    /* No call path into the unloaded instance: the table refuses its id. */
-    abi4_data.limits.struct_size = sizeof(abi4_data.limits);
-    assert(abi4_core->limits(generation, &abi4_data.limits) == REP_ERR_INVALID);
-    unsigned callbacks = status.callbacks;
-    roundie_elf_step(esp_timer_get_time());
-    assert(status.callbacks == callbacks);
 }
 
 static const rep_event_v4_t *abi4_find(rep_handle_t handle)
@@ -4815,9 +4539,127 @@ static void abi4_runtime_tests(const char *path)
     puts("ABI4 core v1 lifecycle/timers/suspend/stop order/stale handles/launch check PASS; host only");
 }
 
+/* Every lifecycle callback failing in turn, permission withdrawn inside a
+ * callback, and a stop without a resume. */
+static void runtime_tests(void)
+{
+    wait_hint_tests();
+    budget_tests();
+    crash_tests();
+    for (unsigned fail = PLAIN_OK; fail <= PLAIN_CASES; fail++) {
+        const bool stop_suspended = fail == PLAIN_CASES;
+        uint32_t generation = plain_load(stop_suspended ? PLAIN_OK : (plain_fail_t)fail);
+        if (fail == PLAIN_INIT || fail == PLAIN_START) {
+            assert(status.state == ROUNDIE_ELF_UNLOADED && status.error[0] != '\0');
+            assert(abi4_calls[6] == 1);
+            assert(abi4_calls[5] == (fail == PLAIN_START ? 1U : 0U));
+        } else {
+            assert(status.state == ROUNDIE_ELF_RUNNING && live_bytes != 0);
+            assert(abi4_calls[0] == 1 && abi4_calls[1] == 1);
+            assert(roundie_elf_control(generation, ROUNDIE_ELF_RESUME) == ESP_ERR_INVALID_STATE);
+            assert(roundie_elf_control(generation - 1, ROUNDIE_ELF_STOP) == ESP_ERR_INVALID_STATE);
+            mock_clock += PLAIN_PERIOD_US;
+            current_task = (void *)2;
+            roundie_elf_step(esp_timer_get_time());
+            assert(abi4_calls[2] == 0);
+            current_task = (void *)1;
+            roundie_elf_step(esp_timer_get_time());
+            roundie_elf_step(esp_timer_get_time()); /* a revocation unloads here */
+            assert(abi4_calls[2] == 1);
+            if (fail == PLAIN_EVENT || fail == PLAIN_REVOKE) {
+                assert(status.state == ROUNDIE_ELF_UNLOADED);
+            } else {
+                mock_clock += PLAIN_PERIOD_US; /* due while suspending */
+                control_step(ROUNDIE_ELF_SUSPEND);
+                if (fail == PLAIN_SUSPEND) {
+                    assert(status.state == ROUNDIE_ELF_UNLOADED);
+                } else {
+                    assert(status.state == ROUNDIE_ELF_SUSPENDED);
+                    assert(roundie_elf_control(generation, ROUNDIE_ELF_SUSPEND) == ESP_ERR_INVALID_STATE);
+                    unsigned callbacks_before = status.callbacks;
+                    mock_clock += 1000000;
+                    roundie_elf_step(esp_timer_get_time());
+                    assert(status.callbacks == callbacks_before);
+                    if (!stop_suspended) {
+                        control_step(ROUNDIE_ELF_RESUME);
+                    }
+                    if (fail == PLAIN_RESUME) {
+                        assert(status.state == ROUNDIE_ELF_UNLOADED);
+                    } else {
+                        control_step(ROUNDIE_ELF_STOP); /* Both running and suspended. */
+                        assert(status.state == (fail == PLAIN_STOP ? ROUNDIE_ELF_UNLOADED : ROUNDIE_ELF_STOPPED));
+                        if (status.state != ROUNDIE_ELF_UNLOADED) {
+                            control_step(ROUNDIE_ELF_STOP); /* Idempotent, no callback duplication. */
+                            assert(abi4_calls[5] == 1);
+                            control_step(ROUNDIE_ELF_UNLOAD);
+                        }
+                    }
+                }
+            }
+        }
+        assert(fail == PLAIN_OK || stop_suspended || fail == PLAIN_REVOKE || status.error[0] != '\0');
+        abi4_unloaded(generation);
+        unsigned callbacks_before = status.callbacks;
+        control_step(ROUNDIE_ELF_UNLOAD);
+        assert(status.callbacks == callbacks_before);
+        roundie_elf_status_t result;
+        roundie_elf_status(&result);
+        assert(result.resources_outstanding == 0 && result.queue_depth == 0);
+        assert(result.before.internal_free == result.after.internal_free);
+    }
+    plain_fail = PLAIN_OK;
+    puts("Production lifecycle/failures/resources PASS; no Xtensa execution on host");
+}
+
+/* The load path: allocator, relocator, loader init, descriptor and policy
+ * failures, and repeated load and unload. */
+static void load_tests(void)
+{
+    for (mode = 0; mode <= 7; mode++) {
+        roundie_elf_set_allowed(true);
+        assert(roundie_elf_prepare());
+        assert(!roundie_elf_prepare());
+        current_task = (void *)2;
+        assert(!roundie_elf_execute(fixture, fixture_size));
+        current_task = (void *)1;
+        abi4_mode = ABI4_PLAIN;
+        plain_fail = mode == 6 ? PLAIN_INIT : PLAIN_OK;
+        memset(abi4_calls, 0, sizeof(abi4_calls));
+        fail_alloc = mode == 1;
+        assert(roundie_elf_execute(fixture, fixture_size));
+        fail_alloc = false;
+        assert(!roundie_elf_execute(fixture, fixture_size)); /* double execution */
+        uint32_t generation = status.instance;
+        if (mode == 0) {
+            assert(status.state == ROUNDIE_ELF_RUNNING && status.error[0] == 0 && roundie_elf_busy());
+            control_step(ROUNDIE_ELF_STOP);
+            control_step(ROUNDIE_ELF_UNLOAD);
+        }
+        assert(!roundie_elf_busy() && allocations_live == 0 && live_bytes == 0);
+        roundie_elf_status_t result;
+        roundie_elf_status(&result);
+        assert(result.alloc_bytes == 0);
+        if (mode == 0) {
+            assert(result.executed && result.app_result == 0 && result.alloc_peak == 128);
+            assert(result.before.internal_free == result.after.internal_free);
+        } else {
+            assert(!result.executed && result.error[0] != 0);
+            assert(mode != 6 || result.app_result == -7);
+        }
+        assert(generation != 0);
+    }
+    mode = 0;
+    roundie_elf_set_allowed(true);
+    for (unsigned i = 0; i < 5; i++) {
+        uint32_t generation = plain_load(PLAIN_OK);
+        plain_unload(generation);
+    }
+    assert(abi4_core->limits(plain_previous, &abi4_data.limits) == REP_ERR_INVALID);
+}
+
 int main(int argc, char **argv)
 {
-    assert(argc == 3 || argc == 4);
+    assert(argc == 2);
     FILE *source = fopen(argv[1], "rb");
     assert(source != NULL);
     fixture_size = fread(fixture, 1, sizeof(fixture), source);
@@ -4840,54 +4682,25 @@ int main(int argc, char **argv)
     assert(!roundie_elf_prepare()); /* Default denied: Safe Mode/pending boot. */
     roundie_elf_set_allowed(true);
     roundie_elf_bind_executor((void *)1);
-    for (mode = 0; mode <= 7; mode++) {
-        roundie_elf_set_allowed(true);
-        assert(roundie_elf_prepare());
-        assert(!roundie_elf_prepare());
-        current_task = (void *)2;
-        assert(!roundie_elf_execute(fixture, fixture_size));
-        current_task = (void *)1;
-        fail_alloc = mode == 1;
-        assert(roundie_elf_execute(fixture, fixture_size));
-        fail_alloc = false;
-        assert(!roundie_elf_busy() && allocations_live == 0 && live_bytes == 0);
-        assert(!roundie_elf_execute(fixture, fixture_size)); /* double execution/unload */
-        roundie_elf_status_t result;
-        roundie_elf_status(&result);
-        assert(result.alloc_bytes == 0);
-        if (mode == 0 || mode == 6) {
-            assert(result.executed && result.app_result == (mode == 6 ? -7 : 42));
-            assert(result.alloc_peak == 128 && result.error[0] == 0);
-            assert(result.before.internal_free == result.after.internal_free);
-        } else {
-            assert(!result.executed && result.error[0] != 0);
-        }
-    }
-    mode = 0;
-    roundie_elf_set_allowed(true);
-    for (unsigned i = 0; i < 5; i++) {
-        assert(roundie_elf_prepare());
-        assert(roundie_elf_execute(fixture, fixture_size));
-        assert(live_bytes == 0 && allocations_live == 0);
-    }
-    assert(rep_abi_v1(1) == NULL && app_api->release(previous_instance, (void *)1) == -1);
+    load_tests();
     assert(roundie_elf_prepare());
     assert(roundie_elf_execute(NULL, 0));
     assert(!roundie_elf_busy());
     fail_queue = true;
-    assert(roundie_elf_submit(fixture, fixture_size) == ESP_ERR_NO_MEM);
+    assert(roundie_elf_start(fixture, fixture_size) == ESP_ERR_NO_MEM);
     fail_queue = false;
     fail_task = true;
-    assert(roundie_elf_submit(fixture, fixture_size) == ESP_ERR_NO_MEM);
+    assert(roundie_elf_start(fixture, fixture_size) == ESP_ERR_NO_MEM);
     fail_task = false;
     fail_send = true;
-    assert(roundie_elf_submit(fixture, fixture_size) == ESP_ERR_INVALID_STATE);
+    assert(roundie_elf_start(fixture, fixture_size) == ESP_ERR_INVALID_STATE);
     fail_send = false;
     /* M9.1: an executor whose stack guard did not arm refuses every load. */
     atomic_store(&guard_state, GUARD_FAILED);
-    assert(roundie_elf_submit(fixture, fixture_size) == ESP_ERR_NOT_SUPPORTED);
+    assert(roundie_elf_start(fixture, fixture_size) == ESP_ERR_NOT_SUPPORTED);
     assert(!roundie_elf_busy() && !roundie_elf_input_busy());
     atomic_store(&guard_state, GUARD_PENDING);
+    abi4_mode = 1; /* the executor cases need an instance that ends by itself */
     executor_once(false);
     executor_once(true);
     wait_tests();
@@ -4900,13 +4713,12 @@ int main(int argc, char **argv)
     executor_after_sleep(false);
     executor_after_sleep(true);
     roundie_elf_set_allowed(false);
-    assert(roundie_elf_submit(fixture, fixture_size) == ESP_ERR_INVALID_STATE);
+    assert(roundie_elf_start(fixture, fixture_size) == ESP_ERR_INVALID_STATE);
     assert(!roundie_elf_busy() && allocations_live == 0);
-    runtime_tests(argv[2]);
-    if (argc == 4) {
-        abi4_runtime_tests(argv[3]);
-    }
-    printf("ELF production validation/lifecycle PASS; loads=%u deinit=%u callbacks=%u\n",
-           load_count, deinit_count, callback_count);
+    mode = 0;
+    runtime_tests();
+    abi4_runtime_tests(argv[1]);
+    printf("ELF production validation/lifecycle PASS; loads=%u deinit=%u\n",
+           load_count, deinit_count);
     return 0;
 }
