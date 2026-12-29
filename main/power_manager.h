@@ -55,6 +55,12 @@ void roundie_power_battery_alert(uint8_t alert);
 /* Any task: turns a screen that is off back on, as the battery alert does
  * (a system notification is about to be shown). */
 void roundie_power_wake_screen(void);
+/* esp_timer time of the last light sleep wake made for a deadline or alarm,
+ * 0 without one. */
+int64_t roundie_power_deadline_wake_us(void);
+/* The notification was raised `ms` after that wake (reported in RW1 status:
+ * the log line of that moment is lost while USB comes back). */
+void roundie_power_deadline_alerted(uint32_t ms);
 /* Completed light sleeps since boot. */
 uint32_t roundie_power_light_sleeps(void);
 /* Completed light sleeps since boot: their total time, wakes by the timer

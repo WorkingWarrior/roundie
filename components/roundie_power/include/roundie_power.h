@@ -91,5 +91,10 @@ void roundie_power_sleep_entered(roundie_power_t *power);
 void roundie_power_woke(roundie_power_t *power, int64_t now_us, bool user_wake);
 
 roundie_power_refusal_t roundie_power_sleep_refusal(const roundie_power_conditions_t *conditions);
+/* The sleep's timer: `limit_s` seconds (0: none), brought forward to a
+ * deadline due in `due_us` (negative: none). At least 1 s for a due one.
+ * *for_deadline: the timer wake is the deadline's, not the limit's. 0: no
+ * timer. */
+uint64_t roundie_power_sleep_timer_us(uint32_t limit_s, int64_t due_us, bool *for_deadline);
 const char *roundie_power_state_name(roundie_power_state_t state);
 const char *roundie_power_refusal_name(roundie_power_refusal_t refusal);

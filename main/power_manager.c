@@ -222,11 +222,8 @@ static void light_sleep(roundie_board_t *board, uint32_t limit_s)
     /* Every sleep (menu, safety, diagnostics) wakes by the next armed deadline
      * or alarm: a timer wake keeps the screen off, and the notification turns
      * it on (section 12.11). At least 1 s, for one that is already due. */
-    uint64_t timer_us = (uint64_t)limit_s * 1000000U;
-    int64_t due_us = roundie_elf_deadline4_until_us();
-    if (due_us >= 0 && (timer_us == 0 || (uint64_t)due_us < timer_us)) {
-        timer_us = due_us > 1000000 ? (uint64_t)due_us : 1000000U;
-    }
+    bool for_deadline = false;
+    uint64_t timer_us = roundie_power_sleep_timer_us(limit_s, roundie_elf_deadline4_until_us(), &for_deadline);
     if (error == ESP_OK && timer_us > 0) {
         error = esp_sleep_enable_timer_wakeup(timer_us);
     }
@@ -246,7 +243,15 @@ static void light_sleep(roundie_board_t *board, uint32_t limit_s)
     /* Only a pure timer wake keeps the screen off; a failure shows it. */
     bool timer_only = causes == (1U << ESP_SLEEP_WAKEUP_TIMER);
     bool user_wake = error != ESP_OK || !timer_only;
+    /* A wake for a deadline or alarm, not a technical one (the safety limit). */
+    bool deadline_wake = error == ESP_OK && timer_only && for_deadline;
+    int64_t woke_us = esp_timer_get_time();
     portENTER_CRITICAL(&roundie_power_shared.lock);
+    if (deadline_wake) {
+        roundie_power_shared.deadline_wakes++;
+        roundie_power_shared.deadline_alert_ms = 0;
+        roundie_power_shared.last_deadline_wake_us = woke_us;
+    }
     roundie_power_shared.wake_causes = causes;
     roundie_power_shared.last_sleep_us = slept_us;
     if (error == ESP_OK) {
@@ -482,6 +487,21 @@ uint32_t roundie_power_light_sleeps(void)
     return sleeps;
 }
 
+int64_t roundie_power_deadline_wake_us(void)
+{
+    portENTER_CRITICAL(&roundie_power_shared.lock);
+    int64_t woke = roundie_power_shared.last_deadline_wake_us;
+    portEXIT_CRITICAL(&roundie_power_shared.lock);
+    return woke;
+}
+
+void roundie_power_deadline_alerted(uint32_t ms)
+{
+    portENTER_CRITICAL(&roundie_power_shared.lock);
+    roundie_power_shared.deadline_alert_ms = ms;
+    portEXIT_CRITICAL(&roundie_power_shared.lock);
+}
+
 void roundie_power_sleep_counters(roundie_power_sleep_counters_t *counters)
 {
     portENTER_CRITICAL(&roundie_power_shared.lock);
@@ -655,6 +675,8 @@ void roundie_power_command(char *line, bool discard)
     bool bound = roundie_power_shared.board != NULL;
     unsigned brightness = roundie_power_shared.brightness;
     roundie_pm_t pm = roundie_power_shared.pm;
+    uint32_t deadline_wakes = roundie_power_shared.deadline_wakes;
+    uint32_t deadline_alert_ms = roundie_power_shared.deadline_alert_ms;
     uint32_t owners = 0;
     uint32_t held = roundie_power_inhibit_held(&roundie_power_shared.inhibitors, &owners);
     uint32_t kinds = roundie_power_inhibit_active(&roundie_power_shared.inhibitors);
@@ -671,7 +693,7 @@ void roundie_power_command(char *line, bool discard)
         "\"pm\":\"%s\",\"pm_from\":\"%s\",\"pm_age_ms\":%" PRId64 ",\"transitions\":%" PRIu32 ","
         "\"rejected\":%" PRIu32 ",\"attempts\":%" PRIu32 ",\"refused\":%" PRIu32 ",\"last_refusal\":\"%s\","
         "\"admission\":\"%s\",\"light_sleeps\":%" PRIu32 ",\"user_wakes\":%" PRIu32 ",\"timer_wakes\":%" PRIu32 ","
-        "\"sleep_errors\":%" PRIu32 ",\"t_active_ms\":%" PRId64 ",\"t_screen_off_ms\":%" PRId64 ","
+        "\"deadline_wakes\":%" PRIu32 ",\"deadline_alert_ms\":%" PRIu32 ",\"sleep_errors\":%" PRIu32 ",\"t_active_ms\":%" PRId64 ",\"t_screen_off_ms\":%" PRId64 ","
         "\"t_light_sleep_ms\":%" PRId64 ",\"t_pending_ms\":%" PRId64 ",\"t_resuming_ms\":%" PRId64 ","
         "\"suspend_ms\":%" PRId64 ",\"suspend_max_ms\":%" PRId64 ",\"resume_ms\":%" PRId64 ",\"resume_max_ms\":%" PRId64 ","
         "\"inhibitors\":%" PRIu32 ",\"inhibit_kinds\":%" PRIu32 ",\"inhibit_owners\":%" PRIu32 ","
@@ -685,7 +707,7 @@ void roundie_power_command(char *line, bool discard)
         roundie_pm_state_name(pm.state), roundie_pm_state_name(pm.last_from),
         (now_us - pm.last_transition_us) / 1000, pm.transitions, pm.rejected, pm.attempts, pm.refused,
         roundie_power_refusal_name(pm.last_refusal), roundie_power_refusal_name(admission), pm.light_sleeps,
-        pm.user_wakes, pm.timer_wakes, pm.sleep_errors,
+        pm.user_wakes, pm.timer_wakes, deadline_wakes, deadline_alert_ms, pm.sleep_errors,
         roundie_pm_time_in(&pm, ROUNDIE_PM_ACTIVE, now_us) / 1000,
         roundie_pm_time_in(&pm, ROUNDIE_PM_SCREEN_OFF, now_us) / 1000,
         roundie_pm_time_in(&pm, ROUNDIE_PM_LIGHT_SLEEP, now_us) / 1000,

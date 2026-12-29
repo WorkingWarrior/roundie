@@ -241,8 +241,23 @@ static void next_deadline(void)
     puts("next deadline: PASS");
 }
 
+static void sleep_timer(void)
+{
+    bool deadline = true;
+    assert(roundie_power_sleep_timer_us(300, -1, &deadline) == 300000000U && !deadline);
+    assert(roundie_power_sleep_timer_us(0, -1, &deadline) == 0 && !deadline);
+    assert(roundie_power_sleep_timer_us(300, 80000000, &deadline) == 80000000U && deadline);
+    assert(roundie_power_sleep_timer_us(0, 80000000, &deadline) == 80000000U && deadline);
+    assert(roundie_power_sleep_timer_us(60, 80000000, &deadline) == 60000000U && !deadline);
+    assert(roundie_power_sleep_timer_us(60, 60000000, &deadline) == 60000000U && !deadline);
+    assert(roundie_power_sleep_timer_us(300, 0, &deadline) == 1000000U && deadline); /* overdue */
+    assert(roundie_power_sleep_timer_us(300, 500, &deadline) == 1000000U && deadline);
+    puts("sleep timer: PASS");
+}
+
 int main(void)
 {
+    sleep_timer();
     next_deadline();
     timeout_and_touch_wake();
     keep_display_and_disabled_timeout();
