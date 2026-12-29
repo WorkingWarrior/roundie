@@ -57,3 +57,12 @@ REP4_RUNTIME_HIDDEN int memcmp(const void *left, const void *right, size_t lengt
     }
     return 0;
 }
+
+/* The vtable slot of a pure virtual C++ function. Without a C++ runtime the
+ * reference would be an import; a call, only possible on an object under
+ * construction or already destroyed, traps. */
+void __cxa_pure_virtual(void) __attribute__((visibility("hidden"), noreturn));
+void __cxa_pure_virtual(void)
+{
+    __builtin_trap();
+}

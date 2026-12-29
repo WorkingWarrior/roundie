@@ -381,6 +381,30 @@ until then one package targets one binary target.
 - Text is UTF-8 with an explicit length; output text is NUL-terminated within
   its capacity.
 
+**C++ profile of the SDK (2026-12-29, owner's decision).** `Rep4App.cmake`
+builds C++ sources as C++20 with `-fno-exceptions -fno-rtti
+-fno-threadsafe-statics -fno-use-cxa-atexit`; C stays C11 and the firmware
+stays C. There is no C++ runtime and the loader runs no constructors, so:
+
+- Static objects need constant initialisation (`constinit` states it).
+- Virtual functions and interfaces work. `rep4_runtime.c` supplies
+  `__cxa_pure_virtual` (it traps). A virtual destructor references
+  `operator delete`, which does not exist: leave it out or declare a class
+  `operator delete`.
+- These headers were compiled alone with the Xtensa GCC 15.2.0 profile:
+  `<array> <algorithm> <atomic> <bit> <bitset> <charconv> <chrono> <compare>
+  <concepts> <coroutine> <cstddef> <cstdint> <cstring> <functional>
+  <initializer_list> <iterator> <limits> <memory> <new> <numbers> <numeric>
+  <optional> <ranges> <ratio> <source_location> <span> <string_view> <tuple>
+  <type_traits> <utility> <variant>`. Compiling a header does not make all of
+  it usable: whatever needs the C++ library at run time (allocation,
+  exceptions, for example `optional::value()`) stays an import, and the
+  validator refuses it.
+
+`examples/rep4_cpp_elf` exercises virtual dispatch through constant-initialised
+objects, a concept, `std::span`, `std::array`, designated initialisers and
+`consteval`. It passes the host validator; it has **not** run on a board.
+
 ### 4.5 Headers (SPECIFIED)
 
 Public headers compile without warnings as C11, C17, C23, C++17 and C++20 with
