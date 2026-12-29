@@ -298,7 +298,7 @@ Użytkownik przyjął wnioski [przeglądu zgodności architektury](architecture-
 
 ## Kampania wydajności i współbieżności przed zamrożeniem ABI 4
 
-**Decyzje użytkownika (2026-12-30, „tak na wszystko”).** Krótka kampania: jeden przebieg ok. 10 minut ze wszystkimi usługami na 1.85B, bez długich testów; po niej zamrożenie ABI 4 na podstawie 1.85B (1.75C zapisana jako niesprawdzona). Osobny przełącznik mikrofonu per aplikacja i sprawdzanie wymagań w Managerze przed wysłaniem paczki są odłożone. Zamrożenie czeka jeszcze na odpowiedź, czy otwarte błędy (`gyro-rest`, błędy audio z soaku) go nie blokują.
+**Decyzje użytkownika (2026-12-30).** Krótka kampania: jeden przebieg ok. 10 minut ze wszystkimi usługami na 1.85B, bez długich testów. **ABI 4 po niej nie jest zamrażane** (późniejsza odpowiedź użytkownika): najpierw przyczyny `gyro-rest` i błędów audio, krótką diagnostyką i poprawkami, bez długich przebiegów; 1.75C niesprawdzona. Osobny przełącznik mikrofonu per aplikacja i sprawdzanie wymagań w Managerze przed wysłaniem paczki są odłożone. Projekt sieci i HTTP robi osobny wątek.
 
 **Kryteria przebiegu (zapisane przed pomiarem).** `rep4_allsvc10`: 0 FAIL w raporcie; 0 underrunów i overrunów audio; 0 zgubionych zdarzeń; 0 przekroczeń budżetu callbacka; największa przerwa zadania GUI (watchdog, RS1 `IOSTAT`, od gotowości aplikacji do końca przebiegu) ≤ 51 ms; minimum wolnej pamięci wewnętrznej ≥ 65536 B; po wyładowaniu pamięć wraca (±1 KB wewnętrznej, PSRAM bez ubytku); brak resetu, `app_faults` 0.
 
