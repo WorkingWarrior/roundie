@@ -2098,8 +2098,9 @@ until acknowledged. Every light sleep (menu "Uśpij", safety, diagnostics)
 sets its timer to the next armed deadline or alarm; the timer wake keeps the
 screen off and the notification then turns it on (2026-12-29; the first
 version refused only timed diagnostic sleeps, so "Uśpij" could delay one by up
-to the safety wake). Not yet run on a device: timer light sleep is not
-authorised for tests (PENDING).
+to the safety wake). Run once on the 1.85B with the user's permission
+(2026-12-29, 0.3.242): `SLEEP 600` with an alarm due 80 s later woke by the
+timer after 79 991 ms and the screen was on.
 A firing deadline turns a screen that is off back on (the power manager's
 screen-on request, as for the battery alert). Not done: the tone is not
 repeated, and `cancel` after fire returns `REP_ERR_STALE` without a reason.
