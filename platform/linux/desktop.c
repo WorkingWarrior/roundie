@@ -29,6 +29,7 @@
 #include "roundie_elf_ui.h"
 #include "roundie_elf_draw.h"
 #include "roundie_elf_random.h"
+#include "roundie_elf_deadline.h"
 #include <sys/random.h>
 #include "roundie_elf_audio.h"
 #include "rep/rep4_power.h"
@@ -1802,6 +1803,9 @@ static int run_core(SDL_Window *window, vk_present_t *present)
     roundie_elf_draw4_set_resource_reader(roundie_packages_resource_read);
     roundie_elf_draw4_configure(ROUNDIE_UI_WIDTH, ROUNDIE_UI_HEIGHT);
     roundie_elf_random4_configure(desktop_random);
+    static roundie_deadline_table_t deadline_table; /* not kept across runs */
+    static const roundie_elf_deadline_port_t deadline_port = {roundie_time_us, NULL, NULL, NULL};
+    roundie_elf_deadline4_configure(&deadline_port, &deadline_table);
     roundie_elf_power4_configure(REP_POWER_F_LEASE_KEEP_SCREEN_ON | REP_POWER_F_LEASE_BRIGHTNESS);
     roundie_power_gui_bind(gui.board, &brightness_percent, roundie_time_us());
     /* The firmware's time startup (main.c): zone, then wall clock, then the

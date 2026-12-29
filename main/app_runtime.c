@@ -8,6 +8,7 @@
 #include "esp_timer.h"
 #include "roundie_boot_guard.h"
 #include "roundie_elf.h"
+#include "roundie_elf_deadline.h"
 #include "roundie_ota.h"
 #include "esp_log.h"
 #include "rep/rep_storage_v1.h"
@@ -221,6 +222,7 @@ int roundie_packages_execute(const char *id, uint8_t *bytes, size_t size, uint16
     char directory[sizeof(ROUNDIE_APP_DATA_DIRECTORY) + ROUNDIE_PACKAGE_ID + 1];
     snprintf(directory, sizeof(directory), "%s/%s", ROUNDIE_APP_DATA_DIRECTORY, id);
     roundie_elf_storage4_bind(abi == 4 ? directory : NULL);
+    roundie_elf_deadline4_bind(abi == 4 ? id : NULL, elf_digest);
     roundie_boot_app_loaded(id, elf_digest);
     esp_err_t error = abi == 1 ? roundie_elf_submit(bytes, size) : roundie_elf_start(bytes, size);
     if (error != ESP_OK) {

@@ -15,6 +15,7 @@
 #include "freertos/FreeRTOS.h"
 #include "psa/crypto.h"
 #include "roundie_elf.h"
+#include "roundie_elf_deadline.h"
 #include "roundie_package_format.h"
 #include "rep/rep4_storage.h"
 #include "roundie_app_ui.h"
@@ -163,6 +164,7 @@ static esp_err_t operate(const roundie_ota_command_t *command, bool start)
         }
         /* A development ELF of ABI 4 gets one shared private directory. */
         roundie_elf_storage4_bind(start ? ROUNDIE_APP_DATA_DIRECTORY "/dev-elf" : NULL);
+        roundie_elf_deadline4_bind(NULL, NULL); /* not a package */
         esp_err_t error = start ? roundie_elf_start(bytes, size) : roundie_elf_submit(bytes, size);
         if (error != ESP_OK) {
             heap_caps_free(bytes);

@@ -134,6 +134,11 @@ esp_err_t roundie_elf_submit(uint8_t *bytes, size_t size)
     return ESP_OK;
 }
 static char storage4_directory[128];
+void roundie_elf_deadline4_bind(const char *package, const uint8_t digest[32])
+{
+    assert(package == NULL && digest == NULL);
+}
+
 void roundie_elf_storage4_bind(const char *directory)
 {
     snprintf(storage4_directory, sizeof(storage4_directory), "%s", directory != NULL ? directory : "");

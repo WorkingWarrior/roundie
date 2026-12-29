@@ -47,6 +47,8 @@
 #include "roundie_elf_ui.h"
 #include "roundie_elf_draw.h"
 #include "roundie_elf_random.h"
+#include "roundie_elf_deadline.h"
+#include "roundie_clock_port.h"
 #include "roundie_packages.h"
 #include "roundie_motion_sampler.h"
 #include "watchdog_gap.h"
@@ -140,6 +142,65 @@ static bool gui_wake_isr(void)
         (void)xSemaphoreGiveFromISR(semaphore, &woken);
     }
     return woken == pdTRUE;
+}
+#endif
+
+#if CONFIG_ROUNDIE_APP_RUNTIME
+/* ABI 4 time and deadline services (section 12.11). The table is kept
+ * across a software restart; the timer wakes the GUI task, which fires. */
+static RTC_NOINIT_ATTR roundie_deadline_table_t deadline_table;
+static esp_timer_handle_t deadline_timer;
+
+static void deadline_due(void *context)
+{
+    (void)context;
+    gui_wake();
+}
+
+static void deadline_schedule(int64_t delay_us)
+{
+    if (deadline_timer == NULL) {
+        return;
+    }
+    (void)esp_timer_stop(deadline_timer); /* not running is not an error here */
+    if (delay_us >= 0) {
+        esp_err_t error = esp_timer_start_once(deadline_timer, (uint64_t)delay_us + 1000U);
+        if (error != ESP_OK) {
+            ESP_LOGE("deadline", "timer: %s", esp_err_to_name(error));
+        }
+    }
+}
+
+static bool deadline_wall(uint32_t *days, uint32_t *ms_of_day, int64_t *utc_seconds)
+{
+    roundie_elf_clock_t clock;
+    if (!roundie_local_time_sample(&clock, utc_seconds)) {
+        return false;
+    }
+    *days = clock.days;
+    *ms_of_day = clock.ms_of_day;
+    return true;
+}
+
+/* The system's alert: the tone preempts an application's audio stream. */
+static void deadline_alert(void)
+{
+    esp_err_t error = roundie_audio_play_tone(880, 1000, 40);
+    if (error != ESP_OK) {
+        ESP_LOGW("deadline", "tone: %s", esp_err_to_name(error));
+    }
+}
+
+static void deadline_start(void)
+{
+    const esp_timer_create_args_t timer = {.callback = deadline_due, .name = "deadline"};
+    esp_err_t error = esp_timer_create(&timer, &deadline_timer);
+    if (error != ESP_OK) {
+        ESP_LOGE("deadline", "timer: %s", esp_err_to_name(error));
+    }
+    static const roundie_elf_deadline_port_t port = {roundie_clock_port_retention_timer_us, deadline_schedule,
+                                                     deadline_wall, deadline_alert};
+    roundie_elf_deadline4_configure(&port, &deadline_table);
 }
 #endif
 
@@ -1797,6 +1858,9 @@ void app_main(void)
     roundie_elf_draw4_configure(CANVAS_WIDTH, CANVAS_HEIGHT);
     /* ABI 4 random service (section 12.13): the hardware generator. */
     roundie_elf_random4_configure(esp_fill_random);
+#if CONFIG_ROUNDIE_APP_RUNTIME
+    deadline_start();
+#endif
     if (!roundie_recovery_active() && !storage_mode) {
         motion4_start(board);
     }

@@ -12,6 +12,7 @@
 #include "roundie_bounded_io.h"
 #include "roundie_elf.h"
 #include "roundie_elf_draw.h"
+#include "roundie_elf_deadline.h"
 
 #ifndef PACKAGES_DIRECTORY
 #define PACKAGES_DIRECTORY "/storage/packages"
@@ -526,6 +527,9 @@ done:
      * retry/explicit removal owns cleanup, not a boot repair operation. */
     cancel();
     esp_err_t scanned = roundie_packages_scan();
+    if (result == ESP_OK) {
+        roundie_elf_deadline4_purge(metadata.id, metadata.elf_digest); /* another version's deadlines */
+    }
     if (result == ESP_OK && !roundie_packages_unblock(metadata.id)) {
         /* Committed, but still blocked: removal retries the unblock. */
         return failed(ESP_FAIL, "install-unblock");
@@ -598,6 +602,7 @@ esp_err_t roundie_packages_remove(const char *id)
         roundie_packages_scan();
         return failed(ESP_FAIL, "remove-directory");
     }
+    roundie_elf_deadline4_purge(id, NULL);
     status.removal_us = (uint32_t)(roundie_packages_clock() - started);
     status.error[0] = '\0';
     if (!roundie_packages_unblock(id)) {

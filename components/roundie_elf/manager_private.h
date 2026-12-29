@@ -70,6 +70,10 @@ void roundie_elf_power4_begin(uint32_t instance);
 /* ABI 4 display service v1 (display4.c). */
 #include "rep/rep4_display.h"
 extern const rep_display_service_v1_t roundie_elf_display4_table;
+/* ABI 4 time and deadline services v1 (deadline4.c). */
+#include "rep/rep4_deadline.h"
+#include "rep/rep4_time.h"
+#include "roundie_elf_deadline.h"
 /* ABI 4 random service v1 (random4.c). */
 #include "rep/rep4_random.h"
 /* ABI 4 motion service v1 (motion4.c). The sensor stops while the instance

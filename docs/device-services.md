@@ -2083,6 +2083,18 @@ fire are linearized under the deadline lock; cancel after fire returns
 `REP_ERR_STALE` with reason "fired". Firing never runs application code; it
 uses the audio arbiter at `SYSTEM_ALERT` and a system notification.
 
+**Implemented (E4a, 2026-12-29).** `time` 1.0 has `now` only (`rep4_time.h`);
+the events are not implemented. `deadline` 1.0 (`rep4_deadline.h`): relative
+`arm` (1 s to 7 days), `read`, `cancel`; 4 records per package, 8 in all, keys
+of 1..16 bytes. The table lives in RTC no-init memory with a checksum and is
+timed by the RTC timer, so it survives a software restart, not a power loss.
+Removing a package, or installing another ELF digest, drops its records. A
+due record is fired by the GUI task (an `esp_timer` wakes it): a full-screen
+notification with an OK button and a 880 Hz tone of 1 s. The record is FIRED
+until acknowledged. While one is armed, timed light sleep is refused (E4b).
+Not done: the notification does not turn the screen on, the tone is not
+repeated, and `cancel` after fire returns `REP_ERR_STALE` without a reason.
+
 ### 12.12 `storage`
 
 Blob (v1 semantics, 512 B) and private files under `/storage/app-data/<id>`:

@@ -9,6 +9,7 @@
 #include "roundie_watchface.h"
 #include "roundie_elf_input.h"
 #include "roundie_elf_draw.h"
+#include "roundie_elf_deadline.h"
 #include <stdatomic.h>
 #include <stdlib.h>
 #ifdef ESP_PLATFORM
@@ -490,6 +491,72 @@ static void view_copy_finish(void)
 }
 #endif
 
+/* The system notification of a fired deadline (section 12.11): above the
+ * application and every system control, until the user acknowledges it. */
+static lv_obj_t *alarm_panel;
+static lv_obj_t *alarm_text;
+static roundie_deadline_record_t alarm_record;
+static lv_obj_t *label(lv_obj_t *parent, int width, int x, int y);
+
+static void alarm_hide(void)
+{
+    if (alarm_panel != NULL) {
+        lv_obj_delete(alarm_panel);
+        alarm_panel = NULL;
+        alarm_text = NULL;
+    }
+}
+
+static void alarm_clicked(lv_event_t *event)
+{
+    (void)event;
+    roundie_elf_deadline4_acknowledge(&alarm_record);
+    lv_obj_add_flag(alarm_panel, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void alarm_pump(void)
+{
+    static roundie_deadline_record_t due;
+    bool fired_now = false;
+    if (!roundie_elf_deadline4_poll(&due, &fired_now)) {
+        alarm_hide();
+        return;
+    }
+    if (alarm_panel == NULL) {
+        alarm_panel = lv_obj_create(lv_layer_top());
+        if (alarm_panel == NULL) {
+            return;
+        }
+        lv_obj_remove_style_all(alarm_panel);
+        lv_obj_set_size(alarm_panel, ROUNDIE_UI_WIDTH, ROUNDIE_UI_HEIGHT);
+        lv_obj_set_style_bg_color(alarm_panel, lv_color_black(), 0);
+        lv_obj_set_style_bg_opa(alarm_panel, LV_OPA_COVER, 0);
+        lv_obj_add_flag(alarm_panel, LV_OBJ_FLAG_CLICKABLE);
+        alarm_text = label(alarm_panel, 280, 40, 110);
+        lv_obj_t *button = lv_button_create(alarm_panel);
+        if (alarm_text == NULL || button == NULL) {
+            alarm_hide();
+            return;
+        }
+        lv_obj_set_style_text_align(alarm_text, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_set_size(button, 140, 60);
+        lv_obj_align(button, LV_ALIGN_BOTTOM_MID, 0, -60);
+        lv_obj_t *caption = lv_label_create(button);
+        if (caption != NULL) {
+            lv_label_set_text(caption, "OK");
+            lv_obj_center(caption);
+        }
+        lv_obj_add_event_cb(button, alarm_clicked, LV_EVENT_CLICKED, NULL);
+    }
+    if (lv_obj_has_flag(alarm_panel, LV_OBJ_FLAG_HIDDEN) || memcmp(&alarm_record, &due, sizeof(due)) != 0 ||
+        lv_label_get_text(alarm_text)[0] == '\0' || fired_now) {
+        alarm_record = due;
+        lv_label_set_text_fmt(alarm_text, "Termin minął\n%s\n%.*s", due.package, (int)due.key_length, due.key);
+        lv_obj_remove_flag(alarm_panel, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_move_foreground(alarm_panel);
+    }
+}
+
 static void view_delete(void)
 {
 #ifdef ESP_PLATFORM
@@ -885,6 +952,9 @@ int64_t roundie_launcher_gui_deadline(void)
 
 void roundie_launcher_gui_pump(bool safe)
 {
+    if (!safe) {
+        alarm_pump();
+    }
     if (gui_task == ROUNDIE_THREAD_NONE || roundie_thread_self() != gui_task) {
         return;
     }

@@ -1,4 +1,5 @@
 #include "power_manager.h"
+#include "roundie_elf_deadline.h"
 #include "roundie_storage_mode.h"
 #include "sdkconfig.h"
 #if CONFIG_ROUNDIE_AUDIO
@@ -448,10 +449,13 @@ bool roundie_power_request_timed_sleep(uint32_t limit_s)
         return false;
     }
     bool accepted = false;
+    /* An armed deadline could not fire during light sleep (E4b). */
+    bool deadline_armed = roundie_elf_deadline4_armed();
     portENTER_CRITICAL(&roundie_power_shared.lock);
     if (roundie_power_shared.board != NULL && roundie_power_shared.phase == SLEEP_IDLE &&
         roundie_power_shared.command == COMMAND_NONE && roundie_power_shared.state == ROUNDIE_POWER_SCREEN_OFF &&
         roundie_power_shared.screen_request == SCREEN_REQUEST_NONE &&
+        !deadline_armed &&
         roundie_pm_request_light_sleep(&roundie_power_shared.pm, esp_timer_get_time()) == ROUNDIE_POWER_ALLOWED) {
         roundie_power_shared.phase = SLEEP_REQUESTED;
         roundie_power_shared.sleep_limit_s = limit_s;
@@ -548,8 +552,9 @@ void roundie_power_command(char *line, bool discard)
             } else if (!idle) {
                 error = ESP_ERR_INVALID_STATE;
             } else {
+                bool deadline_armed = roundie_elf_deadline4_armed();
                 portENTER_CRITICAL(&roundie_power_shared.lock);
-                bool accepted = roundie_power_shared.phase == SLEEP_IDLE &&
+                bool accepted = !deadline_armed && roundie_power_shared.phase == SLEEP_IDLE &&
                     roundie_pm_request_light_sleep(&roundie_power_shared.pm, esp_timer_get_time()) ==
                         ROUNDIE_POWER_ALLOWED;
                 if (accepted) {

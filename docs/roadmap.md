@@ -139,6 +139,8 @@ Instalacja weryfikuje pełny SHA-256 i ELF w stagingu, zapisuje nowy artefakt i 
 
 ## E4a — terminy po wyładowaniu
 
+**Stan (2026-12-29): wykonane na 1.85B, bramka częściowo.** Usługi `time` 1.0 (`now`) i `deadline` 1.0 w ABI 4, komunikat systemowy z dźwiękiem, aplikacja Minutnik (`examples/timer_elf`) i diagnostyka `rep4_deadline` (19 PASS, 0 FAIL; termin odpalił po zamknięciu aplikacji; Minutnik: minuta od wstrzykniętego naciśnięcia; 0.3.238-e4a, `trace-archive/e4a/`). Otwarte: obraz komunikatu i potwierdzenie dotykiem, trwałość po restarcie na płytce (tylko test hosta), wygaszony ekran nie włącza się, 1.75C (brak płytki).
+
 **Zakres.** `rep_deadline` przy `roundie_time`. System przechowuje ograniczoną liczbę terminów w RAM, z właścicielem określonym przez ID pakietu i logiczny klucz. Po zamknięciu ELF rekord nadal należy do systemu. Systemowy komunikat pokazuje wynik, a stan oczekuje na potwierdzenie. Minutnik tekstowy uzbraja, odczytuje i anuluje termin względny. Do E4b uzbrojony termin ma jawną politykę odmowy wejścia w light sleep.
 
 **Bramka.** Na obu płytkach komunikat pojawia się raz po wyjściu do Home albo przełączeniu aplikacji. Test obejmuje anulowanie, przepełnienie, powrót do stanu uzbrojenia oraz odrzucenie zdarzeń starej instancji.
@@ -146,6 +148,8 @@ Instalacja weryfikuje pełny SHA-256 i ELF w stagingu, zapisuje nowy artefakt i 
 **Zależności i nakład.** EABI, **M**. E2 jest opcjonalnym ulepszeniem widoku. Ryzyko dotyczy wyścigu anulowanie–wykonanie.
 
 ## E4b — termin ze snu i sygnał po wybudzeniu
+
+**Stan (2026-12-29): zablokowane** razem z light sleep; uzbrojony termin powoduje odmowę light sleep (E4a).
 
 **Fakt.** Oba dostępne buildy REP ustawiają `RTC_SLOW_CLK` na wewnętrzny RC z kalibracją 1024 cykli. 1.85B ma niezależny PCF85063, a 1.75C nie ma zewnętrznego RTC. Obecny timerowy wake pozostawia ekran zgaszony. BSP tworzy kodek raz, odtwarzanie ponownie otwiera go, a działanie pierwszego dźwięku po śnie wymaga próby. [PowerManager](../main/power_manager.c) · [Czas RTC](rtc-time-sync.md) · [Audio](audio.md)
 

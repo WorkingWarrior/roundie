@@ -146,6 +146,13 @@ bool roundie_elf_manifest_supported(const void *bytes, size_t size, char error[R
     return true;
 }
 
+/* Removal and replacement drop the package's deadlines. */
+void roundie_elf_deadline4_purge(const char *package, const uint8_t digest[32])
+{
+    (void)digest;
+    assert(package != NULL);
+}
+
 /* None of the harness's packages has resources: launch binds none. */
 void roundie_elf_draw4_bind_resources(const char *path, uint32_t offset, uint32_t length)
 {
