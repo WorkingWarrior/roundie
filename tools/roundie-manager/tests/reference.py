@@ -94,11 +94,11 @@ int main(void) {
 
         env = dict(os.environ)
         env["PATH"] = str(TOOLCHAIN) + os.pathsep + env["PATH"]
-        build = tmp / "hello"
-        subprocess.run(["cmake", "-S", str(ROOT / "examples/hello_elf"), "-B", str(build)], env=env, check=True, capture_output=True)
+        build = tmp / "coin"
+        subprocess.run(["cmake", "-S", str(ROOT / "examples/coin_elf"), "-B", str(build)], env=env, check=True, capture_output=True)
         subprocess.run(["cmake", "--build", str(build)], env=env, check=True, capture_output=True)
         artifact = tmp / "manager-reference.rpk"
-        metadata = package.build(build / "hello.app.elf", artifact, "org.roundie.managercheck", 'Manager "Próba"', "1.0.0")
+        metadata = package.build(build / "coin.app.elf", artifact, "org.roundie.managercheck", 'Manager "Próba"', "1.0.0")
         data = artifact.read_bytes()
         (OUTPUT / "package.json").write_text(json.dumps(dict(metadata=metadata, hex=data.hex())))
 

@@ -38,7 +38,7 @@ from roundie_time import (BUSY_CODE, BUSY_PAYLOAD, PRECONDITION_CODE, DeviceBusy
                           TransportError, read_serial_reply, write_command)
 
 PACKAGE_ID = "org.roundie.eabiprobe"
-ELF = m8.ROOT / "examples/stopwatch_elf/build/stopwatch.app.elf"
+ELF = m8.ROOT / "examples/stopwatch4_elf/build/stopwatch.app.elf"
 SESSION = "5a5a0003"
 FLOOD = 5
 STALL_MS = 2000
