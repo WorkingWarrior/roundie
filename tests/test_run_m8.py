@@ -54,7 +54,7 @@ class FakeDevice:
         self.ota = dict(phase="IDLE", running="ota_0", boot="ota_0", other="ota_1", ota_state="VALID",
                         checked=1, passed=1, rollback=1, other_image=1, other_state="VALID",
                         other_elf=ELF_OLD, elf=ELF_NOW, version="0.8.0", last_error="", digest="")
-        self.elf = dict(allowed=1, busy=0, state=0, instance=0, abi=2, loader="1.3.5", error="",
+        self.elf = dict(allowed=1, busy=0, state=0, instance=0, abi=2, loader="2.1.0", error="",
                         over_budget=0, resources=[0, 0, 0, 0], users=0, value=0, ui_events=0,
                         rejected=0, after=[1, 1, 1, 1, 1], load_us=0, unload_us=0, dropped=0,
                         app_result=0, executed=0, control=[0, 0, 0])

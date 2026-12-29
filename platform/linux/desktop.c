@@ -1769,6 +1769,17 @@ static void idle_loop(SDL_Window *window, vk_present_t *present, bool halted)
 }
 
 /* Roundie Core on the powered board, until quit. Returns the exit code. */
+static void desktop_random(void *buffer, size_t length)
+{
+    for (size_t done = 0; done < length;) {
+        ssize_t got = getrandom((char *)buffer + done, length - done, 0);
+        if (got <= 0) {
+            abort();
+        }
+        done += (size_t)got;
+    }
+}
+
 static int run_core(SDL_Window *window, vk_present_t *present)
 {
     /* The speaker; applications get no stream without it, as on a board whose codec failed. */
@@ -1900,17 +1911,6 @@ static int run_core(SDL_Window *window, vk_present_t *present)
         exit_code = 1;
     }
     return exit_code;
-}
-
-static void desktop_random(void *buffer, size_t length)
-{
-    for (size_t done = 0; done < length;) {
-        ssize_t got = getrandom((char *)buffer + done, length - done, 0);
-        if (got <= 0) {
-            abort();
-        }
-        done += (size_t)got;
-    }
 }
 
 int main(int argc, char **argv)

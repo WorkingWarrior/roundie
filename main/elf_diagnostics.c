@@ -701,7 +701,7 @@ void roundie_elf_command(char *line, bool discard)
     char response[2048];
     int length = snprintf(response, sizeof(response),
         "\n!RE1 %s %d {\"allowed\":%u,\"busy\":%u,\"session\":\"%08" PRIx32 "\",\"received\":%zu,\"total\":%zu,"
-        "\"state\":%u,\"instance\":%" PRIu32 ",\"completed\":%" PRIu32 ",\"abi\":%" PRIu32 ",\"loader\":\"1.3.5\","
+        "\"state\":%u,\"instance\":%" PRIu32 ",\"completed\":%" PRIu32 ",\"abi\":%" PRIu32 ",\"loader\":\"2.1.0\","
         "\"code\":%" PRIu32 ",\"data\":%" PRIu32 ",\"alloc\":%" PRIu32 ",\"alloc_peak\":%" PRIu32 ",\"calls\":%" PRIu32 ","
         "\"load_us\":%" PRIu32 ",\"execute_us\":%" PRIu32 ",\"unload_us\":%" PRIu32 ","
         "\"loader_result\":%d,\"app_result\":%" PRId32 ",\"executed\":%u,\"over_budget\":%u,\"error\":\"%s\","

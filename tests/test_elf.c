@@ -1977,9 +1977,10 @@ __attribute__((unused)) static void abi4_relocate(esp_elf_t *elf)
     memcpy(&elf->entry, &entry_v4, sizeof(entry_v4));
 }
 
-int esp_elf_relocate(esp_elf_t *elf, const uint8_t *bytes)
+int esp_elf_relocate(esp_elf_t *elf, const uint8_t *bytes, size_t size)
 {
     (void)bytes;
+    (void)size;
     load_count++;
     assert(roundie_elf_crash_current_phase() == ROUNDIE_ELF_PHASE_LOAD);
     if (status.abi_version == REP4_ABI) {
@@ -2376,6 +2377,20 @@ static void validation_tests(void)
         }
     }
     assert(refused == 5);
+    /* Same rename for .got.loc, which elf_loader would put in executable memory. */
+    for (unsigned i = 1; i < header.e_shnum; i++) {
+        Elf32_Shdr sh;
+        memcpy(&sh, fixture + header.e_shoff + i * sizeof(sh), sizeof(sh));
+        unsigned offset = names.sh_offset + sh.sh_name;
+        if (strcmp((const char *)fixture + offset, ".rela.dyn") == 0 && sh.sh_size != 0) {
+            memcpy(copy, fixture, fixture_size);
+            memcpy(copy + offset, ".got.loc", sizeof(".got.loc"));
+            assert(!roundie_elf_validate(copy, fixture_size, &info, error));
+            assert(strcmp(error, "unsupported-got-loc-section") == 0);
+            refused++;
+        }
+    }
+    assert(refused == 6);
     assert(roundie_elf_import_allowed("rep_abi_v2"));
     assert(roundie_elf_import_allowed("rep_abi_v3"));
     assert(roundie_elf_import_allowed("rep_storage_v1"));

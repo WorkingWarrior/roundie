@@ -13,7 +13,7 @@ was built, including where it differs from the proposal.
   (1231 lines) holds the lifecycle, the service tables (`rep_abi_v1/v2/v3`,
   `rep_storage_v1`, `rep_audio_v1`), the event mailbox, timers, UI ownership,
   the audio stream owner and clock events, and loads the image with
-  `espressif/elf_loader` 1.3.5 (`esp_elf_init`, `esp_elf_relocate`, a strict
+  `espressif/elf_loader` 2.1.0 (`esp_elf_init`, `esp_elf_relocate`, a strict
   symbol resolver). 67 lines use ESP-IDF, FreeRTOS, `heap_caps` or `esp_elf`.
   `executor.c` is a FreeRTOS task with a one-slot queue and the task watchdog.
 - **Validation is Xtensa only.** `validate.c` accepts ELF32, `EM_XTENSA`,

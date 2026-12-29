@@ -46,14 +46,15 @@ int roundie_elf_loader_init(void)
 
 int roundie_elf_loader_relocate(const uint8_t *bytes, size_t size, roundie_elf_resolver_t resolver)
 {
-    /* size was validated by the caller; esp_elf reads the headers */
+    /* The caller validated these bytes; elf_loader checks the same buffer
+     * again (it must be 4-byte aligned) before it relocates. */
     /* Permanent strict hook; never reset to upstream's broad default tables. */
     elf_set_symbol_resolver(resolver);
     memset(&crash_context, 0, sizeof(crash_context));
     if (!roundie_elf_crash_digest(bytes, size, crash_context.digest)) {
         memset(crash_context.digest, 0, sizeof(crash_context.digest)); /* recorded as unknown */
     }
-    return esp_elf_relocate(&image, bytes);
+    return esp_elf_relocate(&image, bytes, size);
 }
 
 void roundie_elf_loader_describe(uint32_t instance, const roundie_elf_info_t *info)
@@ -87,7 +88,10 @@ bool roundie_elf_loader_contains(const void *pointer, uint32_t bytes, roundie_el
 {
     bool code = region == ROUNDIE_ELF_REGION_CODE;
     uintptr_t address = (uintptr_t)pointer;
-    for (unsigned i = 0; i < ELF_SECS; i++) {
+    /* Only the sections that validate.c admits. The later slots of the loader
+     * (.got.loc, which lies in executable memory, and the constructor and
+     * destructor arrays) are never application data. */
+    for (unsigned i = 0; i <= ELF_SEC_DRLRO; i++) {
         if ((i == ELF_SEC_TEXT) != code) {
             continue;
         }
@@ -113,8 +117,11 @@ bool roundie_elf_loader_contains(const void *pointer, uint32_t bytes, roundie_el
 
 void roundie_elf_loader_unload(void)
 {
-    roundie_elf_crash_unloaded();
+    /* The record keeps naming the image until its memory is released, so a
+     * crash inside deinit is still attributed. elf_loader runs no destructors
+     * here: only esp_elf_request() would arm them, and it is never called. */
     esp_elf_deinit(&image);
+    roundie_elf_crash_unloaded();
 }
 
 void roundie_elf_loader_phase(uint32_t phase)
