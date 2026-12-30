@@ -251,7 +251,22 @@ esp_reset_reason_t esp_reset_reason(void) { return raw_reset; }
 void roundie_boot_history_get(roundie_boot_history_t *out) { memset(out, 0, sizeof(*out)); }
 void esp_restart(void) { resets++; }
 size_t heap_caps_get_free_size(unsigned flags) { (void)flags; return 100000; }
-size_t heap_caps_get_minimum_free_size(unsigned flags) { (void)flags; return 90000; }
+/* As in the IDF: the monitor resets the minimum to the current value, stop
+ * brings the since-boot minimum back. */
+static size_t heap_minimum = 90000;
+static size_t heap_minimum_saved;
+size_t heap_caps_get_minimum_free_size(unsigned flags) { (void)flags; return heap_minimum; }
+esp_err_t heap_caps_monitor_local_minimum_free_size_start(void)
+{
+    heap_minimum_saved = heap_minimum;
+    heap_minimum = 100000;
+    return ESP_OK;
+}
+esp_err_t heap_caps_monitor_local_minimum_free_size_stop(void)
+{
+    heap_minimum = heap_minimum < heap_minimum_saved ? heap_minimum : heap_minimum_saved;
+    return ESP_OK;
+}
 size_t heap_caps_get_largest_free_block(unsigned flags) { (void)flags; return 80000; }
 const char *esp_err_to_name(esp_err_t error) { (void)error; return "mock"; }
 static esp_alloc_failed_hook_t failed_alloc_hook;
@@ -642,6 +657,16 @@ int main(void)
     assert(failed_alloc_hook != NULL);
     failed_alloc_hook(64, MALLOC_CAP_SPIRAM, "test");
     assert(command("HEALTH", false));
+    /* PHASE: the phase minimum apart from the since-boot one. */
+    assert(command("PHASE START", false));
+    assert(strstr(response, "\"phase\":1,") != NULL && strstr(response, "\"phase_min\":100000") != NULL);
+    assert(strstr(response, "\"internal_min\":90000,") != NULL);
+    assert(!command("PHASE START", false));
+    heap_minimum = 95000; /* a dip inside the phase, above the boot minimum */
+    assert(command("PHASE END", false));
+    assert(strstr(response, "\"phase\":0,") != NULL && strstr(response, "\"phase_min\":95000") != NULL);
+    assert(strstr(response, "\"internal_min\":90000,") != NULL);
+    assert(!command("PHASE END", false));
     assert(strstr(response, "\"internal_min\":90000,\"internal_largest\":80000") != NULL);
     assert(strstr(response, "\"alloc_failed\":1,\"alloc_failed_size\":64,\"alloc_failed_caps\":4,\"tasks\":7") != NULL);
     assert(strstr(response, "\"stacks\":{\"main\":1234,\"system_worker\":-1,") != NULL);

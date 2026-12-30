@@ -13,9 +13,9 @@ from roundie_time import DeviceError, TransportError, open_serial, read_serial_r
 # Read-only diagnostic frames (HISTORY, CRASH, CRASH STORED, CAUSE): no STATUS fields.
 DIAGNOSTIC_FRAMES = ("history", "crash", "cause")
 
-# The firmware's RS1 response buffer (main/recovery_diagnostics.c, 1536
+# The firmware's RS1 response buffer (main/recovery_diagnostics.c, 1792
 # bytes); a full-width HEALTH reply is longer than 1024 bytes.
-MAX_REPLY = 1536
+MAX_REPLY = 1792
 
 
 def parse_reply(line, request_id):
@@ -66,7 +66,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", required=True)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("status", "request", "clear", "reboot", "slots", "storage", "health", "history", "cause",
+    for name in ("status", "request", "clear", "reboot", "slots", "storage", "health", "phase-start", "phase-end", "history", "cause",
                  "crash-stored"):
         commands.add_parser(name)
     select = commands.add_parser("select", help="select alternate verified VALID image; data compatibility is operator-owned")
@@ -78,6 +78,7 @@ def main(argv=None):
     hang.add_argument("--elf", required=True)
     args = parser.parse_args(argv)
     operation = {"status": "STATUS", "request": "REQUEST", "clear": "CLEAR", "reboot": "REBOOT", "slots": "SLOT STATUS", "storage": "STORAGE", "health": "HEALTH",
+                 "phase-start": "PHASE START", "phase-end": "PHASE END",
                  "history": "HISTORY", "cause": "CAUSE", "crash-stored": "CRASH STORED"}.get(args.command)
     try:
         if args.command in ("select", "fault", "hang"):

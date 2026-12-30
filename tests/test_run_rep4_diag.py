@@ -95,6 +95,25 @@ class MotionRecoveryTests(unittest.TestCase):
         self.assertEqual(runner.operations[-1], ("remove", run_rep4_diag.MOTION_ID))
 
 
+class TrendTests(unittest.TestCase):
+    def test_stable_series_and_one_step_pass(self):
+        self.assertEqual(run_rep4_diag.trend([200000] * 10)["verdict"], "stable")
+        # A lazy one-time allocation is a step, not a leak.
+        self.assertEqual(run_rep4_diag.trend([200000] * 5 + [198000] * 5)["verdict"], "stable")
+        noisy = [200000, 200000, 199984, 200000, 200016, 200000, 199984, 200000, 200000, 200000]
+        self.assertEqual(run_rep4_diag.trend(noisy)["verdict"], "stable")
+
+    def test_injected_small_leak_is_found(self):
+        series = [200000 - 32 * cycle for cycle in range(10)]
+        self.assertLessEqual(max(series) - min(series), 2048)  # the spread check misses it
+        self.assertEqual(run_rep4_diag.trend(series), {"verdict": "leak", "bytes_per_cycle": [-32.0, -32.0], "samples": 9})
+        every_other = [200000 - 32 * (cycle // 2) for cycle in range(10)]
+        self.assertEqual(run_rep4_diag.trend(every_other)["verdict"], "leak")
+
+    def test_too_few_cycles_are_not_judged(self):
+        self.assertEqual(run_rep4_diag.trend([200000, 190000, 180000])["verdict"], "insufficient")
+
+
 class LostOrLeakedTests(unittest.TestCase):
     """An injected loss or leak in the unload status fails the run."""
 

@@ -90,6 +90,31 @@ AUDIO_IN_ID = "org.roundie.rep4audioin"
 BENCH_ID = "org.roundie.rep4bench"
 
 
+# A small leak stays under the 2048 B spread of the stability check for many
+# cycles; its trend does not. Fixed before any run: more than 8 B per cycle.
+TREND_LIMIT_BYTES = 8.0
+TREND_MIN_SAMPLES = 6
+
+
+def slope(series):
+    """Theil-Sen: the median slope over all sample pairs, bytes per cycle."""
+    slopes = sorted((series[b] - series[a]) / (b - a)
+                    for a in range(len(series)) for b in range(a + 1, len(series)))
+    middle = len(slopes) // 2
+    return slopes[middle] if len(slopes) % 2 else (slopes[middle - 1] + slopes[middle]) / 2
+
+
+def trend(series, warmup=1):
+    """A leak keeps going: free memory past the warm-up falls in both halves of
+    the series. A one-time allocation falls in one half only."""
+    steady = series[warmup:]
+    if len(steady) < TREND_MIN_SAMPLES:
+        return {"verdict": "insufficient", "samples": len(steady)}
+    halves = [slope(steady[:(len(steady) + 1) // 2]), slope(steady[len(steady) // 2:])]
+    return {"verdict": "leak" if all(h < -TREND_LIMIT_BYTES for h in halves) else "stable",
+            "bytes_per_cycle": [round(h, 1) for h in halves], "samples": len(steady)}
+
+
 class Runner:
     def __init__(self, args):
         self.port = args.port
@@ -329,6 +354,10 @@ class Runner:
                     max(b[0] for b in before) - min(b[0] for b in before) <= 2048 and
                     max(b[2] for b in before) - min(b[2] for b in before) <= 2048,
                     before=before, after=after)
+        trends = {name: trend([b[index] for b in before]) for name, index in (("internal", 0), ("psram", 2))}
+        judged = [t for t in trends.values() if t["verdict"] != "insufficient"]
+        self.record("diag memory trend", all(t["verdict"] == "stable" for t in judged),
+                    informative=not judged, **trends)
         self.remove(DIAG_ID)
 
     def early(self, count, seed, window):

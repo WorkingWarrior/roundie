@@ -25,16 +25,19 @@ REP4 once after stages that touch runtime or transitions; otherwise the steps of
 Sleep steps need the owner's approval each time. Hotspot steps need the owner's phone.
 At the end of the migration: REP4 and the 10 minute all-services run.
 
-## 4. Test criteria: proposed changes, **owner approval required, none applied**
+## 4. Test criteria (owner approved 2026-12-30)
 
-| Criterion today | Why inadequate | Proposed | Effect on detection |
-|---|---|---|---|
-| REP4 `memory stable across cycles` (global heap, 2,048 B) | fails when the radio toggles; passes leaks under about 227 B per cycle | per-owner counts must be zero after quiescence; keep global heap as a trend over 20 or more cycles in a recorded state | stricter and attributable |
-| "no drop or rejection" | counters never written | count real refusals (`LIMIT`, `BUSY`, unload blocked) | restores an empty check |
-| `boot_min >= 65536` | per-region lows from different moments; reads about 32 KiB low (not yet shown on a board) | **keep**; also report `phase_min` and largest block per scenario | no weakening |
-| mean frame period 1.10x | may be distorted by the 10 ms tick (HYPOTHESIS) | measure first; no change proposed now | none |
+| Criterion | Rule | Proven to detect by |
+|---|---|---|
+| `boot_min >= 65536` | unchanged; `internal_min` of RS1 HEALTH read with `phase` 0 | unchanged |
+| per-phase figures | `RS1 PHASE START`/`END` gives `phase_min`; HEALTH also reports largest block, DMA free and largest, PSRAM | host test (`test_boot_guard`) |
+| per owner and lifetime | after stop: SDK bytes 0, outstanding 0, `leaked` 0 (records, handles, operations), `dropped` 0; DETACHED work checked when it ends | injected orphan record and lost post (`test_rep4_core`, `test_rep4_events`), injected counters in the runner (`test_run_rep4_diag`) |
+| expected refusal vs loss | `rejected` counts admission refusals at a quota; `dropped` counts lost events | same |
+| global heap across cycles | kept: spread within 2,048 B in comparable states | existing |
+| global heap trend | falls by more than 8 B per cycle in both halves of the series (6 or more cycles after warm-up) | injected 32 B per cycle leak that the spread check misses |
 
-Details and the remaining criteria: [evidence/abi-tests.md](evidence/abi-tests.md) §4.
+`CONFIG_HEAP_TASK_TRACKING` is not used (Interrupt WDT panic, `docs/internal-heap-audit.md` §6).
+The frame-time limit is unchanged. Remaining criteria: [evidence/abi-tests.md](evidence/abi-tests.md) §4.
 
 ## 5. Board measurements still missing before stage 5
 

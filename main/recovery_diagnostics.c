@@ -37,6 +37,49 @@ static atomic_uint_least32_t failed_allocations;
 static atomic_uint_least32_t failed_allocation_size;
 static atomic_uint_least32_t failed_allocation_caps;
 
+/* RS1 PHASE START/END: the lowest internal free heap inside one measured
+ * phase. While a phase runs, the IDF monitor makes
+ * heap_caps_get_minimum_free_size() return the phase's minima; PHASE END
+ * restores the since-boot ones. internal_min stays the since-boot figure: it
+ * is exact with phase 0 and an upper bound while a phase runs, so gates read
+ * it only with phase 0. System worker only. */
+static bool phase_active;
+static size_t phase_boot_min; /* internal_min when the phase started */
+static size_t phase_min;      /* of the last ended phase; 0 before the first */
+
+static size_t internal_minimum(void)
+{
+    return heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+}
+
+static esp_err_t phase_start(void)
+{
+    if (phase_active) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    size_t boot_min = internal_minimum();
+    esp_err_t error = heap_caps_monitor_local_minimum_free_size_start();
+    if (error == ESP_OK) {
+        phase_boot_min = boot_min;
+        phase_active = true;
+    }
+    return error;
+}
+
+static esp_err_t phase_end(void)
+{
+    if (!phase_active) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    size_t ended = internal_minimum();
+    esp_err_t error = heap_caps_monitor_local_minimum_free_size_stop();
+    if (error == ESP_OK) {
+        phase_min = ended;
+        phase_active = false;
+    }
+    return error;
+}
+
 /* Tasks reported by name: firmware tasks and the IDF system tasks. A name
  * not found reports -1. */
 static const char *const HEALTH_TASKS[] = {
@@ -67,14 +110,25 @@ static int append_health(char *response, size_t capacity, int length)
     if (length < 0 || (size_t)length >= capacity) {
         return -1;
     }
+    size_t boot_min = internal_minimum();
+    size_t current_phase_min = phase_min;
+    if (phase_active) {
+        current_phase_min = boot_min;
+        boot_min = boot_min < phase_boot_min ? boot_min : phase_boot_min;
+    }
     int added = snprintf(response + length, capacity - (size_t)length,
         ",\"uptime_us\":%lld,\"internal_min\":%zu,\"internal_largest\":%zu,"
+        "\"dma_free\":%zu,\"dma_largest\":%zu,\"phase\":%u,\"phase_min\":%zu,"
         "\"psram_free\":%zu,\"psram_min\":%zu,\"psram_largest\":%zu,"
         "\"alloc_failed\":%lu,\"alloc_failed_size\":%lu,\"alloc_failed_caps\":%lu,"
         "\"tasks\":%lu,\"stacks\":{",
         (long long)esp_timer_get_time(),
-        heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+        boot_min,
         heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+        heap_caps_get_free_size(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL),
+        heap_caps_get_largest_free_block(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL),
+        phase_active ? 1U : 0U,
+        current_phase_min,
         heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
         heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM),
         heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM),
@@ -487,6 +541,12 @@ void roundie_recovery_command(char *line, bool discard)
                     /* Read-only: STATUS plus memory, task and stack figures. */
                     health = true;
                     error = ESP_OK;
+                } else if (strcmp(operation, "PHASE START") == 0) {
+                    health = true;
+                    error = phase_start();
+                } else if (strcmp(operation, "PHASE END") == 0) {
+                    health = true;
+                    error = phase_end();
                 } else if (strcmp(operation, "REQUEST") == 0 && idle_valid) {
                     roundie_boot_enter_safe(ROUNDIE_SAFE_REQUEST);
 #if CONFIG_ROUNDIE_APP_RUNTIME
@@ -604,9 +664,9 @@ void roundie_recovery_command(char *line, bool discard)
     }
     /* STATUS with HEALTH measured 1016 bytes (0.3.172); with every field at
      * its widest (fault_app 63, version 32, labels 16, 10-digit counters, the
-     * nine stacks) it is about 1370. 1024 dropped the whole reply when a field
+     * eleven stacks) it is about 1500. 1024 dropped the whole reply when a field
      * grew. Below the 2048-byte TX ring; static: system worker only. */
-    static ROUNDIE_COLD_BSS char response[1536];
+    static ROUNDIE_COLD_BSS char response[1792];
     int length_out = snprintf(response, sizeof(response),
         "\n!RS1 %s %d {\"safe\":%u,\"reason\":\"%s\",\"latch\":%lu,\"failures\":%lu,"
         "\"reset\":%lu,\"raw_reset\":%d,\"stage\":%lu,\"previous_stage\":%lu,"
