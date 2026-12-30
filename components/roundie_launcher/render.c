@@ -1021,6 +1021,13 @@ void roundie_launcher_gui_pump(bool safe)
         return;
     }
     if (safe) {
+        if (!disabled) {
+            /* Once, before the recovery screen cleans the active one: a
+             * frame copy in flight releases its hold (F28), and the alarm
+             * panel no longer covers that screen (F29). */
+            view_delete();
+            alarm_hide();
+        }
         disabled = true;
         if (edge != NULL) {
             lv_obj_add_flag(edge, LV_OBJ_FLAG_HIDDEN);
