@@ -47,3 +47,33 @@ The frame-time limit is unchanged. Remaining criteria: [evidence/abi-tests.md](e
 
 Face, app peak and sleep on current `eabi` (idle, record, play+record and REP4 were measured 2026-12-30); N1 with a real network; TLS with audio and alarm;
 OTA and USB storage minima; `heap_caps_print_heap_info` at `app_main`. 1.75C stays unvalidated.
+
+## 6. Stage 0 results (2026-12-30)
+
+Board 1.85B, `rep` 0.3.284-stage0 built from `13bfef3`:
+
+| Check | Result |
+|---|---|
+| RS1 HEALTH after boot | internal free 209,203 B, min 175,844 B, largest 131,072 B, DMA free 201,463 B |
+| REP4 diag, 21 cycles | 87/87 PASS; trend stable (0 B over 20 samples); no `dropped` or `leaked` |
+| Record and play inside a phase | `internal_min` and `psram_min` read 0; `phase_min` 189,803 B; `internal_min` after END 157,772 B |
+| Core dump, `store` fault | decoded, 23,008 B, restart 0.14 s after the panic, no watchdog |
+| Core dump, `stack` fault | decoded, 47,904 B, no watchdog |
+| BootGuard | no Safe Mode, 0 failures; faulty application quarantined; `alloc_failed` 0 |
+
+Figures on `rep` are 10 to 12 KB below `eabi` 0.3.278 because of the core dump
+([crash-diagnostics.md](../crash-diagnostics.md)); stage 1 onwards compares with this baseline.
+The lower `internal_min` after END than before the phase fits its definition (the sum of each heap's own
+minimum, so a new low in one heap adds to an old low in another): INFERENCE from the IDF code.
+
+Not verified, carried as open:
+
+- the live `RS1 CRASH` frame after the panic (the stored copy and the boot log agree with it); query it in
+  the stage 1 board run;
+- the first-panic guard: neither case faulted during the dump, so a second panic never happened;
+- a panic while an OTA confirmation is pending;
+- the desktop, native and sanitizer test groups (no SDL3 in the cloud environment; CI runs them on a PR);
+- `test_elf` and one `test_storage_layout` case fail in the cloud environment the same way on `52394dd`;
+- 1.75C: built, not measured.
+
+The independent review ran on `5d09fa4`; its fixes were not reviewed a second time.

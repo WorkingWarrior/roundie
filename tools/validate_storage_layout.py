@@ -89,7 +89,10 @@ def validate_build(build, generator):
         "BOOTLOADER_APP_ROLLBACK_ENABLE": True,
         "SPIRAM_XIP_FROM_PSRAM": True,
         "ESP_PHY_INIT_DATA_IN_PARTITION": False,
-        "ESP_COREDUMP_ENABLE_TO_NONE": True,
+        # A developer image may store a dump of task stacks; never to the
+        # UART and never with .bss, .data or the heap.
+        "ESP_COREDUMP_ENABLE_TO_UART": False,
+        "ESP_COREDUMP_CAPTURE_DRAM": False,
         "SECURE_BOOT": False, "SECURE_FLASH_ENC_ENABLED": False,
         "BOOTLOADER_APP_ANTI_ROLLBACK": False,
     }.items():

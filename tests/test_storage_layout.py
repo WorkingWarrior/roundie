@@ -162,7 +162,9 @@ class LayoutTest(unittest.TestCase):
         for key, bad in {"BOOTLOADER_APP_ROLLBACK_ENABLE": False,
                          "SPIRAM_XIP_FROM_PSRAM": False,
                          "PARTITION_TABLE_OFFSET": 0x9000,
-                         "SECURE_FLASH_ENC_ENABLED": True}.items():
+                         "SECURE_FLASH_ENC_ENABLED": True,
+                         "ESP_COREDUMP_ENABLE_TO_UART": True,
+                         "ESP_COREDUMP_CAPTURE_DRAM": True}.items():
             with self.subTest(key=key):
                 config_path.write_text(json.dumps({**original, key: bad}))
                 with self.assertRaisesRegex(ValueError, "config mismatch"):
