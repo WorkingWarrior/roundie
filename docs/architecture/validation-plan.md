@@ -151,3 +151,8 @@ deadlines (no caller until `http`). Stages 5 and 6 enter `eabi` together.
 Stage 6: `OTA BEGIN` blocks the network and is refused (503, `network`) until the driver is removed; the block
 lasts while an image is received, verified or ready (ARCH-04). The self-test threshold (16 KiB free) stays: a
 liveness check, not the floor. Not verified on a board; no host harness runs `ota_diagnostics.c`.
+
+Independent review of stages 5-6 (`01364c3..72775d1`): no P0/P1; the four P2 findings are fixed in `b1a1c27`
+(OFF published during a fault recovery, RN1 switch stored before init, restarts outside the transitions, no
+teardown retry while a block stayed set). For the hotspot smoke: stop time against the 3 s step and the host's
+BEGIN retries, and how fast a missing access point ends a turn.
