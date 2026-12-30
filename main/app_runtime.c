@@ -17,7 +17,9 @@
 #include "roundie_bounded_io.h"
 #include "roundie_storage_mode.h"
 #include "roundie_watchface.h"
+#if CONFIG_ROUNDIE_POWER
 #include "power_manager.h"
+#endif
 #include "storage_diagnostics.h"
 #include "roundie_storage_io.h"
 #if CONFIG_ROUNDIE_DEV_ELF

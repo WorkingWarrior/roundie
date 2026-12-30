@@ -36,3 +36,12 @@ bool roundie_input_latency_command(const char *operation, const char *id)
     (void)id;
     return false;
 }
+
+/* Stand-in for main/restart.c (ESP-IDF only): the planned restart is the
+ * test's esp_restart(), which returns. */
+#include "esp_system.h"
+
+void roundie_restart_planned(void)
+{
+    esp_restart();
+}
