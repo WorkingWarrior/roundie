@@ -126,38 +126,33 @@ Limits:
 - One record. A second panic before the next load overwrites the first fault.
 - Power loss clears it.
 
-## Coredump: proposal only (not enabled)
+## Coredump (developer images)
 
-The partition table already reserves `coredump` at `0xfe0000`, 128 KiB
-(`partitions/rep.csv`, `docs/flash-migration.md`). The 0.3.55 configuration
-has `CONFIG_ESP_COREDUMP_ENABLE_TO_NONE=y`. M9 does not change this.
+`rep` writes a core dump to the existing `coredump` partition (`0xfe0000`,
+128 KiB, `partitions/rep.csv`) on a panic; `rep-nodev` keeps capture off. The
+owner approved this for the developer variant on 2026-12-30; production is a
+separate decision. No partition-table change.
 
-Proposal for a later milestone, as a decision to take, not a decided change:
-
-- **Configuration.** `CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=y`, ELF format,
-  SHA-256 integrity check. Capture all tasks first, and narrow the scope only
-  if the size does not fit. No partition-table change is needed.
-- **Benefit.** Full task stacks and registers of every task, decoded by
-  `idf.py coredump-info` or `coredump-debug` with the firmware ELF.
-- **Size: pending experiment.** The dump of about 20 task stacks
-  (system_worker 12 KiB; rep_executor, since M9.1, a 64 KiB PSRAM stack of which
-only the used part matters) must fit in 128 KiB.
-  Acceptance: `coredump-info` decodes a dump from the fault_elf `store` case on
-  the dev board.
-- **Panic-path cost: pending experiment.** The panic writes Flash with the
-  cache disabled, which lengthens the time to restart. Measure it, and check
-  that the Task and Interrupt WDTs do not interfere with the write.
-- **What a coredump does not hold.** Application code is in PSRAM-mapped,
-  loader-owned memory, which is not part of the dump. The retained record
-  (digest and section map) is still needed to tie PCs to the ELF.
-- **Privacy.** A dump holds RAM contents, which may include Wi-Fi credentials
-  and user data. Do not publish dumps; share only the decoded backtrace.
-- **Lifecycle.** Each panic overwrites the dump. Reading and erasing it must
-  be an explicit host operation; erasing is a Flash write in a data partition
-  and needs the same authorization as other destructive Flash operations.
-- **Recovery.** The panic-time Flash write must not run while an OTA write
-  holds the Flash. Verify the write with a panic during a pending OTA
-  confirmation.
+- **Content.** ELF format with SHA-256: registers, TCBs and the used part of
+  every task stack (at most 64 tasks). `.bss`, `.data` and the heap are not
+  captured. Application code is loader-owned PSRAM and is not in the dump: the
+  retained record (digest and section map) ties its PCs to the ELF.
+- **Read.** `idf.py -B <build> -p <port> coredump-info` (or `coredump-debug`)
+  with the build whose ELF is on the board. It resets the board. A new panic
+  overwrites the dump.
+- **Sensitive data.** Stacks can hold user data or network credentials. Never
+  commit or publish a dump or its raw memory listing; share only the decoded
+  backtrace.
+- **Cost (1.85B `rep` build).** Static DIRAM +10,128 B (131,858 to 141,986),
+  image +7,324 B. Gate measurements on `rep` images are therefore
+  conservative for `rep-nodev`.
+- **Panic path.** The panic handler writes Flash before the restart; the crash
+  record is stored first (`--wrap=esp_panic_handler`).
+- **Board verification: PENDING.** A decoded dump from the fault_elf `store`
+  and `stack` cases (the `stack` case may leave the stack pointer in the guard
+  page), its size, the time to restart, no watchdog report during the write,
+  unchanged RS1 CRASH, Safe Mode and OTA rollback behaviour, and a panic while
+  an OTA confirmation is pending.
 
 ## Device status
 
