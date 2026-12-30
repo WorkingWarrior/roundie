@@ -171,7 +171,8 @@ warm-up, 73 728 after the first connection (unchanged over five sessions), 65 53
 
 Open:
 
-- floor with TLS and REP4 (row 5 of the migration plan) not measured: no TLS client exists before `http`, and
+- floor with TLS and REP4 (row 5 of the migration plan) not measured, moved to the `http` work by the owner on
+  2026-12-30, so that stages 5-6 could enter `eabi`: no TLS client exists before `http`, and
   REP4 did not run with the radio on;
 - the warm-up does not keep the largest block whole. It leaves 28 allocations, 8 489 B (lwIP about 4 KB, the
   event loop about 3.7 KB); two of 84 B sit far above the rest (`esp_phy` init, `eloop_init`) and may be what
