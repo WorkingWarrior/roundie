@@ -156,3 +156,26 @@ connect and TLS are not measured.
 
 The board ends on `4ebb423` `rep` (0.3.266) in both slots, face, packages and
 battery settings as before.
+
+## Step 3 smoke (`1d5cefd`, less code in IRAM): FAIL (GUI frame time)
+
+1.85B, 600 mAh, 2026-12-30, not merged by this run. Baseline: `eabi` with
+step 2 (the same code as `f562404`, so its benchmark figures are the
+baseline). One run per point.
+
+| Point | Result |
+|---|---|
+| REP4 | 64/64 PASS |
+| motion, audio_out, audio_in (2 cycles) | 15 PASS, 0 FAIL; no I2C or codec errors; the only I2S errors are the known `channel has not been enabled` lines |
+| OTA to the other slot and activation | VALID, no unexpected panic, watchdog or rollback |
+| Face store after REP4 | `fallback_only` 1 until restart, as the code analysis predicted |
+| HEALTH 60 s / after REP4 | free 222 555 / 222 271; minimum 189 220 / 188 956; largest 147 456; PSRAM 7 011 372 / 6 886 444; `alloc_failed` 0 (step 2: free 204 891, minimum 171 532, largest 131 072) |
+| **GUI benchmark**, 3 x `BENCH 300` per case | **FAIL**: mean frame period idle **1.137**, during a package install **1.130** of step 2 (limit 1.10). Maximum: 1.060 and 1.002. All frames complete, 0 display errors |
+| Netspike, scan only, with REP4 | PASS for the 64 KiB gate: boot_min 120 512, free 155 999, phase_min 152 543, largest 77 824, dma_free 148 259, psram_free 6 351 060; REP4 63/64 (the same artefact) |
+
+Mean frame period: idle 70 382 -> 80 001 us, during a package install
+71 299 -> 80 580 us. Before the network starts, `boot_min` is 33 215 and
+32 859 B under `free`, matching the explanation of a reserve pool added after
+start. The netspike build is kept (worktree `n3`) for the HTTPS measurement.
+
+The board ends on `eabi` `rep` (0.3.271) in both slots.
