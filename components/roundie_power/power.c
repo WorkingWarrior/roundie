@@ -150,15 +150,14 @@ void roundie_power_woke(roundie_power_t *power, int64_t now_us, bool user_wake)
     power->touch_held = user_wake;
     power->touch_seen = false;
     power->touch_hold_until_us = now_us + ROUNDIE_POWER_WAKE_TOUCH_WINDOW_US;
-    /* A user wake may be the BOOT press itself: its release arms the button.
-     * A timer wake had no press. The debounced level is stale (the GUI does
-     * not sample while parked, possibly since before a release), so start
-     * from released and armed, or the first press would only arm it (M8-B). */
+    /* The debounced level is stale (the GUI does not sample while parked,
+     * possibly since before a release). A user wake may be the BOOT press
+     * itself, so start from pressed: the pin reading released arms the button,
+     * at once after a touch wake (F24). A timer wake had no press: released
+     * and armed, or the first press would only arm it (M8-B). */
     power->button_armed = !user_wake;
-    if (!user_wake) {
-        power->button_low = false;
-        power->button_sample = false;
-    }
+    power->button_low = user_wake;
+    power->button_sample = user_wake;
 }
 
 uint64_t roundie_power_sleep_timer_us(uint32_t limit_s, int64_t due_us, bool has_reference, bool *for_deadline)

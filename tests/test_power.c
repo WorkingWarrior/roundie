@@ -108,6 +108,12 @@ static void sleep_and_wake(void)
     assert(hold_button(&power, &now, false) == ROUNDIE_POWER_NO_ACTION);
     assert(hold_button(&power, &now, true) == ROUNDIE_POWER_TOGGLE_MENU);
     assert(hold_button(&power, &now, false) == ROUNDIE_POWER_NO_ACTION);
+    /* A touch woke the device, BOOT is up: the first press opens the menu. */
+    roundie_power_sleep_entered(&power);
+    roundie_power_woke(&power, now, true);
+    assert(hold_button(&power, &now, false) == ROUNDIE_POWER_NO_ACTION);
+    assert(hold_button(&power, &now, true) == ROUNDIE_POWER_TOGGLE_MENU);
+    assert(hold_button(&power, &now, false) == ROUNDIE_POWER_NO_ACTION);
     /* The waking touch is withheld until release. */
     roundie_power_sleep_entered(&power);
     roundie_power_woke(&power, now, true);
