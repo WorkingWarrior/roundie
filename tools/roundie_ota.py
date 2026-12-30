@@ -101,7 +101,7 @@ def request(port, command, timeout=8.0):
         return parse_reply(reply, request_id)
     # BUSY (503) means the request was not executed, so sending it again is safe.
     # A radio that is stopping may take longer than a Flash step.
-    return retry_busy(send, attempts=15)
+    return retry_busy(send, attempts=15) if command.startswith("BEGIN") else retry_busy(send)
 
 
 def inspect_image(stream):

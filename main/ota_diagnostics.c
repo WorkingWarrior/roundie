@@ -5,6 +5,9 @@
 #include <string.h>
 #include "driver/usb_serial_jtag.h"
 #include "esp_log.h"
+#if CONFIG_ROUNDIE_NETWORK
+#include "esp_timer.h"
+#endif
 #include "esp_ota_ops.h"
 #include "esp_system.h"
 #include "freertos/FreeRTOS.h"
