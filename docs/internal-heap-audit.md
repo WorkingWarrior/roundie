@@ -387,7 +387,11 @@ DMA-capable memory and the largest block: the largest internal block fell to
 | Spike image, before Wi-Fi (boot low) | 55,168 | M |
 | Wi-Fi scan, partial REP4 | 23,664 | M |
 | Wi-Fi + HTTPS, partial REP4 | 14,648 | M |
-| Wi-Fi + HTTPS + full REP4, variant 2 | 65..73 K | E |
+| Step 1 `rep`, idle at 60 s | 118,896 | M, [memory-series.md](memory-series.md) |
+| Variant 2, scan only, full REP4 | 56,976 | M |
+| Step 1 + Wi-Fi scan / with REP4 (N1) | 60,552 / lowest free 89,007 | M |
+| Step 2 + Wi-Fi scan + full REP4 | about 105 K | E |
+| Step 2 + Wi-Fi + HTTPS + full REP4 | about 96..100 K | E |
 | Alarm or sound during HTTPS, OTA with network, USB storage with Wi-Fi | unknown | not measured |
 
 The boot-time minimum is an aggregate of per-region minima and need not have
@@ -419,8 +423,29 @@ One step at a time, each with its own baseline and revert.
 | 4 | Audio allocated only while used | 0 when sound and HTTPS overlap; 12..25 K otherwise (E) | start latency, alarm must not fail, amplifier click, teardown | 0 |
 | 5 | Release the ELF input after relocation; worker stacks | PSRAM only; about 5 K (E) | small | stack marks on OTA paths |
 
-Expected worst case (E): 65..73 K after step 1, 114..122 K after step 2,
-124..142 K after step 3.
+**Correction (2026-12-30, measured).** The estimate of 65..73 K for variant 2
+was too high: the scan alone, with REP4, reached 56,976 B, under the gate. On
+step 1 the decomposition is: spike image -16.4 K, netif -6.8 K, Wi-Fi start and
+scan -35.1 K, REP4 -3.6 K. Lowest simultaneous free memory was 92.6 K (89.0 K
+with REP4); `boot_min` is lower because it adds per-region lows from different
+moments. Both are reported; the gate stays on `boot_min`.
+
+Expected worst case (E): about 96..100 K after step 2 (HTTPS included),
+106..120 K after step 3. The proposed reserve (9.3, about 124 K) is not yet
+reached by these estimates.
+
+Step 2 as built: the 48 KiB LVGL pool is allocated in PSRAM with XIP
+(`main/lvgl_pool`), static DIRAM 187,762 -> 139,010 B (build). During OTA
+receive, verify and activation the screen shows one static view and nothing is
+redrawn (`main/update_screen.c`). The GUI benchmark cannot complete frames
+while that view is shown.
+
+**After step 2, not in parallel:** before any network call `boot_min` is
+33,215 B under `free`, from allocations made and freed during start-up (seen
+already at `app_main`, section 8). Find what makes them and whether they can be
+smaller or in PSRAM. The region is not known yet: the spike's window monitor
+resets the history, so it needs a region dump without the monitor. The size is
+close to `SPIRAM_MALLOC_RESERVE_INTERNAL` (32 KiB), a hypothesis only.
 
 Step 2 and the record of section 8: the PSRAM pool failed only criterion 2
 (maximum frame during OTA 834 ms against 707 ms, ratio 1.18 > 1.10); no crash
