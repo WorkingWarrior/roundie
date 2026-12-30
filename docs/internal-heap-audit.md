@@ -423,7 +423,7 @@ One step at a time, each with its own baseline and revert.
 | 1 | Adopt variant 2 in `eabi`; derive the loader reserve from real need; SDK heap to PSRAM with quota and no internal fallback | about 50..58 K over variant 1 (E); SDK heap at most 4 K, but frees the quota to grow | slower paths reading PSRAM; valid only with XIP; dispatch and GUI gates rerun | 0 |
 | 2 | LVGL pool to PSRAM, with a GUI policy during OTA | +48 K (B) | GUI timing | owner approves the OTA requirement before the run |
 | 3 | Move code out of internal RAM where XIP keeps the cache on (heap, ringbuf, SPI, HAL options) | 10..20 K (E) | a cache-disabled or ISR path | 1; OTA and fault tests |
-| 4 | Audio allocated only while used | 0 when sound and HTTPS overlap; 12..25 K otherwise (E) | start latency, alarm must not fail, amplifier click, teardown | 0 |
+| 4 | Audio allocated only while used (microphone side and buffers built, [audio.md](audio.md); speaker DMA kept for alarms) | 0 when sound and HTTPS overlap; 12..25 K otherwise (E) | start latency, alarm must not fail, amplifier click, teardown | 0 |
 | 5 | Release the ELF input after relocation; worker stacks | PSRAM only; about 5 K (E) | small | stack marks on OTA paths |
 
 **Correction (2026-12-30, measured).** The estimate of 65..73 K for variant 2

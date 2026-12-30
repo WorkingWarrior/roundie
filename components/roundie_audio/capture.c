@@ -1,5 +1,5 @@
 /* Microphone capture (docs/device-services.md 12.8): one session at a time.
- * A system task opens the board's input codec at the session's rate, reads
+ * A task that exists only while a session does opens the board's input codec at the session's rate, reads
  * CHUNK_FRAMES stereo frames at a time and stores them, converted to the
  * session's layout, in a ring the owner reads from.
  *
@@ -10,6 +10,7 @@
 #include <stdatomic.h>
 #include <string.h>
 #include "audio_private.h"
+#include "esp_attr.h"
 #include "esp_codec_dev.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -54,15 +55,17 @@ typedef struct {
 
 static esp_codec_dev_handle_t microphone;
 static SemaphoreHandle_t mutex;
-static TaskHandle_t task;
+static roundie_board_t *microphone_board;
+static bool task_running; /* under mutex */
 static session_t session;
 static atomic_bool capture_allowed = true; /* the user's microphone switch */
 static atomic_bool capture_running;        /* a session holds the hardware path */
 static void (*_Atomic capture_changed)(void);
 
-static void note_running(bool running)
+/* The state is stored under mutex, so it follows the sessions' order; the hook
+ * runs after it is released. */
+static void report_running(void)
 {
-    atomic_store(&capture_running, running);
     void (*changed)(void) = atomic_load(&capture_changed);
     if (changed != NULL) {
         changed();
@@ -109,9 +112,16 @@ static void release(uint32_t reason)
         reason = session.end_reason;
     }
     heap_caps_free(session.storage);
-    memset(&session, 0, sizeof(session));
+    session.storage = NULL;
+    session.closing = true; /* read() refuses the freed ring */
     xSemaphoreGive(mutex);
-    note_running(false);
+    /* Before the session is cleared: no new open may run alongside. */
+    (void)roundie_board_microphone_dma(microphone_board, false);
+    xSemaphoreTake(mutex, portMAX_DELAY);
+    memset(&session, 0, sizeof(session));
+    atomic_store(&capture_running, false);
+    xSemaphoreGive(mutex);
+    report_running();
     portENTER_CRITICAL(&state_lock);
     state.captures++;
     state.overruns += overruns;
@@ -124,8 +134,8 @@ static void release(uint32_t reason)
 static void capture_task(void *unused)
 {
     (void)unused;
-    static int16_t stereo[2U * CHUNK_FRAMES];
-    static int16_t pcm[2U * CHUNK_FRAMES];
+    EXT_RAM_BSS_ATTR static int16_t stereo[2U * CHUNK_FRAMES];
+    EXT_RAM_BSS_ATTR static int16_t pcm[2U * CHUNK_FRAMES];
     for (;;) {
         xSemaphoreTake(mutex, portMAX_DELAY);
         bool open = session.open;
@@ -134,10 +144,12 @@ static void capture_task(void *unused)
         uint32_t context = session.context;
         uint32_t sample_rate = session.sample_rate;
         uint8_t channels = session.channels;
+        if (!open) {
+            task_running = false;
+        }
         xSemaphoreGive(mutex);
         if (!open) {
-            (void)ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-            continue;
+            vTaskDelete(NULL);
         }
         if (!closing && client != NULL && !client->alive(context)) {
             closing = true;
@@ -227,13 +239,14 @@ void roundie_audio_capture_start(roundie_board_t *board)
         return;
     }
     mutex = xSemaphoreCreateMutex();
-    if (mutex == NULL || xTaskCreate(capture_task, "audio_in", TASK_STACK, NULL, TASK_PRIORITY, &task) != pdPASS) {
+    if (mutex == NULL) {
         portENTER_CRITICAL(&state_lock);
-        state.step = "capture task";
+        state.step = "capture mutex";
         portEXIT_CRITICAL(&state_lock);
-        ESP_LOGW(TAG, "No microphone input: capture task");
+        ESP_LOGW(TAG, "No microphone input: capture mutex");
         return;
     }
+    microphone_board = board;
     microphone = board_microphone.device;
     portENTER_CRITICAL(&state_lock);
     state.ready = true;
@@ -287,10 +300,24 @@ esp_err_t roundie_audio_capture_open(uint32_t owner, uint32_t sample_rate, uint8
     }
     session.generation = generation_counter;
     session.open = true;
+    /* The receive DMA buffers and the task live only as long as a session. */
+    bool ready = roundie_board_microphone_dma(microphone_board, true) == ESP_OK;
+    if (ready && !task_running) {
+        task_running = xTaskCreate(capture_task, "audio_in", TASK_STACK, NULL, TASK_PRIORITY, NULL) == pdPASS;
+        ready = task_running;
+    }
+    if (!ready) {
+        (void)roundie_board_microphone_dma(microphone_board, false);
+        memset(&session, 0, sizeof(session));
+        roundie_audio_rate_release(true);
+        xSemaphoreGive(mutex);
+        heap_caps_free(storage);
+        return ESP_ERR_NO_MEM;
+    }
     *out = session.generation;
+    atomic_store(&capture_running, true);
     xSemaphoreGive(mutex);
-    note_running(true); /* shown before the capture task opens the codec */
-    xTaskNotifyGive(task);
+    report_running(); /* the codec takes longer to open than this */
     return ESP_OK;
 }
 
@@ -339,15 +366,11 @@ void roundie_audio_capture_set_allowed(bool allowed)
     if (xSemaphoreTake(mutex, pdMS_TO_TICKS(MUTEX_WAIT_MS)) != pdTRUE) {
         return;
     }
-    bool running = session.open && !session.closing;
-    if (running) {
+    if (session.open && !session.closing) {
         session.closing = true;
         session.end_reason = ROUNDIE_AUDIO_END_CLOSED;
     }
     xSemaphoreGive(mutex);
-    if (running) {
-        xTaskNotifyGive(task);
-    }
 }
 
 bool roundie_audio_capture_active(void)
@@ -371,9 +394,6 @@ void roundie_audio_capture_end(roundie_audio_capture_t capture, uint32_t reason)
         session.end_reason = reason;
     }
     xSemaphoreGive(mutex);
-    if (mine) {
-        xTaskNotifyGive(task);
-    }
 }
 
 bool roundie_audio_capture_release_owner(uint32_t owner, uint32_t timeout_ms)
@@ -390,9 +410,6 @@ bool roundie_audio_capture_release_owner(uint32_t owner, uint32_t timeout_ms)
         session.end_reason = ROUNDIE_AUDIO_END_CLOSED;
     }
     xSemaphoreGive(mutex);
-    if (mine) {
-        xTaskNotifyGive(task);
-    }
     int64_t deadline = esp_timer_get_time() + (int64_t)timeout_ms * 1000;
     while (mine) {
         if (xSemaphoreTake(mutex, pdMS_TO_TICKS(MUTEX_WAIT_MS)) == pdTRUE) {

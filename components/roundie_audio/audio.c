@@ -2,6 +2,7 @@
 #include "audio_private.h"
 #include <stdatomic.h>
 #include <string.h>
+#include "esp_attr.h"
 #include "esp_codec_dev.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -175,7 +176,7 @@ static void play(const tone_request_t *request)
         if (esp_codec_dev_set_out_vol(device, (float)volume) != ESP_CODEC_DEV_OK) {
             count_error();
         }
-        static int16_t chunk[2U * CHUNK_FRAMES];
+        EXT_RAM_BSS_ATTR static int16_t chunk[2U * CHUNK_FRAMES];
         if (request->melody) {
             for (size_t index = 0; index < sizeof(melody) / sizeof(melody[0]) && !atomic_load(&stop_requested); index++) {
                 if (!play_note(melody[index].frequency_hz, melody[index].duration_ms, sample_rate, chunk)) {
@@ -258,7 +259,7 @@ static uint8_t codec_volume_for_master(void)
 static void stream_release(uint32_t reason)
 {
     if (stream.codec_open) {
-        static int16_t silence[2U * CHUNK_FRAMES];
+        EXT_RAM_BSS_ATTR static int16_t silence[2U * CHUNK_FRAMES];
         memset(silence, 0, sizeof(silence));
         esp_codec_dev_write(device, silence, (int)sizeof(silence));
         esp_codec_dev_close(device);
@@ -326,8 +327,8 @@ static void stream_report_phase(void)
 /* Audio task only: decides and plays chunks until it has to wait. */
 static void stream_service(void)
 {
-    static int16_t stereo[2U * CHUNK_FRAMES];
-    static int16_t pcm[2U * CHUNK_FRAMES];
+    EXT_RAM_BSS_ATTR static int16_t stereo[2U * CHUNK_FRAMES];
+    EXT_RAM_BSS_ATTR static int16_t pcm[2U * CHUNK_FRAMES];
     const size_t chunk_bytes = (size_t)CHUNK_FRAMES * stream.channels * sizeof(int16_t);
     stream_check_owner();
     for (;;) {
@@ -740,7 +741,7 @@ static void selftest_task(void *argument)
     roundie_audio_stream_t handle = roundie_audio_stream_open(ROUNDIE_AUDIO_OWNER_DIAGNOSTIC, ROUNDIE_AUDIO_SAMPLE_RATE, 2, test.volume_percent);
     if (handle != 0) {
         roundie_tone_t tone;
-        static int16_t buffer[2U * CHUNK_FRAMES];
+        EXT_RAM_BSS_ATTR static int16_t buffer[2U * CHUNK_FRAMES];
         roundie_tone_init(&tone, test.frequency_hz, ROUNDIE_AUDIO_SAMPLE_RATE, test.duration_ms, TONE_AMPLITUDE);
         uint32_t half = tone.total_frames / 2U;
         bool stalled = test.stall_ms == 0;

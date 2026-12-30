@@ -19,6 +19,25 @@ design record, measurements and pending items are in
 commands `MIC`, `MICRESULT`, `MICW` and `MICDUMP` (`tools/roundie_audio.py
 mic`, `micresult`) record through the capture path for bring-up.
 
+## Internal memory: what exists only while used (2026-12-30)
+
+Start-latency requirement, written before any measurement of this change: a
+system alert sounds within **250 ms** of the request, also when it preempts an
+application stream (roadmap E4c, "proposed target").
+
+| Resource | When |
+|---|---|
+| Speaker DMA (6 x 960 B), audio task and its stack | always: the alert's reserve, so starting it allocates nothing but the codec library's own small objects |
+| Microphone DMA (1.85B) | 6 x 240 B idle, 6 x 960 B while a capture session is open |
+| Capture task and its 3 KiB stack | only while a capture session is open |
+| Tone, stream and capture PCM buffers | PSRAM (`EXT_RAM_BSS_ATTR`, `rep` profile) |
+| Stream and capture rings | PSRAM, allocated per session (unchanged) |
+
+`audio_in.open` can now fail for lack of internal memory
+(`ESP_ERR_NO_MEM`, already part of the contract for the ring). The task stacks
+stay internal: a PSRAM stack below the executor's on core 1 would trip its
+stack-pointer monitor.
+
 ## Hardware facts (Rev1.1 schematic, hash `d4333dcc…9b6d`, drawing only)
 
 | Part | Fact |

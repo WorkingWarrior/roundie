@@ -800,6 +800,13 @@ esp_err_t roundie_board_microphone_start(roundie_board_t *board, roundie_board_m
     return ESP_ERR_NOT_SUPPORTED;
 }
 
+esp_err_t roundie_board_microphone_dma(roundie_board_t *board, bool active)
+{
+    (void)board;
+    (void)active;
+    return ESP_ERR_NOT_SUPPORTED;
+}
+
 esp_err_t roundie_board_speaker_read_register(roundie_board_t *board, uint8_t reg, uint8_t *value)
 {
     if (board == NULL || value == NULL) {

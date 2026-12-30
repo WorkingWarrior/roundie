@@ -160,6 +160,11 @@ typedef struct {
     const char *failed_step;
 } roundie_board_microphone_t;
 esp_err_t roundie_board_microphone_start(roundie_board_t *board, roundie_board_microphone_t *microphone);
+/* The microphones' receive DMA buffers exist at full size only while `active`:
+ * call with true before the input device is opened (ESP_ERR_NO_MEM leaves it
+ * unusable until a later call succeeds), with false after it is closed. The
+ * speaker's buffers are never touched: an alert needs no allocation. */
+esp_err_t roundie_board_microphone_dma(roundie_board_t *board, bool active);
 /* Development: one codec control register, independent of playback. */
 esp_err_t roundie_board_speaker_read_register(roundie_board_t *board, uint8_t reg, uint8_t *value);
 

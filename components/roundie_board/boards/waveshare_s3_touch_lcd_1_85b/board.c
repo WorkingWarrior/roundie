@@ -83,6 +83,7 @@ struct roundie_board {
     const audio_codec_ctrl_if_t *codec_control;
     const audio_codec_data_if_t *codec_data; /* the duplex I2S pair, shared by both codecs */
     bool microphone_started;
+    i2s_chan_handle_t microphone_channel; /* the pair's receive side */
     qmi8658_t motion;
 };
 
@@ -806,6 +807,7 @@ esp_err_t roundie_board_speaker_start(roundie_board_t *board, uint32_t sample_ra
     audio_codec_i2s_cfg_t i2s_config = {.port = BOARD_I2S_PORT, .tx_handle = transmit, .rx_handle = receive};
     const audio_codec_data_if_t *data = audio_codec_new_i2s_data(&i2s_config);
     board->codec_data = data;
+    board->microphone_channel = receive;
     const audio_codec_gpio_if_t *gpio = audio_codec_new_gpio();
     if (control == NULL || data == NULL || gpio == NULL) {
         board->codec_data = NULL;
@@ -843,6 +845,25 @@ esp_err_t roundie_board_speaker_start(roundie_board_t *board, uint32_t sample_ra
     ESP_LOGI(TAG, "Speaker: ES8311 id %02x %02x %02x, amplifier on GPIO%d", speaker->codec_id[0],
              speaker->codec_id[1], speaker->codec_id[2], (int)BOARD_SPEAKER_PA);
     return ESP_OK;
+}
+
+esp_err_t roundie_board_microphone_dma(roundie_board_t *board, bool active)
+{
+    if (board == NULL || board->microphone_channel == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    /* The driver reallocates the DMA buffers when a frame's size changes: idle
+     * is 8-bit mono (240 B each), recording 16-bit stereo (960 B), which the
+     * codec library then configures again. The slot stays 16 bits wide, so no
+     * clock changes. */
+    i2s_std_slot_config_t slot = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO);
+    if (!active) {
+        slot.data_bit_width = I2S_DATA_BIT_WIDTH_8BIT;
+        slot.slot_bit_width = I2S_SLOT_BIT_WIDTH_16BIT;
+        slot.slot_mode = I2S_SLOT_MODE_MONO;
+        slot.slot_mask = I2S_STD_SLOT_LEFT;
+    }
+    return i2s_channel_reconfig_std_slot(board->microphone_channel, &slot);
 }
 
 /* After roundie_board_speaker_start(): the ES7210 on the speaker's duplex
@@ -915,6 +936,9 @@ esp_err_t roundie_board_microphone_start(roundie_board_t *board, roundie_board_m
         return ESP_FAIL;
     }
     board->microphone_started = true;
+    if (roundie_board_microphone_dma(board, false) != ESP_OK) {
+        ESP_LOGW(TAG, "Microphone DMA stays at full size");
+    }
     microphone->microphones = 2;
     microphone->failed_step = "ok";
     ESP_LOGI(TAG, "Microphones: ES7210 id %02x %02x, MIC1 left, MIC2 right", microphone->codec_id[0],
