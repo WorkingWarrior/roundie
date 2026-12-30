@@ -171,7 +171,7 @@ static bool request_sleep(void)
 {
     bool accepted = false;
     roundie_lock(&roundie_power_shared.lock);
-    if (roundie_power_shared.phase == SLEEP_IDLE &&
+    if (roundie_power_shared.phase == SLEEP_IDLE && roundie_power_shared.command == COMMAND_NONE &&
         roundie_pm_request_light_sleep(&roundie_power_shared.pm, roundie_time_us()) == ROUNDIE_POWER_ALLOWED) {
         roundie_power_shared.phase = SLEEP_REQUESTED;
         roundie_power_shared.sleep_limit_s = CONFIG_ROUNDIE_POWER_SLEEP_SAFETY_SECONDS;
@@ -367,6 +367,11 @@ bool roundie_power_gui_poll(int64_t now_us, bool dma_idle, bool keep_display)
         }
     }
     if (phase == SLEEP_RESUMED) {
+        /* A sleep aborted while parking may find a transfer in flight. */
+        if (!dma_idle) {
+            gui_deadline_us = now_us;
+            return true;
+        }
         roundie_power_woke(&policy, now_us, user_wake);
         if (user_wake) {
             /* Light sleep may leave the panel blank (board-specific, see
