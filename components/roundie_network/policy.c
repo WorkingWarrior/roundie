@@ -47,6 +47,7 @@ roundie_network_action_t roundie_network_policy_step(roundie_network_policy_t *p
             return ROUNDIE_NETWORK_DO_NOTHING;
         }
         policy->radio = true;
+        policy->since_ms = now_ms;
         expect_connection(policy, now_ms, 0);
         return ROUNDIE_NETWORK_DO_START;
     }
@@ -65,10 +66,14 @@ roundie_network_action_t roundie_network_policy_step(roundie_network_policy_t *p
             return ROUNDIE_NETWORK_DO_NOTHING;
         }
         if ((events & ROUNDIE_NETWORK_EVENT_DISCONNECTED) != 0u || passed(now_ms, policy->deadline_ms)) {
-            if ((uint8_t)(policy->index + 1u) >= inputs->networks) {
-                return fail(policy, inputs);
+            uint8_t next = (uint8_t)(policy->index + 1u);
+            if (next >= inputs->networks) {
+                if (passed(now_ms, policy->since_ms + ROUNDIE_NETWORK_CONNECT_MS)) {
+                    return fail(policy, inputs);
+                }
+                next = 0;
             }
-            expect_connection(policy, now_ms, (uint8_t)(policy->index + 1u));
+            expect_connection(policy, now_ms, next);
             return ROUNDIE_NETWORK_DO_CONNECT;
         }
         return ROUNDIE_NETWORK_DO_NOTHING;
@@ -77,6 +82,7 @@ roundie_network_action_t roundie_network_policy_step(roundie_network_policy_t *p
         if (!inputs->wanted) {
             return stop(policy);
         }
+        policy->since_ms = now_ms;
         expect_connection(policy, now_ms, 0);
         return ROUNDIE_NETWORK_DO_CONNECT;
     }

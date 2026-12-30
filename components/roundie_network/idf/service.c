@@ -4,8 +4,13 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "sdkconfig.h"
 #include "esp_attr.h"
 #include "esp_event.h"
+#if CONFIG_HEAP_TRACING_STANDALONE
+#include "esp_heap_caps.h"
+#include "esp_heap_trace.h"
+#endif
 #include "esp_log.h"
 #include "esp_netif.h"
 #include "esp_timer.h"
@@ -140,12 +145,35 @@ static esp_err_t connect_to(uint8_t index)
     return error == ESP_OK ? esp_wifi_connect() : error;
 }
 
+/* A diagnostic build only (CONFIG_HEAP_TRACING_STANDALONE): lists what a radio
+ * session allocated and did not free. The dump holds addresses, no data. */
+static void trace_session(bool begin)
+{
+#if CONFIG_HEAP_TRACING_STANDALONE
+    static EXT_RAM_BSS_ATTR heap_trace_record_t records[512];
+    static bool ready;
+    if (!ready) {
+        ready = heap_trace_init_standalone(records, sizeof(records) / sizeof(records[0])) == ESP_OK;
+    }
+    if (ready && begin) {
+        (void)heap_trace_start(HEAP_TRACE_LEAKS);
+    } else if (ready) {
+        (void)heap_trace_stop();
+        heap_trace_dump_caps(MALLOC_CAP_INTERNAL);
+    }
+#else
+    (void)begin;
+#endif
+}
+
 static esp_err_t radio_start(uint8_t index)
 {
+    trace_session(true);
     if (!netif_setup()) {
         return ESP_FAIL;
     }
-    const wifi_init_config_t init = WIFI_INIT_CONFIG_DEFAULT();
+    wifi_init_config_t init = WIFI_INIT_CONFIG_DEFAULT();
+    init.nvs_enable = 0; /* this service owns the credentials */
     esp_err_t error = esp_wifi_init(&init);
     if (error != ESP_OK) {
         return error;
@@ -175,6 +203,7 @@ static void radio_stop(void)
         }
         atomic_store(&radio_on, false);
     }
+    trace_session(false);
     atomic_store(&events, 0u);
 }
 

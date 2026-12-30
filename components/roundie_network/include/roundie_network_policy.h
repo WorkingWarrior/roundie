@@ -9,7 +9,10 @@
  * at a time.
  */
 
-#define ROUNDIE_NETWORK_CONNECT_MS 15000u /* per stored network */
+/* One network's turn lasts at most this long, and an attempt over the stored
+ * networks is not given up before it: a missing access point is reported
+ * within seconds, so the networks are tried again until then. */
+#define ROUNDIE_NETWORK_CONNECT_MS 15000u
 #define ROUNDIE_NETWORK_LINGER_MS 10000u  /* after the last user left */
 
 typedef enum {
@@ -50,6 +53,7 @@ typedef struct {
     uint32_t failed_request;
     uint32_t generation;
     uint32_t deadline_ms; /* meaningful while connecting or lingering */
+    uint32_t since_ms;    /* start of the attempt */
 } roundie_network_policy_t;
 
 /* One transition. The caller performs the returned action and calls again

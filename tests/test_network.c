@@ -26,10 +26,13 @@ static void policy_tests(void)
     assert(step(t + 16000u, ROUNDIE_NETWORK_EVENT_GOT_IP) == ROUNDIE_NETWORK_DO_NOTHING);
     assert(roundie_network_policy_state(&policy, &inputs) == ROUNDIE_NETWORK_ONLINE);
     assert(roundie_network_policy_wait_ms(&policy, t + 16000u) == UINT32_MAX);
-    /* The access point goes: all networks fail, then nothing until a request. */
+    /* The access point goes: the networks are tried again until the attempt
+     * has lasted long enough, then nothing until a request. */
     assert(step(20000, ROUNDIE_NETWORK_EVENT_DISCONNECTED) == ROUNDIE_NETWORK_DO_CONNECT && policy.index == 0);
     assert(step(20001, ROUNDIE_NETWORK_EVENT_DISCONNECTED) == ROUNDIE_NETWORK_DO_CONNECT && policy.index == 1);
-    assert(step(20002, ROUNDIE_NETWORK_EVENT_DISCONNECTED) == ROUNDIE_NETWORK_DO_STOP);
+    assert(step(22500, ROUNDIE_NETWORK_EVENT_DISCONNECTED) == ROUNDIE_NETWORK_DO_CONNECT && policy.index == 0);
+    assert(step(34000, ROUNDIE_NETWORK_EVENT_DISCONNECTED) == ROUNDIE_NETWORK_DO_CONNECT && policy.index == 1);
+    assert(step(35000, ROUNDIE_NETWORK_EVENT_DISCONNECTED) == ROUNDIE_NETWORK_DO_STOP);
     assert(roundie_network_policy_state(&policy, &inputs) == ROUNDIE_NETWORK_FAILED);
     assert(step(90000, 0) == ROUNDIE_NETWORK_DO_NOTHING);
     inputs.request = 2;

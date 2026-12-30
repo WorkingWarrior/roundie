@@ -2317,10 +2317,12 @@ driver's buffers. Modem sleep (`WIFI_PS_MIN_MODEM`) while connected. A
 failed connection is not retried until the next request.
 
 As built (N1, `components/roundie_network`): the worker task and the Wi-Fi
-driver exist only while somebody wants the network. Each stored network gets
-15 s, in the order stored; after the last one the state is `FAILED` until a new
-request, a changed list or the switch turned off and on. A connection lost
-while wanted starts again from the first network. A user that leaves before
+driver exist only while somebody wants the network. The stored networks are
+tried in order, each for at most 15 s; a missing access point or a refused
+password ends a turn within seconds, so the list is tried again until the
+attempt has lasted 15 s. Then the state is `FAILED` until a new request, a
+changed list or the switch turned off and on. A connection lost while wanted
+starts a new attempt from the first network. A user that leaves before
 the connection is made stops the radio at once. The network interface and the
 event loop cannot be removed in ESP-IDF (8.2 KB), so they are created on the
 first radio start, and a boot that never connects does not pay for them.

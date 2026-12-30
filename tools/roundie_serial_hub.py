@@ -25,6 +25,7 @@ writes on its own: only what a client sends.
 import argparse
 import errno
 import os
+import re
 import select
 import signal
 import sys
@@ -37,6 +38,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 LINE_LIMIT = 4096        # a longer device line is logged in pieces
 HOST_ECHO_LIMIT = 160    # host lines (upload DATA) are logged truncated
 REOPEN_INTERVAL = 0.1
+
+
+def redact(line):
+    """Keeps Wi-Fi network names and passwords (RN1, also base64) out of the log."""
+    line = re.sub(r"(!RN1 \S+ (?:ADD|REMOVE)) .*", r"\1 <redacted>", line)
+    return re.sub(r'("ssids":)\[[^\]]*\]?', r"\1<redacted>", line)
 
 
 class Hub:
@@ -93,7 +100,7 @@ class Hub:
 
     def flush_device_line(self):
         if self.device_line:
-            self.note("<", bytes(self.device_line).decode("utf-8", "replace").rstrip("\r\n"))
+            self.note("<", redact(bytes(self.device_line).decode("utf-8", "replace").rstrip("\r\n")))
             self.device_line.clear()
 
     def from_device(self, data):
@@ -114,8 +121,7 @@ class Hub:
         for byte in data:
             if byte == 0x0A:
                 text = bytes(self.host_line).decode("utf-8", "replace").rstrip("\r")
-                if text.startswith("!RN1 ") and " ADD " in text:
-                    text = text.partition(" ADD ")[0] + " ADD <redacted>"
+                text = redact(text)
                 if len(text) > HOST_ECHO_LIMIT:
                     text = text[:HOST_ECHO_LIMIT] + f"... ({len(text)} bytes)"
                 self.note(">", text)
