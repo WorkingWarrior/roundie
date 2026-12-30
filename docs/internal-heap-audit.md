@@ -467,6 +467,12 @@ Mode, and the one normal trial after it starts the face store with
 not a held resource or fragmentation, and it lasts until the next restart even
 after the trial is stable.
 
+**Step 3 as built (not run on a board):** heap, SPI master ISR and ring buffer
+ISR functions out of internal RAM in the `rep` defaults; 1.85B `rep` static
+DIRAM 139,010 -> 121,226 B. To check on the board: GUI benchmark (the LCD ISR
+now runs from PSRAM), REP4, OTA with its Flash writes, motion and audio.
+Left in internal RAM: GDMA, I2C, peripheral control, SPI Flash and MSPI code.
+
 Step 2 and the record of section 8: the PSRAM pool failed only criterion 2
 (maximum frame during OTA 834 ms against 707 ms, ratio 1.18 > 1.10); no crash
 or display error. The criterion is not changed afterwards. A new run is valid
