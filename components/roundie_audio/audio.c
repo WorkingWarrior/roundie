@@ -320,11 +320,12 @@ static void stream_apply_requests(void)
 {
     bool end = atomic_load(&end_request) == stream.generation;
     bool close = atomic_load(&close_request) == stream.generation;
-    if ((!end && !close) || stream.closing) {
+    /* A closing stream that drains can still be ended. */
+    if ((!end && !close) || (stream.closing && !stream.drain)) {
         return;
     }
     xSemaphoreTake(stream_mutex, portMAX_DELAY);
-    if (!stream.closing) {
+    if (!stream.closing || stream.drain) {
         stream.closing = true;
         stream.drain = false;
         if (end) {

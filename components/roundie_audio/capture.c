@@ -43,6 +43,7 @@ typedef struct {
     bool closing;
     uint32_t end_reason; /* given to the client instead of the task's own, when set */
     uint32_t generation;
+    uint32_t revocations; /* at open */
     uint32_t owner;
     uint32_t sample_rate;
     uint8_t channels;
@@ -64,6 +65,9 @@ static atomic_bool capture_running;        /* a session holds the hardware path 
  * still stops the recording (F13). */
 static _Atomic uint32_t end_request;
 static _Atomic uint32_t end_request_reason;
+/* Counts switch-offs: a session opened before one ends, however soon the
+ * switch is on again. */
+static _Atomic uint32_t revocations;
 static void (*_Atomic capture_changed)(void);
 
 /* The state is stored under mutex, so it follows the sessions' order; the hook
@@ -149,6 +153,7 @@ static void capture_task(void *unused)
         uint32_t sample_rate = session.sample_rate;
         uint8_t channels = session.channels;
         uint32_t generation = session.generation;
+        bool revoked = session.revocations != atomic_load(&revocations);
         if (!open) {
             task_running = false;
         } else if (!session.closing && atomic_load(&end_request) == generation) {
@@ -161,7 +166,7 @@ static void capture_task(void *unused)
         }
         /* The user's switch, read before every chunk: off stops the recording
          * even if set_allowed() could not take the mutex (F13). */
-        if (!closing && (!atomic_load(&capture_allowed) || (client != NULL && !client->alive(context)))) {
+        if (!closing && (revoked || !atomic_load(&capture_allowed) || (client != NULL && !client->alive(context)))) {
             closing = true;
         }
         if (closing) {
@@ -303,6 +308,7 @@ esp_err_t roundie_audio_capture_open(uint32_t owner, uint32_t sample_rate, uint8
     session.storage = storage;
     roundie_ring_init(&session.ring, storage, ROUNDIE_AUDIO_CAPTURE_RING_BYTES);
     session.owner = owner;
+    session.revocations = atomic_load(&revocations);
     session.sample_rate = sample_rate;
     session.channels = channels;
     session.client = client;
@@ -372,6 +378,9 @@ bool roundie_audio_capture_info(roundie_audio_capture_t capture, roundie_audio_c
 void roundie_audio_capture_set_allowed(bool allowed)
 {
     atomic_store(&capture_allowed, allowed);
+    if (!allowed) {
+        atomic_fetch_add(&revocations, 1U);
+    }
     if (allowed || mutex == NULL) {
         return;
     }
