@@ -240,3 +240,24 @@ A first run was invalid: a malformed `MIC` command of the test script was
 refused, and `MICRESULT` with no recording then divided by zero
 (`main/audio_diagnostics.c`, `block_frames` = 0, present before this change;
 fixed since: it now answers `ESP_ERR_INVALID_STATE`), which left the board in safe mode. The rerun used valid commands.
+
+## N1 Wi-Fi service without a hotspot (`41eb614`)
+
+1.85B, 600 mAh, 2026-12-30, `rep` from `claude/network-n1` (on `eabi`
+`a9de6fe`), fresh build directory, the branch's serial hub.
+
+| Point | Result |
+|---|---|
+| Start, `status` | PASS: `no-config`, radio 0, no new errors |
+| Wi-Fi switch survives a restart | PASS over `RN1 OFF/ON`; the Quick Settings toggle and its look PENDING |
+| Fictional network, `connect 30` | `failed`, radio 0, but **after about 2.5 s, not the expected 15 s** (a disconnect event ends the network's turn) |
+| Memory after the failed connect | free 193 515 -> 192 935 B (-580); **largest block 118 784 -> 81 920 B, until the next restart**; a second attempt changed nothing |
+| SSID and password in the logs | PASS: neither in plain text. `LIST` replies carry the SSID in base64 by design |
+| Full REP4 with a stored network | PASS: 64/64 |
+
+Internal heap, `HEALTH` (`rep`): after start free 201 499, largest 126 976;
+with a stored network 193 515 (the interface, about 8 KB); after REP4 free
+193 239, largest 118 784. Lowest `boot_min` 122 008 B, during the connect
+(floor 65 536). `alloc_failed` 0; no panic or watchdog beyond the intentional
+fault steps. `HEALTH` has no DMA figure, so DMA free is not recorded. The
+fictional network was removed afterwards. The hotspot part is not run.
