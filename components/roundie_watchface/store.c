@@ -61,6 +61,11 @@ static struct {
     uint8_t values[ROUNDIE_FACE_SETTINGS_MAX];
     uint8_t count;
 } settings_request;
+#define SAVE_RETRY_US 5000000
+/* A failed write stays in its request slot until it is written or replaced by
+ * a newer one (F31). Locked. */
+static int64_t save_retry_at_us;
+static bool save_failed; /* poll only */
 static uint32_t select_serial; /* the SELECT offer whose success is persisted */
 static char select_id[ROUNDIE_FACE_ID];
 
@@ -671,6 +676,22 @@ esp_err_t roundie_watchface_select(const char *id)
     return result;
 }
 
+/* A removed face's pending writes are dropped. */
+static void forget_pending(const char *id)
+{
+    roundie_lock(&lock);
+    if (strcmp(persist_request.id, id) == 0) {
+        persist_request.due = false;
+    }
+    if (strcmp(settings_request.id, id) == 0) {
+        settings_request.due = false;
+    }
+    if (report.due && strcmp(report.id, id) == 0) {
+        report.due = false;
+    }
+    roundie_unlock(&lock);
+}
+
 esp_err_t roundie_watchface_remove(const char *id)
 {
     char path[PATH_SIZE];
@@ -686,6 +707,7 @@ esp_err_t roundie_watchface_remove(const char *id)
     if (path_for(path, id, ".cfg")) {
         roundie_io_unlink(path);
     }
+    forget_pending(id);
     roundie_lock(&lock);
     bool preferred = strcmp(status.preferred, id) == 0;
     bool active = strcmp(status.active, id) == 0;
@@ -707,15 +729,23 @@ esp_err_t roundie_watchface_remove(const char *id)
     return result;
 }
 
-static void persist(const char *id)
+static void write_failed(const char *reason)
 {
-    if (status.fallback_only || !platform->allowed()) {
-        failed(ESP_ERR_INVALID_STATE, "preference-admission");
-        return;
+    failed(ESP_FAIL, reason);
+    roundie_lock(&lock);
+    save_retry_at_us = platform->clock() + SAVE_RETRY_US;
+    roundie_unlock(&lock);
+    if (!save_failed && platform->not_saved != NULL) {
+        platform->not_saved();
     }
+    save_failed = true;
+}
+
+static bool persist(const char *id)
+{
     if (!write_preference(id)) {
-        failed(ESP_FAIL, "preference-write");
-        return;
+        write_failed("preference-write");
+        return false;
     }
     roundie_lock(&lock);
     if (strcmp(id, ROUNDIE_WATCHFACE_SYSTEM) == 0) {
@@ -724,6 +754,44 @@ static void persist(const char *id)
         snprintf(status.preferred, sizeof(status.preferred), "%s", id);
     }
     roundie_unlock(&lock);
+    return true;
+}
+
+/* The writes stay pending while storage is not admitted or a retry waits. */
+static void save_pending(int64_t now_us)
+{
+    bool admit = !status.fallback_only && platform->allowed();
+    roundie_lock(&lock);
+    bool ready = admit && now_us >= save_retry_at_us;
+    bool keep = ready && persist_request.due;
+    char keep_id[ROUNDIE_FACE_ID];
+    memcpy(keep_id, persist_request.id, sizeof(keep_id));
+    bool save = ready && settings_request.due;
+    char save_id[ROUNDIE_FACE_ID];
+    uint8_t values[ROUNDIE_FACE_SETTINGS_MAX];
+    uint8_t count = settings_request.count;
+    memcpy(save_id, settings_request.id, sizeof(save_id));
+    memcpy(values, settings_request.values, sizeof(values));
+    if (keep) {
+        persist_request.due = false;
+    }
+    if (save) {
+        settings_request.due = false;
+    }
+    roundie_unlock(&lock);
+    bool kept = !keep || persist(keep_id);
+    bool saved = !save || write_settings(save_id, values, count);
+    if (!saved) {
+        write_failed("settings-write");
+    }
+    roundie_lock(&lock);
+    /* Unless the GUI asked again meanwhile. */
+    persist_request.due = persist_request.due || !kept;
+    settings_request.due = settings_request.due || !saved;
+    roundie_unlock(&lock);
+    if ((keep || save) && kept && saved) {
+        save_failed = false;
+    }
 }
 
 void roundie_watchface_poll(int64_t now_us)
@@ -739,36 +807,19 @@ void roundie_watchface_poll(int64_t now_us)
         failed(ESP_ERR_INVALID_STATE, "transfer-cancelled-or-expired");
     }
     roundie_lock(&lock);
-    bool reported = report.due && report.purpose == ROUNDIE_FACE_PURPOSE_SELECT && report.success &&
-        report.serial == select_serial;
-    char reported_id[ROUNDIE_FACE_ID];
-    memcpy(reported_id, select_id, sizeof(reported_id));
+    if (report.due && report.purpose == ROUNDIE_FACE_PURPOSE_SELECT && report.success &&
+        report.serial == select_serial && !persist_request.due) {
+        persist_request.due = true;
+        memcpy(persist_request.id, select_id, sizeof(persist_request.id));
+        save_retry_at_us = 0;
+    }
     report.due = false;
     bool preview = preview_request.due;
     char preview_id[ROUNDIE_FACE_ID];
     memcpy(preview_id, preview_request.id, sizeof(preview_id));
     preview_request.due = false;
-    bool keep = persist_request.due;
-    char keep_id[ROUNDIE_FACE_ID];
-    memcpy(keep_id, persist_request.id, sizeof(keep_id));
-    persist_request.due = false;
-    bool save = settings_request.due;
-    char save_id[ROUNDIE_FACE_ID];
-    uint8_t values[ROUNDIE_FACE_SETTINGS_MAX];
-    uint8_t count = settings_request.count;
-    memcpy(save_id, settings_request.id, sizeof(save_id));
-    memcpy(values, settings_request.values, sizeof(values));
-    settings_request.due = false;
     roundie_unlock(&lock);
-    if (reported) {
-        persist(reported_id);
-    }
-    if (keep) {
-        persist(keep_id);
-    }
-    if (save && !status.fallback_only && platform->allowed() && !write_settings(save_id, values, count)) {
-        failed(ESP_FAIL, "settings-write");
-    }
+    save_pending(now_us);
     if (preview) {
         if (strcmp(preview_id, ROUNDIE_WATCHFACE_SYSTEM) == 0) {
             post(NULL, ROUNDIE_FACE_PURPOSE_PREVIEW);
@@ -848,6 +899,7 @@ void roundie_face_mailbox_persist(const char *id)
     roundie_lock(&lock);
     persist_request.due = true;
     snprintf(persist_request.id, sizeof(persist_request.id), "%s", id);
+    save_retry_at_us = 0;
     roundie_unlock(&lock);
     worker_wake();
 }
@@ -856,6 +908,7 @@ void roundie_face_mailbox_settings(const char *id, const uint8_t *values, unsign
 {
     roundie_lock(&lock);
     settings_request.due = true;
+    save_retry_at_us = 0;
     snprintf(settings_request.id, sizeof(settings_request.id), "%s", id);
     settings_request.count = (uint8_t)(count < ROUNDIE_FACE_SETTINGS_MAX ? count : ROUNDIE_FACE_SETTINGS_MAX);
     memcpy(settings_request.values, values, settings_request.count);

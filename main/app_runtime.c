@@ -17,6 +17,7 @@
 #include "roundie_bounded_io.h"
 #include "roundie_storage_mode.h"
 #include "roundie_watchface.h"
+#include "power_manager.h"
 #include "storage_diagnostics.h"
 #include "roundie_storage_io.h"
 #if CONFIG_ROUNDIE_DEV_ELF
@@ -169,9 +170,16 @@ void roundie_packages_free(void *memory)
 
 /* The watch face store shares the package store's admission, capacity and
  * PSRAM buffers (docs/watch-face-platform.md). */
+static void face_not_saved(void)
+{
+#if CONFIG_ROUNDIE_POWER
+    roundie_power_battery_alert(ROUNDIE_POWER_ALERT_SETTING_NOT_SAVED);
+#endif
+}
+
 static const roundie_watchface_store_platform_t face_store = {
     roundie_packages_allowed, roundie_packages_capacity, roundie_packages_allocate, roundie_packages_free,
-    roundie_packages_clock,
+    roundie_packages_clock, face_not_saved,
 };
 
 void roundie_app_runtime_faces_init(bool fallback_only)

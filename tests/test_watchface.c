@@ -405,13 +405,21 @@ static void test_free(void *memory)
     free(memory);
 }
 
+static int64_t clock_skew;
+static unsigned not_saved;
+
 static int64_t test_clock(void)
 {
-    return roundie_time_us();
+    return roundie_time_us() + clock_skew;
+}
+
+static void test_not_saved(void)
+{
+    not_saved++;
 }
 
 static const roundie_watchface_store_platform_t store_platform = {
-    test_allowed, test_capacity, test_allocate, test_free, test_clock,
+    test_allowed, test_capacity, test_allocate, test_free, test_clock, test_not_saved,
 };
 
 /* The store binds the declarative backend; without LVGL a marker is enough. */
@@ -567,6 +575,26 @@ static void test_store(int count, char **cases, const char *directory)
     CHECK(take(id, &purpose, &serial, settings));
     CHECK(strcmp(id, "org.roundie.face.minimal") == 0 && purpose == ROUNDIE_FACE_PURPOSE_BOOT && settings[0] == 0);
     gui_reports_active("org.roundie.face.minimal");
+
+    /* A failed write is reported once, stays pending and is retried (F31).
+     * A directory in the temporary file's place makes the write fail. */
+    CHECK(mkdir("faces/active.tmp", 0700) == 0);
+    roundie_face_mailbox_persist("org.roundie.face.analog");
+    roundie_watchface_poll(test_clock());
+    CHECK(not_saved == 1 && strcmp(store_status().error, "preference-write") == 0);
+    CHECK(strcmp(store_status().preferred, "org.roundie.face.minimal") == 0);
+    clock_skew += 6000000;
+    roundie_watchface_poll(test_clock());
+    CHECK(not_saved == 1);
+    CHECK(rmdir("faces/active.tmp") == 0);
+    roundie_watchface_poll(test_clock()); /* before the retry time */
+    CHECK(strcmp(store_status().preferred, "org.roundie.face.minimal") == 0);
+    clock_skew += 6000000;
+    roundie_watchface_poll(test_clock());
+    CHECK(strcmp(store_status().preferred, "org.roundie.face.analog") == 0 && not_saved == 1);
+    roundie_face_mailbox_persist("org.roundie.face.minimal");
+    roundie_watchface_poll(test_clock());
+    CHECK(strcmp(store_status().preferred, "org.roundie.face.minimal") == 0);
 
     /* Fallback-only start (Safe Mode, failed boot): nothing offered or admitted. */
     roundie_watchface_init(&store_platform, true);

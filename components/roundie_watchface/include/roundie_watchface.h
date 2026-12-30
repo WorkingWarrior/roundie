@@ -24,6 +24,9 @@ typedef struct {
     void *(*allocate)(size_t size); /* face buffers: PSRAM on the board */
     void (*free)(void *memory);
     int64_t (*clock)(void); /* monotonic microseconds */
+    /* NULL or: a face choice or face setting could not be stored; called on
+     * the first failure, the store retries it. */
+    void (*not_saved)(void);
 } roundie_watchface_store_platform_t;
 
 typedef struct {
