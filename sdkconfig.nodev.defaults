@@ -11,3 +11,6 @@
 # CONFIG_ROUNDIE_DEV_AUDIO is not set
 # CONFIG_ROUNDIE_BOOT_GUARD_TEST is not set
 # CONFIG_ROUNDIE_OTA_TEST_UNCONFIRMED_RESET is not set
+# A core dump holds task stacks, which may hold user data: developer images only.
+CONFIG_ESP_COREDUMP_ENABLE_TO_NONE=y
+# CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH is not set

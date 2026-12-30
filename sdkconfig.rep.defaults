@@ -3,8 +3,11 @@ CONFIG_PARTITION_TABLE_CUSTOM=y
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions/rep.csv"
 CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
 CONFIG_ROUNDIE_DEV_OTA=y
-# Reserve coredump space; enabling capture needs a separate measured gate.
-CONFIG_ESP_COREDUMP_ENABLE_TO_NONE=y
+# Developer images write a core dump to the coredump partition on a panic
+# (docs/crash-diagnostics.md): task stacks and registers only, never .bss, .data
+# or the heap; the log strings are left out to save internal RAM.
+CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=y
+# CONFIG_ESP_COREDUMP_LOGS is not set
 # Measured display decision: see docs/display-o2-240-candidate.md.
 CONFIG_COMPILER_OPTIMIZATION_PERF=y
 # Keeps the default 16 KB I-cache; a larger cache adds little under XIP.

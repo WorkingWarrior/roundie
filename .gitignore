@@ -33,3 +33,6 @@ __pycache__/
 /trace-archive/
 /build-cal/
 /ci-reports/
+# Core dumps hold RAM contents: never commit them.
+*.coredump
+coredump*.bin
