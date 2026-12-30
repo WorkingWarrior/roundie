@@ -179,3 +179,33 @@ Mean frame period: idle 70 382 -> 80 001 us, during a package install
 start. The netspike build is kept (worktree `n3`) for the HTTPS measurement.
 
 The board ends on `eabi` `rep` (0.3.271) in both slots.
+
+## ELF input buffer freed after load (`882ebcd`): PASS
+
+1.85B, 2026-12-30, image 0.3.272. Five applications launched and stopped
+three times after boot, and twice after REP4 (64/64): PSRAM returns exactly to
+the level after the first launch of that boot (6 881 512 B; 6 887 660 B after
+REP4), internal free unchanged, `alloc_failed` 0, only the intentional fault
+panics. Cherry-picked into `eabi`; the reverted step 3 does not come with it.
+
+## HTTPS with a hotspot: PASS for the 64 KiB gate (N0 rerun)
+
+1.85B, 600 mAh, 2026-12-30, current `eabi` (step 2 and `882ebcd`) with
+`trace-archive/netspike/netspike-on-step2.patch`; temporary phone hotspot,
+credentials not recorded. Minima are over all netspike lines.
+
+| Image | free | phase_min | boot_min | largest | dma_free | dma_phase_min | dma_largest | psram_free | stack_free | HTTPS 200 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| `rep`, with full REP4 | 132 603 | 128 171 | **96 140** | 59 392 | 124 863 | 120 431 | 59 392 | 6 249 400 | 3 632 | 14, all during REP4 |
+| `rep-nodev`, idle | 149 275 | 147 903 | **115 872** | 73 728 | 141 535 | 140 163 | 73 728 | 6 488 808 | 3 644 | 7 |
+
+`before_netif`: boot_min 151 152 (`rep`) and 163 440 (`rep-nodev`).
+`alloc_failed` 0; no panic or watchdog beyond the intentional fault steps.
+REP4 63 PASS, 1 FAIL (`memory stable across cycles`, the same artefact as
+with the scan: Wi-Fi is on in some cycles), so not the 64/64 of a run without
+the spike. Every GET returned 200 (577 B); no connect failure. The return from
+`rep-nodev` with `REQUEST`, `CLEAR`, `SELECT`, `REBOOT` worked. The earlier N0
+FAIL (14 648 B) was with the old configuration.
+
+The board ends on `eabi` `rep` (0.3.273) in both slots; the Wi-Fi settings
+file and the images built with it are deleted.
