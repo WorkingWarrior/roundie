@@ -43,8 +43,10 @@ off, Restart, USB storage, Safe Mode, Cancel; the labels are Polish) lie between
 y=56 and y=299, where the narrowest chord of the round panel is about 260 px.
 Restart, USB storage and Safe Mode run in the system worker; USB storage mode
 ([plan](usb-storage-mode-plan.md)) is a planned restart that also unloads the
-home application first, and light sleep is refused while it runs.
-They are refused while an application, staging or package transaction owns the
+foreground application first, and light sleep is refused while it runs.
+They first end the launcher's foreground application, home or not. They are
+refused while an application that could not be ended (for example a development
+ELF started over diagnostics), staging or a package transaction owns the
 runtime, while OTA is not idle, or outside a VALID image. The menu then shows
 "Exit the app first" or "Busy". Safe Mode writes the same persistent request as
 RS1 `REQUEST`. Safe Mode itself never binds the PowerManager: its display stays on
@@ -60,8 +62,10 @@ sleeps. The sequence is:
 
 1. A menu tap or RW1 posts a request.
 2. The worker refuses it outside stable normal mode, while OTA is not idle, or
-   while the runtime is busy (an application loaded, staging or a package
-   transaction).
+   while staging or a package transaction runs, or while audio still plays. A foreground
+   application does not refuse it: the worker ends it through its normal
+   lifecycle (waiting up to 3 s), and home is launched after the wake. The
+   previous application is not restored.
 3. The GUI closes the menu and waits until every submitted LCD transfer has
    completed (the ISR completion count equals the submission count) and the touch
    has been released for 300 ms. It then turns the screen off and parks: no LVGL
@@ -105,6 +109,16 @@ always carries a timer. The reply is sent before parking; USB then disconnects
 until wake. `tools/roundie_power.py sleep <s>` reconnects and checks that the
 sleep counter advanced. Status reports state, phase, last refusal, sleep count,
 last duration, the wake-cause bitmap and the screen-off count.
+
+**Open board checks (non-home application).** Read from the code, not yet
+verified on current `eabi`. Each sleep on the 1.85B needs the owner's approval.
+
+1. Sleep from the menu with a non-home package in the foreground: it gets its
+   stop callback, the device sleeps, and home returns after the wake.
+2. The same while that application keeps a timer or detached storage write
+   pending: sleep happens only after the write is on flash, or is refused.
+3. The same while it plays audio: whether sleep ends the sound or is refused.
+4. Restart and USB storage from the menu with a non-home application open.
 
 ## Verified facts
 

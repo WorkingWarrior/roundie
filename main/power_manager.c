@@ -183,8 +183,10 @@ static void enter_storage_mode(void)
     esp_restart();
 }
 
-/* Light sleep needs an idle runtime. The home application is unloaded for it
- * and launched again afterwards; any other application refuses sleep. */
+/* Light sleep and the menu restarts need an idle runtime. The launcher's
+ * foreground application, home or not, is ended through its normal lifecycle;
+ * home is launched again afterwards. An application that does not unload within
+ * HOME_PARK_WAIT_US, or was not started by the launcher, still refuses. */
 static bool park_home(void)
 {
 #if CONFIG_ROUNDIE_APP_RUNTIME
