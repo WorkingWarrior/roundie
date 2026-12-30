@@ -75,6 +75,16 @@ bool roundie_app_runtime_busy(void)
     return staging_busy() || roundie_elf_busy() || roundie_packages_busy() || roundie_elf_storage4_pending() != 0;
 }
 
+bool roundie_app_runtime_blocks_restart(void)
+{
+    if (!roundie_app_runtime_busy()) {
+        return false;
+    }
+    roundie_elf_status_t elf;
+    roundie_elf_status(&elf);
+    return elf.state != ROUNDIE_ELF_UNLOAD_BLOCKED || staging_busy() || roundie_packages_busy();
+}
+
 const char *roundie_app_runtime_busy_reason(void)
 {
     if (roundie_elf_busy()) {

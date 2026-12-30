@@ -39,6 +39,20 @@ For already VALID images, failed GUI evidence enters recovery without an
 INVALID/ABORTED write. Recovery operational/stable markers are separate from
 OTA confirmation.
 
+## Planned and fault restart
+
+With XIP from PSRAM a flash erase or write of one task leaves the rest of the
+chip running, so a software reset could interrupt it and leave the flash busy
+across the reset. A shutdown handler (`main/restart.c`) therefore takes the
+flash driver's lock before every `esp_restart()`, IDF's rollback reboot
+included, and keeps it: the running operation finishes and no new one starts.
+The driver's operation timeouts bound the wait. Panics and watchdog resets do
+not run shutdown handlers.
+
+A planned restart goes through `roundie_restart_planned()`: it stores pending
+settings and parks the storage writer at a chunk boundary first. A fault
+restart (display transfer, GUI watchdog) calls `esp_restart()` directly.
+
 ## Commands
 
 `ROUNDIE_RECOVERY_USB` is required in REP and independent of development RTC

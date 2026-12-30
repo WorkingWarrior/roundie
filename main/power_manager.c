@@ -102,9 +102,18 @@ static roundie_power_refusal_t sleep_refusal(roundie_board_t *board, bool check_
     return roundie_power_sleep_refusal(&conditions);
 }
 
+static bool runtime_blocks_restart(void)
+{
+#if CONFIG_ROUNDIE_APP_RUNTIME
+    return roundie_app_runtime_blocks_restart();
+#else
+    return false;
+#endif
+}
+
 static void restart(bool safe)
 {
-    if (runtime_busy()) {
+    if (runtime_blocks_restart()) {
         report("Zamknij aplikację");
         return;
     }
@@ -163,7 +172,7 @@ static void enter_storage_mode(void)
         .stable = boot.stage == ROUNDIE_BOOT_STABLE,
         .ota_idle = ota.initialized && ota.phase == ROUNDIE_OTA_IDLE,
         .image_valid = ota.initialized && ota.running.state == ESP_OTA_IMG_VALID,
-        .app_busy = runtime_busy(),
+        .app_busy = runtime_blocks_restart(),
     };
     roundie_storage_refusal_t refusal = roundie_storage_mode_refusal(&conditions);
     if (refusal != ROUNDIE_STORAGE_ALLOWED || !roundie_recovery_restart_allowed()) {

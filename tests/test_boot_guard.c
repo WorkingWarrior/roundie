@@ -54,6 +54,8 @@ static bool finish_during_poll;
 
 void mock_log(const char *tag, const char *format, ...) { (void)tag; (void)format; }
 bool roundie_app_runtime_busy(void) { return elf_busy; }
+static bool elf_quarantined;
+bool roundie_app_runtime_blocks_restart(void) { return elf_busy && !elf_quarantined; }
 void roundie_elf_set_allowed(bool allowed) { elf_allowed = allowed; }
 void roundie_app_runtime_poll(int64_t now)
 {
@@ -762,6 +764,12 @@ int main(void)
     assert(roundie_recovery_restart_allowed());
     ota.last_error = ESP_OK;
     ota.phase = ROUNDIE_OTA_IDLE;
+    /* F4: a running application refuses a restart, a quarantined one does not. */
+    elf_busy = true;
+    assert(!roundie_recovery_restart_allowed());
+    elf_quarantined = true;
+    assert(roundie_recovery_restart_allowed());
+    elf_busy = elf_quarantined = false;
     assert(command("REQUEST", false) && resets == 1);
     start(ROUNDIE_RESET_SOFTWARE);
     assert(status().safe && status().failures == 0);

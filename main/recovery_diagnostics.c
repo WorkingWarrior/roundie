@@ -190,7 +190,7 @@ bool roundie_recovery_skip_gui(void)
 bool roundie_recovery_restart_allowed(void)
 {
 #if CONFIG_ROUNDIE_APP_RUNTIME
-    if (roundie_app_runtime_busy()) {
+    if (roundie_app_runtime_blocks_restart()) {
         return false;
     }
 #endif

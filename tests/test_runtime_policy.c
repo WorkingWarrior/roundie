@@ -14,6 +14,7 @@ static char reply[1024];
 void mock_log(const char *tag, const char *format, ...) { (void)tag; (void)format; }
 static const char *busy_reason = "app";
 bool roundie_app_runtime_busy(void) { return app_busy; }
+bool roundie_app_runtime_blocks_restart(void) { return app_busy; }
 const char *roundie_app_runtime_busy_reason(void) { return app_busy ? busy_reason : NULL; }
 void roundie_ota_status(roundie_ota_status_t *out) { *out = backend; }
 bool roundie_recovery_active(void) { return false; }

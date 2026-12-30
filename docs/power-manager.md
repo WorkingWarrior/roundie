@@ -47,8 +47,11 @@ foreground application first, and light sleep is refused while it runs.
 They first end the launcher's foreground application, home or not. They are
 refused while an application that could not be ended (for example a development
 ELF started over diagnostics), staging or a package transaction owns the
-runtime, while OTA is not idle, or outside a VALID image. The menu then shows
-"Exit the app first" or "Busy". Safe Mode writes the same persistent request as
+runtime, while an OTA session is open, or outside a VALID image. The menu then
+shows "Exit the app first" or "Busy". An application whose unload timed out and
+was quarantined (`UNLOAD_BLOCKED`) does not refuse a restart, Safe Mode or USB
+storage: the restart is the only way to end it. Sleep and OTA BEGIN still
+refuse. Safe Mode writes the same persistent request as
 RS1 `REQUEST`. Safe Mode itself never binds the PowerManager: its display stays on
 and BOOT has no function there.
 
