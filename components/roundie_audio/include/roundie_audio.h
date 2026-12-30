@@ -60,6 +60,11 @@ esp_err_t roundie_audio_play_tone(uint32_t frequency_hz, uint32_t duration_ms, u
 /* Development: a built-in single-voice melody (the theme of Pachelbel's Canon, simplified,
  * about 19 s) so the output can be judged by ear. Same volume rule as a tone. */
 esp_err_t roundie_audio_play_melody(uint8_t volume_percent);
+
+/* A tone that is not refused while the speaker is taken: it cuts a system
+ * tone, preempts an application stream, or plays as soon as the codec is free.
+ * A diagnostic stream is left to finish first. One caller task. */
+esp_err_t roundie_audio_play_alarm(uint32_t frequency_hz, uint32_t duration_ms, uint8_t volume_percent);
 /* A PCM stream: 16-bit samples, mono or stereo, at 8, 16, 24, 32 or 48 kHz. One stream at a
  * time, never together with a tone. The owner is an opaque number (an application
  * instance); volume_percent is a software gain on the samples. The prebuffer is 100 ms,

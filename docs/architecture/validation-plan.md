@@ -111,7 +111,7 @@ longer loses them; light sleep waits while a recording is open. No host harness 
 Open:
 
 - board: microphone off ends a running recording, sleep with a closing capture, alarm latency (250 ms);
-- an alarm during another system tone gets no sound of its own (the running tone is audible), and one that
-  lands while a stream is opening or on a control mutex timeout is silent (rest of F15);
-- the switch shows off at once, while the recording indicator stays until the capture path is released
-  (up to 1 s if the clocks stopped); a failed codec close is not detected (`esp_codec_dev_close` returns OK).
+- an alarm while the speaker is taken cuts the running tone or preempts the stream, then plays; only a
+  diagnostic stream is waited for. It still depends on the GUI task, and its latency is unmeasured;
+- the switch reads "Wyłączanie..." until the capture path is released (up to 1 s if the clocks stopped); a
+  failed codec close is not detected (`esp_codec_dev_close` returns OK).

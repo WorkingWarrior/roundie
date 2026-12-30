@@ -62,6 +62,10 @@ static roundie_audio_status_t status;
 static portMUX_TYPE status_lock = portMUX_INITIALIZER_UNLOCKED;
 static _Atomic bool busy; /* a tone, the melody or a stream owns the codec */
 static _Atomic bool stop_requested;
+/* An alarm that could not start at once: the audio task plays it as soon as
+ * the codec is free. alarm_request is written by the caller before the flag. */
+static _Atomic bool alarm_pending;
+static tone_request_t alarm_request;
 /* A system sound preempted a session: the release keeps busy for it. Written
  * under stream_mutex. */
 static bool handover;
@@ -437,12 +441,40 @@ static void stream_service(void)
     }
 }
 
+static bool preempt_session_locked(void);
+
+/* Audio task only. A running tone or melody was asked to stop; an application
+ * stream is preempted; a stream that is still opening is preempted on a later
+ * pass. */
+static void alarm_service(void)
+{
+    xSemaphoreTake(stream_mutex, portMAX_DELAY);
+    if (preempt_session_locked()) {
+        atomic_store(&alarm_pending, false);
+        atomic_store(&stop_requested, false);
+        xQueueOverwrite(requests, &alarm_request);
+        xSemaphoreGive(stream_mutex);
+        return;
+    }
+    xSemaphoreGive(stream_mutex);
+    bool expected = false;
+    if (!atomic_compare_exchange_strong(&busy, &expected, true)) {
+        return;
+    }
+    tone_request_t request = alarm_request;
+    atomic_store(&alarm_pending, false);
+    atomic_store(&stop_requested, false);
+    play(&request);
+    atomic_store(&stop_requested, false);
+    atomic_store(&busy, false);
+}
+
 static void audio_task(void *argument)
 {
     (void)argument;
     tone_request_t request;
     for (;;) {
-        TickType_t wait = stream.open ? POLL_TICKS : portMAX_DELAY;
+        TickType_t wait = stream.open || atomic_load(&alarm_pending) ? POLL_TICKS : portMAX_DELAY;
         if (xQueueReceive(requests, &request, wait) == pdTRUE && !request.wake) {
             if (stream.open) {
                 stream_service(); /* a preempted session: released before the sound */
@@ -453,6 +485,9 @@ static void audio_task(void *argument)
         }
         if (stream.open) {
             stream_service();
+        }
+        if (atomic_load(&alarm_pending)) {
+            alarm_service();
         }
     }
 }
@@ -556,8 +591,23 @@ esp_err_t roundie_audio_play_melody(uint8_t volume_percent)
     return request_sound(&request);
 }
 
+esp_err_t roundie_audio_play_alarm(uint32_t frequency_hz, uint32_t duration_ms, uint8_t volume_percent)
+{
+    esp_err_t error = roundie_audio_play_tone(frequency_hz, duration_ms, volume_percent);
+    if (error != ESP_ERR_INVALID_STATE || !status.initialized) {
+        return error;
+    }
+    alarm_request = (tone_request_t){frequency_hz, duration_ms, volume_percent, false, false, esp_timer_get_time()};
+    atomic_store(&alarm_pending, true);
+    atomic_store(&stop_requested, true); /* cuts a system tone or the melody */
+    const tone_request_t wake = {.wake = true};
+    (void)xQueueSend(requests, &wake, 0); /* a full queue wakes the task too */
+    return ESP_OK;
+}
+
 void roundie_audio_stop(void)
 {
+    atomic_store(&alarm_pending, false);
     atomic_store(&stop_requested, true);
 }
 
@@ -571,7 +621,7 @@ esp_err_t roundie_audio_read_register(uint8_t reg, uint8_t *value)
 
 bool roundie_audio_busy(void)
 {
-    return atomic_load(&busy);
+    return atomic_load(&busy) || atomic_load(&alarm_pending);
 }
 
 void roundie_audio_status(roundie_audio_status_t *out)

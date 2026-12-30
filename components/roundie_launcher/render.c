@@ -48,15 +48,23 @@ void roundie_launcher_gui_set_microphone(bool (*allowed)(bool toggle), bool (*re
     microphone_recording = recording;
 }
 
+/* Off is claimed only once the capture path is released. */
 static void quick_show_microphone(bool allowed)
 {
-    lv_label_set_text(quick_microphone, allowed ? "Mikrofon: wł." : "Mikrofon: wył.");
+    bool recording = microphone_recording != NULL && microphone_recording();
+    const char *text = allowed ? "Mikrofon: wł." : recording ? "Wyłączanie..." : "Mikrofon: wył.";
+    if (strcmp(lv_label_get_text(quick_microphone), text) != 0) {
+        lv_label_set_text(quick_microphone, text);
+    }
 }
 
 /* The recording indicator: a red pill at the top, above applications, system
  * controls and notifications; nothing an application can hide or cover. */
 static void recording_pump(void)
 {
+    if (microphone_allowed != NULL && quick != NULL && !lv_obj_has_flag(quick, LV_OBJ_FLAG_HIDDEN)) {
+        quick_show_microphone(microphone_allowed(false));
+    }
     bool recording = microphone_recording != NULL && microphone_recording();
     if (!recording) {
         if (recording_indicator != NULL) {
