@@ -249,7 +249,7 @@ fixed since: it now answers `ESP_ERR_INVALID_STATE`), which left the board in sa
 | Point | Result |
 |---|---|
 | Start, `status` | PASS: `no-config`, radio 0, no new errors |
-| Wi-Fi switch survives a restart | PASS over `RN1 OFF/ON`; the Quick Settings toggle and its look PENDING |
+| Wi-Fi switch survives a restart | **not tested in this run** (`RS1 REBOOT` does nothing outside safe mode; reported PASS by mistake). Tested on `4a5184c`, below |
 | Fictional network, `connect 30` | `failed`, radio 0, but **after about 2.5 s, not the expected 15 s** (a disconnect event ends the network's turn) |
 | Memory after the failed connect | free 193 515 -> 192 935 B (-580); **largest block 118 784 -> 81 920 B, until the next restart**; a second attempt changed nothing |
 | SSID and password in the logs | PASS: neither in plain text. `LIST` replies carry the SSID in base64 by design |
@@ -261,3 +261,33 @@ with a stored network 193 515 (the interface, about 8 KB); after REP4 free
 (floor 65 536). `alloc_failed` 0; no panic or watchdog beyond the intentional
 fault steps. `HEALTH` has no DMA figure, so DMA free is not recorded. The
 fictional network was removed afterwards. The hotspot part is not run.
+
+## N1 retest without a hotspot (`4a5184c`)
+
+1.85B, 600 mAh, 2026-12-30, `rep`, on `eabi` `ce70c4f`; hub from the branch.
+
+- Fictional network, `connect 30`: `failed` and radio off after 15.0 s. PASS.
+- Internal heap, `HEALTH`: before 201 855 B free, largest 126 976; after the
+  first attempt 193 315 (-8 540, the interface is now created on first use),
+  largest **81 920**; a second attempt changed neither.
+- Switch across real restarts (`RS1 REQUEST`, `CLEAR`, `REBOOT`): `off` stays
+  `disabled`, `on` stays `no-config`. PASS. Quick Settings toggle PENDING.
+- SSID and password: absent from the hub logs as text, base64 and hex.
+- Heap trace (`HEAP_TRACING_STANDALONE`, depth 8, one `connect 5`): 31
+  internal allocations, 8 589 B, not freed by the radio session.
+
+| Bytes | Allocation | Caller |
+|---|---|---|
+| 3 684 | task stack and TCB | `tcpip_init` (lwIP thread) |
+| 2 916 | task stack and TCB | `esp_event_loop_create_default` |
+| 680 | event loop and its queue | `esp_event_loop_create_default` |
+| 212 | mailbox | `tcpip_init` |
+| about 350 | netif, driver glue, lwIP lock and key | `netif_setup` |
+| about 600 | one-time mutexes, semaphores, thread keys | `esp_wifi_init_internal`, PHY lock, supplicant event loop |
+| 116 | `select` semaphore of `system_worker` | console, not the radio |
+
+The free block of 81 920 B matches the space above the highest of these
+allocations (`0x3fcd5430`, a supplicant/driver semaphore of a few bytes):
+inferred from the addresses, not tested by moving them. The interface cannot
+be removed in ESP-IDF, and the small locks are created once. Full list with
+addresses: `trace-archive/n1-retest/heaptrace-symbols.txt` (local).
