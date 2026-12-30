@@ -163,6 +163,27 @@ static void driver_remove(void)
     atomic_store(&radio_state, driver_live ? RADIO_FAULT : RADIO_OFF);
 }
 
+/* A diagnostic build only (CONFIG_HEAP_TRACING_STANDALONE): lists what a radio
+ * session allocated and did not free. The dump holds addresses, no data. */
+static void trace_session(bool begin)
+{
+#if CONFIG_HEAP_TRACING_STANDALONE
+    static EXT_RAM_BSS_ATTR heap_trace_record_t records[512];
+    static bool ready;
+    if (!ready) {
+        ready = heap_trace_init_standalone(records, sizeof(records) / sizeof(records[0])) == ESP_OK;
+    }
+    if (ready && begin) {
+        (void)heap_trace_start(HEAP_TRACE_LEAKS);
+    } else if (ready) {
+        (void)heap_trace_stop();
+        heap_trace_dump_caps(MALLOC_CAP_INTERNAL);
+    }
+#else
+    (void)begin;
+#endif
+}
+
 /*
  * What a radio session leaves allocated for good (the interface and the event
  * loop, about 8 KB, and the driver's one-time locks) is created here, before a
@@ -173,13 +194,16 @@ static void driver_remove(void)
 static void prepare(void)
 {
     static bool done;
+    trace_session(true);
     if (done || driver_live || !netif_setup()) {
         atomic_store(&radio_state, driver_live ? RADIO_FAULT : RADIO_OFF);
+        trace_session(false);
         return;
     }
     const int64_t started_us = esp_timer_get_time();
     const esp_err_t error = driver_init();
     driver_remove();
+    trace_session(false); /* what stays splits the largest free block */
     done = error == ESP_OK && !driver_live;
     if (done) {
         ESP_LOGI(TAG, "prepared in %u ms", (unsigned)((esp_timer_get_time() - started_us) / 1000));
@@ -225,27 +249,6 @@ static bool attempt_linked(void)
                       memcmp(record.ssid, attempt_ssid, attempt_length) == 0;
     give();
     return same;
-}
-
-/* A diagnostic build only (CONFIG_HEAP_TRACING_STANDALONE): lists what a radio
- * session allocated and did not free. The dump holds addresses, no data. */
-static void trace_session(bool begin)
-{
-#if CONFIG_HEAP_TRACING_STANDALONE
-    static EXT_RAM_BSS_ATTR heap_trace_record_t records[512];
-    static bool ready;
-    if (!ready) {
-        ready = heap_trace_init_standalone(records, sizeof(records) / sizeof(records[0])) == ESP_OK;
-    }
-    if (ready && begin) {
-        (void)heap_trace_start(HEAP_TRACE_LEAKS);
-    } else if (ready) {
-        (void)heap_trace_stop();
-        heap_trace_dump_caps(MALLOC_CAP_INTERNAL);
-    }
-#else
-    (void)begin;
-#endif
 }
 
 static esp_err_t radio_start(uint8_t index)
