@@ -309,6 +309,31 @@ static void stream_release(uint32_t reason)
     }
 }
 
+/* Stops asked for by handle, set before the mutex is tried: a caller that
+ * times out on it still stops the stream (F13). */
+static _Atomic uint32_t end_request;
+static _Atomic uint32_t end_request_reason;
+static _Atomic uint32_t close_request; /* without draining */
+
+/* Audio task only, no lock held. */
+static void stream_apply_requests(void)
+{
+    bool end = atomic_load(&end_request) == stream.generation;
+    bool close = atomic_load(&close_request) == stream.generation;
+    if ((!end && !close) || stream.closing) {
+        return;
+    }
+    xSemaphoreTake(stream_mutex, portMAX_DELAY);
+    if (!stream.closing) {
+        stream.closing = true;
+        stream.drain = false;
+        if (end) {
+            stream.end_reason = atomic_load(&end_request_reason);
+        }
+    }
+    xSemaphoreGive(stream_mutex);
+}
+
 /* Audio task only, no lock held: a session whose owner is gone ends. */
 static void stream_check_owner(void)
 {
@@ -340,8 +365,10 @@ static void stream_service(void)
     EXT_RAM_BSS_ATTR static int16_t stereo[2U * CHUNK_FRAMES];
     EXT_RAM_BSS_ATTR static int16_t pcm[2U * CHUNK_FRAMES];
     const size_t chunk_bytes = (size_t)CHUNK_FRAMES * stream.channels * sizeof(int16_t);
-    stream_check_owner();
     for (;;) {
+        /* Every chunk: a long stream must notice a stop (F14). */
+        stream_apply_requests();
+        stream_check_owner();
         if (stream.closing && !stream.drain) {
             stream_release(ROUNDIE_AUDIO_END_CLOSED);
             return;
@@ -659,7 +686,12 @@ int32_t roundie_audio_stream_writable(roundie_audio_stream_t handle)
 
 void roundie_audio_stream_close(roundie_audio_stream_t handle, bool drain)
 {
-    if (handle == 0 || stream_mutex == NULL || xSemaphoreTake(stream_mutex, pdMS_TO_TICKS(MUTEX_WAIT_MS)) != pdTRUE) {
+    if (handle == 0 || stream_mutex == NULL) {
+        return;
+    }
+    if (xSemaphoreTake(stream_mutex, pdMS_TO_TICKS(MUTEX_WAIT_MS)) != pdTRUE) {
+        /* The drain is given up rather than the close. */
+        atomic_store(&close_request, handle);
         return;
     }
     if (stream.open && stream.generation == handle) {
@@ -671,8 +703,13 @@ void roundie_audio_stream_close(roundie_audio_stream_t handle, bool drain)
 
 void roundie_audio_stream_end(roundie_audio_stream_t handle, uint32_t reason)
 {
-    if (handle == 0 || stream_mutex == NULL || xSemaphoreTake(stream_mutex, pdMS_TO_TICKS(MUTEX_WAIT_MS)) != pdTRUE) {
+    if (handle == 0 || stream_mutex == NULL) {
         return;
+    }
+    atomic_store(&end_request_reason, reason);
+    atomic_store(&end_request, handle);
+    if (xSemaphoreTake(stream_mutex, pdMS_TO_TICKS(MUTEX_WAIT_MS)) != pdTRUE) {
+        return; /* the audio task applies the request */
     }
     if (stream.open && stream.generation == handle && stream.end_reason == 0) {
         stream.drain = false;

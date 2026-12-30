@@ -83,7 +83,8 @@ static bool runtime_busy(void)
 static bool audio_busy(void)
 {
 #if CONFIG_ROUNDIE_AUDIO
-    return roundie_audio_busy();
+    /* A recording closes after its application unloads: not asleep before. */
+    return roundie_audio_busy() || roundie_audio_capture_active();
 #else
     return false;
 #endif

@@ -60,6 +60,10 @@ static bool task_running; /* under mutex */
 static session_t session;
 static atomic_bool capture_allowed = true; /* the user's microphone switch */
 static atomic_bool capture_running;        /* a session holds the hardware path */
+/* Session to end, set before the mutex is tried: a caller that times out on it
+ * still stops the recording (F13). */
+static _Atomic uint32_t end_request;
+static _Atomic uint32_t end_request_reason;
 static void (*_Atomic capture_changed)(void);
 
 /* The state is stored under mutex, so it follows the sessions' order; the hook
@@ -144,14 +148,20 @@ static void capture_task(void *unused)
         uint32_t context = session.context;
         uint32_t sample_rate = session.sample_rate;
         uint8_t channels = session.channels;
+        uint32_t generation = session.generation;
         if (!open) {
             task_running = false;
+        } else if (!session.closing && atomic_load(&end_request) == generation) {
+            session.closing = closing = true;
+            session.end_reason = atomic_load(&end_request_reason);
         }
         xSemaphoreGive(mutex);
         if (!open) {
             vTaskDelete(NULL);
         }
-        if (!closing && client != NULL && !client->alive(context)) {
+        /* The user's switch, read before every chunk: off stops the recording
+         * even if set_allowed() could not take the mutex (F13). */
+        if (!closing && (!atomic_load(&capture_allowed) || (client != NULL && !client->alive(context)))) {
             closing = true;
         }
         if (closing) {
@@ -195,6 +205,9 @@ static void capture_task(void *unused)
         if (warmup_frames > 0) {
             warmup_frames = warmup_frames > CHUNK_FRAMES ? warmup_frames - CHUNK_FRAMES : 0;
             continue;
+        }
+        if (!atomic_load(&capture_allowed)) {
+            continue; /* switched off during the read: the chunk is dropped */
         }
         roundie_pcm_from_stereo(stereo, CHUNK_FRAMES, channels, pcm);
         size_t bytes = (size_t)CHUNK_FRAMES * channels * sizeof(int16_t);
@@ -385,8 +398,13 @@ void roundie_audio_capture_set_hook(void (*changed)(void))
 
 void roundie_audio_capture_end(roundie_audio_capture_t capture, uint32_t reason)
 {
-    if (capture == 0 || mutex == NULL || xSemaphoreTake(mutex, pdMS_TO_TICKS(MUTEX_WAIT_MS)) != pdTRUE) {
+    if (capture == 0 || mutex == NULL) {
         return;
+    }
+    atomic_store(&end_request_reason, reason);
+    atomic_store(&end_request, capture);
+    if (xSemaphoreTake(mutex, pdMS_TO_TICKS(MUTEX_WAIT_MS)) != pdTRUE) {
+        return; /* the capture task applies the request */
     }
     bool mine = session.open && session.generation == capture && !session.closing;
     if (mine) {
