@@ -94,6 +94,13 @@ if(ROUNDIE_TRACE)
     idf_component_get_property(ROUNDIE_APPTRACE_LIB app_trace COMPONENT_LIB)
     target_compile_definitions(${ROUNDIE_APPTRACE_LIB} PRIVATE "LOG_LOCAL_LEVEL=ESP_LOG_NONE")
 endif()
+# LVGL's built-in pool in PSRAM where the cache stays enabled during Flash
+# writes (docs/internal-heap-audit.md section 9, step 2).
+if(CONFIG_SPIRAM_XIP_FROM_PSRAM)
+    idf_component_get_property(ROUNDIE_LVGL_LIB lvgl__lvgl COMPONENT_LIB)
+    target_include_directories(${ROUNDIE_LVGL_LIB} PRIVATE "${CMAKE_SOURCE_DIR}/main/lvgl_pool")
+    target_compile_definitions(${ROUNDIE_LVGL_LIB} PRIVATE "LV_MEM_POOL_INCLUDE=\"roundie_lvgl_pool.h\"")
+endif()
 # ESP-IDF v6.1 leaves the project's own Kconfig files out of CMake's configure
 # dependencies (none is in build.ninja), so an incremental build kept an old
 # sdkconfig.h after an option was added and manager.c used its fallback.

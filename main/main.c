@@ -73,6 +73,7 @@
 #include "roundie_storage_mode.h"
 #include "roundie_elf_crash.h"
 #include "storage_mode_screen.h"
+#include "update_screen.h"
 #include "storage_import.h"
 #include "io_worker.h"
 #include "roundie_storage_io.h"
@@ -2181,6 +2182,7 @@ void app_main(void)
     }
     roundie_ui_set_gui_wake(gui_wake);
     roundie_gui_set_wake(gui_wake);
+    roundie_ota_set_gui_wake(gui_wake);
     roundie_ui_set_transition_wait(transition_block, transition_done);
 #if CONFIG_ROUNDIE_APP_RUNTIME
     roundie_launcher_set_gui_wake(gui_wake);
@@ -2286,6 +2288,11 @@ void app_main(void)
                 lv_timer_pause(touch_timer);
             }
         }
+        static roundie_ota_status_t update;
+        roundie_ota_snapshot(&update);
+        roundie_update_screen(state.display, !recovery_screen &&
+            (update.phase == ROUNDIE_OTA_RECEIVING || update.phase == ROUNDIE_OTA_VERIFYING ||
+             update.phase == ROUNDIE_OTA_ACTIVATION_PENDING));
         int64_t handler_at = esp_timer_get_time();
         uint32_t next_timer_ms = lv_timer_handler();
         uint32_t handler_us = (uint32_t)(esp_timer_get_time() - handler_at);

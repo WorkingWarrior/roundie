@@ -20,13 +20,25 @@ static roundie_ota_status_t snapshot;
 static bool health_received;
 static bool health_passed;
 static int64_t verification_started_us;
+static void (*phase_wake)(void); /* under lock */
 
 static void publish(void)
 {
     roundie_ota_status_t status;
     roundie_ota_status(&status);
     portENTER_CRITICAL(&lock);
+    void (*wake)(void) = status.phase != snapshot.phase ? phase_wake : NULL;
     snapshot = status;
+    portEXIT_CRITICAL(&lock);
+    if (wake != NULL) {
+        wake();
+    }
+}
+
+void roundie_ota_set_gui_wake(void (*wake)(void))
+{
+    portENTER_CRITICAL(&lock);
+    phase_wake = wake;
     portEXIT_CRITICAL(&lock);
 }
 

@@ -9,10 +9,12 @@ CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
 # soak of 2026-12-16, below the 512 B stack criterion; +256 B per the user's
 # decision of 2026-12-17 (docs/progress.md).
 CONFIG_ESP_IPC_TASK_STACK_SIZE=1536
-# LVGL's built-in pool, internal RAM (.bss). Measured peak 34,092 B (TLSF
+# LVGL's built-in pool: PSRAM with XIP (rep, CMakeLists.txt), else .bss.
+# Measured peak 34,092 B (TLSF
 # max_used, docs/internal-heap-audit.md section 8); 48 KiB keeps 25 % above
-# it after the TLSF overhead and returns 16 KiB to the internal heap (P1,
-# M9 64 KiB minimum). The PSRAM pool failed the Flash-write GUI test.
+# it after the TLSF overhead (chosen while the pool was internal; P1,
+# M9 64 KiB minimum). The PSRAM pool is used with the static update view
+# (owner, 2026-12-30), because its Flash-write GUI test failed in OTA.
 # tests/test_lvgl_pool.py checks the margin.
 CONFIG_LV_MEM_SIZE_KILOBYTES=48
 # Subscribe the GUI/main task in code. Panic/reboot if it cannot progress
