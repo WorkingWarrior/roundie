@@ -2322,8 +2322,8 @@ driver exist only while somebody wants the network. Each stored network gets
 request, a changed list or the switch turned off and on. A connection lost
 while wanted starts again from the first network. A user that leaves before
 the connection is made stops the radio at once. The network interface and the
-event loop cannot be removed in ESP-IDF (8.2 KB), so they are created at boot
-when a network is stored, or with the first one added.
+event loop cannot be removed in ESP-IDF (8.2 KB), so they are created on the
+first radio start, and a boot that never connects does not pay for them.
 
 #### 12.14.6 Credentials
 
@@ -2373,17 +2373,31 @@ free internal heap `boot_min` 96 140 B (`rep` with REP4 and HTTPS), 115 872 B
 with Wi-Fi.
 
 N1 adds 18 008 B of static DIRAM to the `rep` build (131 842 -> 149 850 B,
-linker map, the radio used or not), about 8 KB of heap once a network is
-stored, and 491 KB of image (1 319 920 -> 1 810 864 B, slot 3.5 MiB). The driver's buffers and the
+linker map, the radio used or not), about 8 KB of heap from the first
+connection of a boot, and 491 KB of image (1 319 920 -> 1 810 864 B, slot 3.5 MiB). The driver's buffers and the
 4 KB worker stack are held only while the radio runs. Not yet measured on a
 board.
+
+Where the static part is (linker map, rounded):
+
+| Part | Bytes | Can it move? |
+|---|---|---|
+| IRAM code: `libphy` 5.1 K, `libpp` 1.2 K, SPI and `periph_ctrl` 1.2 K, timers, adapter and others 1.4 K | 8.9 K | no option left: the Wi-Fi IRAM options are already off; the rest is fixed by the precompiled libraries and ESP-IDF |
+| initialised data: `libphy` 3.3 K (2.0 K of it debug strings), `libpp` 2.6 K, `libnet80211` 0.9 K, others 0.9 K | 7.7 K | `.data` cannot live in PSRAM; only a linker override of the vendor's debug strings would move them (not done, needs a board test) |
+| zero-initialised data | 1.2 K | 0.4 K, our network list, is now in PSRAM |
+
+None of it can be allocated on demand: it is linked into the image. Only an
+image without Wi-Fi gets it back.
 
 **REP4 `memory stable across cycles`** (limit 2 048 B between the starts of
 ten instances; unchanged). The spike failed it because the radio was on in
 some cycles only. The production service meets it by construction:
 
-- the suite makes no request, so the radio never starts during it; a stored
-  network only costs the constant interface, created at boot, not mid-suite;
+- the suite makes no request, so neither the radio nor the interface appears
+  during it;
+- `http` creates the interface when it admits an application with the
+  `NETWORK` permission, before that application's memory is first compared,
+  so the 8.2 KB is not a step between two instances;
 - for applications that do use the network (N4): when an instance stops and
   nobody else wants the network, `http` releases the radio at once, without
   the 10 s linger, and the instance counts as unloaded only after that

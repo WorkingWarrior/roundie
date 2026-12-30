@@ -10,9 +10,8 @@
 /*
  * The system's Wi-Fi (section 12.14). The driver, its buffers and the worker
  * task exist only while somebody wants the network. The network interface and
- * the event loop, which ESP-IDF cannot remove again, are created once, at boot
- * when a network is stored, so that they do not appear between two
- * applications. No call here logs an SSID or a password. Any task unless
+ * the event loop, which ESP-IDF cannot remove again, are created once, on the
+ * first radio start. No call here logs an SSID or a password. Any task unless
  * noted; no call waits for the radio.
  */
 

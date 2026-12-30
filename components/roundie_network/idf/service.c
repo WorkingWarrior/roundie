@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "esp_attr.h"
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_netif.h"
@@ -23,7 +24,7 @@ static const char *TAG = "network";
 /* `lock` guards everything below; it is never held across a radio call. */
 static StaticSemaphore_t lock_storage;
 static SemaphoreHandle_t lock;
-static roundie_network_store_t store;
+static EXT_RAM_BSS_ATTR roundie_network_store_t store; /* tasks only */
 static roundie_network_policy_t policy;
 static TaskHandle_t worker;
 static bool worker_running;
@@ -87,7 +88,8 @@ static void on_event(void *argument, esp_event_base_t base, int32_t id, void *da
     give();
 }
 
-/* Worker task, or init before it exists. */
+/* Worker task, on the first radio start: ESP-IDF cannot remove the interface
+ * and the event loop again, so boots that never connect do not get them. */
 static bool netif_setup(void)
 {
     if (netif_ready) {
@@ -287,9 +289,6 @@ esp_err_t roundie_network_init(void)
     esp_log_level_set("wifi", ESP_LOG_ERROR);
     load();
     initialised = true;
-    if (store.count > 0) {
-        (void)netif_setup();
-    }
     return ESP_OK;
 }
 
@@ -468,10 +467,6 @@ static esp_err_t change(const char *ssid, size_t ssid_length, const char *passwo
         take();
         store = *next;
         generation++;
-        /* The first stored network: create the interface before a worker can. */
-        if (next->count > 0 && !worker_running) {
-            (void)netif_setup();
-        }
         kick();
         give();
     }
