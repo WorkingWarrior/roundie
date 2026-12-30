@@ -105,6 +105,8 @@ through `esp_codec_dev` 1.6.2), `roundie_board_i2c_bus` so the codec joins the b
 managed master. RA1 (`tools/roundie_audio.py`, development only): `status`, `tone`,
 `stop`, `regs` (the codec registers 0x00..0x45 as hex) and `melody` (the theme of
 Pachelbel's Canon, one voice, about 19 s, so the output can be judged by ear).
+`stop` ends a tone or the melody only; a `STREAM` self-test runs to its end unless
+`release` stops it.
 
 **Verified**
 
