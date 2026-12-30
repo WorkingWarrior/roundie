@@ -1,4 +1,5 @@
 #include "gauge_learning_service.h"
+#include "setting_persist.h"
 
 #if defined(CONFIG_ROUNDIE_GAUGE_DESIGN_CAPACITY_MAH)
 
@@ -124,16 +125,23 @@ static void read_profile(roundie_board_t *board)
 }
 
 #if CONFIG_ROUNDIE_GAUGE_DESIGN_CAPACITY_MAH > 0
+static bool save_learned(void);
+static roundie_setting_t learned_setting = {.write = save_learned};
+static roundie_board_t *learned_board;
+
 /* After an FCC update: keep the gauge's Learned FCC (Data Memory) when it
- * belongs to the configured capacity and differs enough from the record. */
-static void save_learned(roundie_board_t *board)
+ * belongs to the configured capacity and differs enough from the record.
+ * false: the gauge read or the NVS write failed; it is tried again (F27), each
+ * write counted against the per-boot limit. */
+static bool save_learned(void)
 {
+    roundie_board_t *board = learned_board;
     const uint16_t design = CONFIG_ROUNDIE_GAUGE_DESIGN_CAPACITY_MAH;
     roundie_gauge_capacity_t capacity;
     esp_err_t error = roundie_board_gauge_capacity_read(board, &capacity);
     if (error != ESP_OK || capacity.design_mah != design || capacity.dm_design_mah != design) {
         ESP_LOGW(TAG, "Learned FCC not saved: %s, DC %u", esp_err_to_name(error), capacity.design_mah);
-        return;
+        return error == ESP_OK; /* another capacity: nothing to keep */
     }
     load_record();
     const uint32_t profile = roundie_gauge_profile_id(&capacity);
@@ -141,7 +149,7 @@ static void save_learned(roundie_board_t *board)
     if (!roundie_gauge_record_save_due(stored, record_size, design, profile, capacity.dm_full_mah, record_saves)) {
         ESP_LOGI(TAG, "Learned FCC %u mAh: no save (stored %u, saves %" PRIu32 ")", capacity.dm_full_mah,
                  stored != NULL ? record.learned_full_mah : 0U, record_saves);
-        return;
+        return true;
     }
     const bool previous = roundie_gauge_record_valid(stored, record_size, design, profile);
     roundie_gauge_record_t next;
@@ -160,10 +168,11 @@ static void save_learned(roundie_board_t *board)
     if (error == ESP_OK) {
         record = next;
         record_size = sizeof(next);
-        record_error = ESP_OK;
     }
+    record_error = error;
     ESP_LOGW(TAG, "Learned FCC %u mAh saved (sequence %" PRIu32 "): %s", next.learned_full_mah, next.sequence,
              esp_err_to_name(error));
+    return error == ESP_OK;
 }
 #endif
 
@@ -260,10 +269,14 @@ void roundie_gauge_service_sample(roundie_board_t *board, const roundie_battery_
                  tracker.edv2_current_ma, tracker.edv2_temperature_deci_c);
 #if CONFIG_ROUNDIE_GAUGE_DESIGN_CAPACITY_MAH > 0
         if (result == ROUNDIE_GAUGE_LEARN_RESULT_UPDATED) {
-            save_learned(board);
+            learned_board = board;
+            roundie_setting_changed(&learned_setting);
         }
 #endif
     }
+#if CONFIG_ROUNDIE_GAUGE_DESIGN_CAPACITY_MAH > 0
+    (void)roundie_setting_persist(&learned_setting, now_us);
+#endif
     if (sample.valid && !sample.initialized) {
         /* A gauge reset: its thresholds are read again once it initialized. */
         profile_read = false;
