@@ -130,7 +130,7 @@ static void *execute(void *unused)
     executor_thread = true;
     install_fault_stack(); /* lives as long as this thread, which never ends */
     roundie_elf_bind_executor(roundie_thread_self());
-    uint8_t *retained = NULL;
+    bool input_held = false; /* input_owned until the instance is gone */
     uint32_t wait_us = ROUNDIE_ELF_WAIT_NONE;
     for (;;) {
         request_t request;
@@ -139,7 +139,9 @@ static void *execute(void *unused)
         if (received) {
             roundie_elf_execute(request.bytes, request.size);
             atomic_store(&busy_since_us, 0);
-            retained = request.bytes;
+            /* The loader copied all it needs; nothing points into the input. */
+            free(request.bytes);
+            input_held = true;
         }
         roundie_elf_status_t current;
         roundie_elf_status(&current);
@@ -151,9 +153,8 @@ static void *execute(void *unused)
             atomic_store(&stepped_at_us, now);
         }
         roundie_elf_status(&current);
-        if (current.state == ROUNDIE_ELF_UNLOADED && retained != NULL) {
-            free(retained);
-            retained = NULL;
+        if (current.state == ROUNDIE_ELF_UNLOADED && input_held) {
+            input_held = false;
             atomic_store(&input_owned, false);
             roundie_elf_worker_wake();
         }
