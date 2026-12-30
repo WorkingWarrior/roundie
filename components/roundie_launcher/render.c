@@ -41,6 +41,8 @@ static bool (*microphone_allowed)(bool toggle); /* NULL: no microphone */
 static bool (*microphone_recording)(void);
 static lv_obj_t *quick_microphone;      /* its button's text */
 static lv_obj_t *recording_indicator;   /* on the top layer while recording */
+static bool (*network_enabled)(bool toggle); /* NULL: no Wi-Fi */
+static lv_obj_t *quick_network;              /* its button's text */
 
 void roundie_launcher_gui_set_microphone(bool (*allowed)(bool toggle), bool (*recording)(void))
 {
@@ -48,9 +50,20 @@ void roundie_launcher_gui_set_microphone(bool (*allowed)(bool toggle), bool (*re
     microphone_recording = recording;
 }
 
+void roundie_launcher_gui_set_network(bool (*enabled)(bool toggle))
+{
+    network_enabled = enabled;
+}
+
+/* The two switches share the fourth row, so their labels take two lines. */
+static void quick_show_network(bool enabled)
+{
+    lv_label_set_text(quick_network, enabled ? "Wi-Fi\nwł." : "Wi-Fi\nwył.");
+}
+
 static void quick_show_microphone(bool allowed)
 {
-    lv_label_set_text(quick_microphone, allowed ? "Mikrofon: wł." : "Mikrofon: wył.");
+    lv_label_set_text(quick_microphone, allowed ? "Mikrofon\nwł." : "Mikrofon\nwył.");
 }
 
 /* The recording indicator: a red pill at the top, above applications, system
@@ -122,6 +135,8 @@ static bool swipe_armed;
 #define TOP_HEIGHT 64 /* x as the bottom strip, y=0..63 */
 #define QUICK_BUTTON_WIDTH 200
 #define QUICK_BUTTON_HEIGHT 48
+#define QUICK_SWITCH_WIDTH 104
+#define QUICK_SWITCH_GAP 8
 #define SWIPE_DISTANCE 80 /* travel that accepts, at least twice the cross travel */
 #define PILL_WIDTH 120
 #define PILL_HEIGHT 44
@@ -331,6 +346,13 @@ static void quick_show(bool shown)
     } else {
         lv_obj_add_flag(microphone, LV_OBJ_FLAG_HIDDEN);
     }
+    lv_obj_t *network = lv_obj_get_parent(quick_network);
+    if (network_enabled != NULL) {
+        quick_show_network(network_enabled(false));
+        lv_obj_remove_flag(network, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_add_flag(network, LV_OBJ_FLAG_HIDDEN);
+    }
     lv_obj_remove_flag(quick, LV_OBJ_FLAG_HIDDEN);
 }
 
@@ -347,6 +369,12 @@ static void quick_clicked(lv_event_t *event)
     if (index == 3) {
         if (microphone_allowed != NULL) {
             quick_show_microphone(microphone_allowed(true));
+        }
+        return;
+    }
+    if (index == 4) {
+        if (network_enabled != NULL) {
+            quick_show_network(network_enabled(true));
         }
         return;
     }
@@ -876,23 +904,35 @@ static bool create(void)
     lv_obj_set_style_text_align(hint, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_color(hint, lv_color_hex(0x9aa5b1), 0);
     lv_label_set_text(hint, "Przesuń w górę, aby zamknąć");
-    /* The microphone switch is the fourth, hidden without a microphone. */
-    static const char *const quick_labels[] = {"Jasność", "Wygaś ekran", "Uśpij", "Mikrofon"};
-    for (unsigned i = 0; i < 4; i++) {
+    /* The last row holds the microphone and Wi-Fi switches side by side, each
+     * hidden where the system has none. */
+    static const char *const quick_labels[] = {"Jasność", "Wygaś ekran", "Uśpij", "Mikrofon", "Wi-Fi"};
+    for (unsigned i = 0; i < 5; i++) {
         lv_obj_t *button = lv_button_create(quick);
         lv_obj_t *text = button != NULL ? lv_label_create(button) : NULL;
         if (text == NULL ||
             lv_obj_add_event_cb(button, quick_clicked, LV_EVENT_CLICKED, (void *)(uintptr_t)i) == NULL) {
             return false;
         }
-        lv_obj_set_size(button, QUICK_BUTTON_WIDTH, QUICK_BUTTON_HEIGHT);
-        lv_obj_set_pos(button, ROUNDIE_UI_CENTER - QUICK_BUTTON_WIDTH / 2, 86 + (int32_t)i * 64);
+        if (i < 3) {
+            lv_obj_set_size(button, QUICK_BUTTON_WIDTH, QUICK_BUTTON_HEIGHT);
+            lv_obj_set_pos(button, ROUNDIE_UI_CENTER - QUICK_BUTTON_WIDTH / 2, 86 + (int32_t)i * 64);
+        } else {
+            lv_obj_set_size(button, QUICK_SWITCH_WIDTH, QUICK_BUTTON_HEIGHT);
+            lv_obj_set_pos(button, i == 3 ? ROUNDIE_UI_CENTER - QUICK_SWITCH_GAP / 2 - QUICK_SWITCH_WIDTH
+                                          : ROUNDIE_UI_CENTER + QUICK_SWITCH_GAP / 2,
+                           86 + 3 * 64);
+        }
         lv_label_set_text(text, quick_labels[i]);
         lv_obj_center(text);
         if (i == 0) {
             quick_brightness = text;
         } else if (i == 3) {
             quick_microphone = text;
+            lv_obj_set_style_text_align(text, LV_TEXT_ALIGN_CENTER, 0);
+        } else if (i == 4) {
+            quick_network = text;
+            lv_obj_set_style_text_align(text, LV_TEXT_ALIGN_CENTER, 0);
         }
     }
     lv_obj_remove_style_all(exit_pill);

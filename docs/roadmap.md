@@ -53,6 +53,7 @@ Długie próby planujemy tak, by nie blokowały implementacji: soak działa na p
 
 - Bez wymagań zgodności wstecznej ABI, również ABI 4.
 - Nowe funkcje (w tym E7 poza pomiarami) czekają, aż będzie zapas pamięci wewnętrznej; bramek nie obniżamy.
+- Aktualizacja 2026-12-30: po zmierzonym zapasie (HTTPS 96 KB) i audio na żądanie użytkownik wznowił E7 od kroku N1 ([device-services.md §12.14](device-services.md)).
 - Kolejność, zyski i ryzyka: [internal-heap-audit.md §9](internal-heap-audit.md). Jeden krok naraz: pomiary, przeniesienia do PSRAM, pula LVGL w PSRAM, kod poza pamięcią wewnętrzną, audio na żądanie.
 - Nowe wymaganie: podczas aktualizacji firmware ekran pokazuje statyczny widok aktualizacji, a próg czasu klatki obowiązuje poza aktualizacją. Niezaimplementowane (krok 2).
 

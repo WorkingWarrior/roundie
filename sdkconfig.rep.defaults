@@ -38,3 +38,21 @@ CONFIG_FATFS_MAX_LFN=255
 # Speaker output (docs/audio.md)
 CONFIG_ROUNDIE_AUDIO=y
 CONFIG_ROUNDIE_DEV_AUDIO=y
+
+# Wi-Fi on demand (docs/device-services.md section 12.14). Driver, lwIP and
+# their zero-initialised data in PSRAM, few buffers, no IRAM placement: the
+# configuration measured with HTTPS on the 1.85B (docs/memory-series.md).
+CONFIG_ROUNDIE_NETWORK=y
+CONFIG_ROUNDIE_DEV_NETWORK=y
+CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
+CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=4
+# CONFIG_ESP_WIFI_AMPDU_RX_ENABLED is not set
+# CONFIG_ESP_WIFI_AMPDU_TX_ENABLED is not set
+CONFIG_ESP_WIFI_STATIC_TX_BUFFER_NUM=8
+CONFIG_ESP_WIFI_CACHE_TX_BUFFER_NUM=16
+CONFIG_ESP_WIFI_RX_MGMT_BUF_NUM_DEF=2
+# CONFIG_ESP_WIFI_SOFTAP_SUPPORT is not set
+# CONFIG_ESP_WIFI_ENTERPRISE_SUPPORT is not set
+# CONFIG_ESP_WIFI_IRAM_OPT is not set
+# CONFIG_ESP_WIFI_RX_IRAM_OPT is not set
+# CONFIG_LWIP_IPV6 is not set

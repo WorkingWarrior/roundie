@@ -74,6 +74,10 @@
 #include "roundie_elf_crash.h"
 #include "storage_mode_screen.h"
 #include "update_screen.h"
+#if CONFIG_ROUNDIE_NETWORK
+#include "network_console.h"
+#include "roundie_network.h"
+#endif
 #include "storage_import.h"
 #include "io_worker.h"
 #include "roundie_storage_io.h"
@@ -334,6 +338,20 @@ static void microphone_load(void)
     atomic_store(&microphone_on, stored != 0);
     roundie_audio_capture_set_hook(microphone_wake);
     roundie_audio_capture_set_allowed(stored != 0);
+}
+#endif
+
+#if CONFIG_ROUNDIE_NETWORK && CONFIG_ROUNDIE_APP_RUNTIME
+/* The user's Wi-Fi switch in quick settings; system_worker stores it. */
+static bool network_switch(bool toggle)
+{
+    bool enabled = roundie_network_enabled();
+    if (toggle) {
+        enabled = !enabled;
+        roundie_network_set_enabled(enabled);
+        system_worker_wake();
+    }
+    return enabled;
 }
 #endif
 
@@ -812,6 +830,11 @@ static void poll_time_commands(int serial_fd, sensor_state_t *shared,
                     roundie_ota_command(frame->line, frame->discard);
                 } else
 #endif
+#if CONFIG_ROUNDIE_DEV_NETWORK
+                if (strncmp(frame->line, "!RN1 ", 5) == 0) {
+                    roundie_network_console(frame->line, frame->discard);
+                } else
+#endif
 #if CONFIG_ROUNDIE_DEV_AUDIO
                 if (strncmp(frame->line, "!RA1 ", 5) == 0) {
                     roundie_audio_command(frame->line, frame->discard);
@@ -1064,6 +1087,9 @@ static void sensor_worker(void *argument)
 #if CONFIG_ROUNDIE_APP_RUNTIME
         deadline_persist();
         microphone_persist();
+#if CONFIG_ROUNDIE_NETWORK
+        roundie_network_store_switch();
+#endif
 #endif
         if (rtc.state != last_rtc) {
             ESP_LOGI(TAG, "RTC %s, OS=%u, error=%s",
@@ -1970,6 +1996,12 @@ void app_main(void)
         }
     }
 #endif
+#if CONFIG_ROUNDIE_NETWORK
+    /* Normal mode only: never in Safe Mode or USB storage mode. */
+    if (!roundie_recovery_active() && !storage_mode) {
+        (void)roundie_network_init();
+    }
+#endif
     /* Startup samples remain private until the complete board is published. */
     roundie_rtc_sample_t initial_rtc;
     roundie_battery_sample_t initial_battery;
@@ -2152,6 +2184,11 @@ void app_main(void)
     if (!recovery_screen && (ROUNDIE_BOARD_CAPABILITIES & ROUNDIE_BOARD_CAP_MICROPHONE) != 0) {
         roundie_launcher_gui_set_microphone(microphone_switch, roundie_audio_capture_active);
     }
+#if CONFIG_ROUNDIE_NETWORK
+    if (!recovery_screen && !storage_mode) {
+        roundie_launcher_gui_set_network(network_switch);
+    }
+#endif
 #endif
 
     if (storage_mode) {
@@ -2290,9 +2327,12 @@ void app_main(void)
         }
         static roundie_ota_status_t update;
         roundie_ota_snapshot(&update);
-        roundie_update_screen(state.display, !recovery_screen &&
-            (update.phase == ROUNDIE_OTA_RECEIVING || update.phase == ROUNDIE_OTA_VERIFYING ||
-             update.phase == ROUNDIE_OTA_ACTIVATION_PENDING));
+        const bool updating = update.phase == ROUNDIE_OTA_RECEIVING || update.phase == ROUNDIE_OTA_VERIFYING ||
+                              update.phase == ROUNDIE_OTA_ACTIVATION_PENDING;
+        roundie_update_screen(state.display, !recovery_screen && updating);
+#if CONFIG_ROUNDIE_NETWORK
+        roundie_network_block(ROUNDIE_NETWORK_BLOCK_UPDATE, updating);
+#endif
         int64_t handler_at = esp_timer_get_time();
         uint32_t next_timer_ms = lv_timer_handler();
         uint32_t handler_us = (uint32_t)(esp_timer_get_time() - handler_at);

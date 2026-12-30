@@ -25,6 +25,9 @@
 #include "roundie_ota.h"
 #include "roundie_power.h"
 #include "power_shared.h"
+#if CONFIG_ROUNDIE_NETWORK
+#include "roundie_network.h"
+#endif
 #if CONFIG_ROUNDIE_APP_RUNTIME
 #include "app_runtime.h"
 #include "roundie_elf.h"
@@ -325,6 +328,10 @@ static void light_sleep(roundie_board_t *board, uint32_t limit_s)
 
 static void wake_tasks(bool worker);
 
+#if CONFIG_ROUNDIE_NETWORK
+#define NETWORK_STOP_TIMEOUT_MS 2000U
+#endif
+
 static void power_worker_step(int64_t now_us)
 {
     portENTER_CRITICAL(&roundie_power_shared.lock);
@@ -410,7 +417,16 @@ static void power_worker_step(int64_t now_us)
         finish_sleep(true, ROUNDIE_POWER_REFUSED_STORAGE, ESP_ERR_TIMEOUT);
         return;
     }
+#if CONFIG_ROUNDIE_NETWORK
+    /* A request never blocks an explicit sleep: the radio stops first. */
+    if (!roundie_network_suspend(NETWORK_STOP_TIMEOUT_MS)) {
+        ESP_LOGW(TAG, "Sleeping with the radio still stopping");
+    }
+#endif
     light_sleep(board, limit_s);
+#if CONFIG_ROUNDIE_NETWORK
+    roundie_network_resume();
+#endif
     roundie_io_worker_resume();
 }
 

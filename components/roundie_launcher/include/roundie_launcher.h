@@ -130,6 +130,10 @@ typedef struct {
  * the launcher shows the recording indicator above everything. Both run on
  * the GUI task and must not block. */
 void roundie_launcher_gui_set_microphone(bool (*allowed)(bool toggle), bool (*recording)(void));
+/* Called once, before the first pump, when the system has Wi-Fi. Returns the
+ * user's Wi-Fi switch, after flipping it when toggle is set. GUI task; must not
+ * block. */
+void roundie_launcher_gui_set_network(bool (*enabled)(bool toggle));
 /* GUI task, before the first pump; quick stays owned by the caller. NULL
  * disables the gesture. */
 void roundie_launcher_gui_set_quick_settings(const roundie_launcher_quick_t *quick);

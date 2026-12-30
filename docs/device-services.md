@@ -2251,8 +2251,9 @@ ADC. The entropy of the source is not measured.
 
 `network` and `http` are detailed below. **Status: design accepted (user
 decision, 2026-12-30): HTTPS only, the policies below, before the ABI 4
-freeze. Nothing is implemented; numbers marked proposed or estimate still
-need slice N0's measurement.**
+freeze. N0 passes ([n0-wifi-memory.md](n0-wifi-memory.md)) and N1 (the radio,
+no application interface) is implemented; N2 to N5 are not. Numbers marked
+proposed are not yet measured.**
 
 #### 12.14.1 Scope of 1.0
 
@@ -2315,10 +2316,20 @@ stopped and de-initialised 10 s after the last one, which also returns the
 driver's buffers. Modem sleep (`WIFI_PS_MIN_MODEM`) while connected. A
 failed connection is not retried until the next request.
 
+As built (N1, `components/roundie_network`): the worker task and the Wi-Fi
+driver exist only while somebody wants the network. Each stored network gets
+15 s, in the order stored; after the last one the state is `FAILED` until a new
+request, a changed list or the switch turned off and on. A connection lost
+while wanted starts again from the first network. A user that leaves before
+the connection is made stops the radio at once. The network interface and the
+event loop cannot be removed in ESP-IDF (8.2 KB), so they are created at boot
+when a network is stored, or with the first one added.
+
 #### 12.14.6 Credentials
 
 Up to 4 networks (WPA2 or WPA3 Personal, or open), written by Roundie Manager
-over USB and kept in NVS. Write-only: the device reports SSIDs, never a
+over USB and kept in NVS (until N2, by the development command `RN1`,
+`tools/roundie_network.py`). Write-only: the device reports SSIDs, never a
 password, and logs neither passwords nor URLs or headers. **NVS is not
 encrypted** (no Flash encryption), so anyone with the device and a USB cable
 can read the passwords from Flash. The package protocol Manager uses today
@@ -2347,34 +2358,38 @@ weakens expiry checks only.
   an explicit sleep. No application stays loaded across sleep (V11).
 - Safe Mode never starts the network.
 
-#### 12.14.9 Memory (estimate, not measured)
+#### 12.14.9 Memory
 
-Verified: the lowest internal free heap under the REP4 suite is 76,540 B on
-the 1.85B `rep` image ([internal-heap-audit.md](internal-heap-audit.md) §8),
-**11,004 B above the 64 KiB floor**.
+Configuration (`sdkconfig.rep.defaults`): Wi-Fi and lwIP with their
+zero-initialised data in PSRAM, 4 static RX buffers, no AMPDU, fewer TX
+buffers, no SoftAP, enterprise Wi-Fi or IPv6, Wi-Fi IRAM options off. TLS
+options arrive with N4.
 
-Configuration assumed: `SPIRAM_TRY_ALLOCATE_WIFI_LWIP` (forces static TX
-buffers, allocated from PSRAM first), static RX buffers reduced from 16 to 6,
-`ESP_WIFI_IRAM_OPT` and `ESP_WIFI_RX_IRAM_OPT` off (about 15 + 16 KB IRAM),
-`MBEDTLS_EXTERNAL_MEM_ALLOC`, `MBEDTLS_DYNAMIC_BUFFER`, HTTP worker stack in
-PSRAM (it writes no Flash).
+Measured on the 1.85B with a spike that had this configuration and TLS, before
+audio on demand and before N1 ([memory-series.md](memory-series.md)): lowest
+free internal heap `boot_min` 96 140 B (`rep` with REP4 and HTTPS), 115 872 B
+(`rep-nodev` idle with HTTPS), against the 65 536 B floor. Audio on demand
+(`9316af1`) since adds about 14 KB of idle free memory; not measured together
+with Wi-Fi.
 
-| Internal SRAM while a request runs | Estimate |
-|---|---|
-| static RX buffers, 6 × 1.6 KB (IDF Kconfig figure) | about 10 KB |
-| Wi-Fi, TCP/IP and event task stacks | about 12 KB |
-| driver allocations, static data and remaining IRAM code | 20–35 KB |
-| TLS internal (crypto DMA buffers; the session itself in PSRAM) | 0–5 KB |
-| **total** | **about 40–60 KB** |
+N1 adds 18 008 B of static DIRAM to the `rep` build (131 842 -> 149 850 B,
+linker map, the radio used or not), about 8 KB of heap once a network is
+stored, and 491 KB of image (1 319 920 -> 1 810 864 B, slot 3.5 MiB). The driver's buffers and the
+4 KB worker stack are held only while the radio runs. Not yet measured on a
+board.
 
-So the floor would be missed by roughly **30–50 KB** unless memory is
-recovered. Candidates: the development diagnostic buffers (about 29 KB, `rep`
-only, absent from `rep-nodev`) and worker stacks (about 5 KB),
-internal-heap-audit §7. They may not be enough. PSRAM: the IDF
-`https_request` example uses about 42 KB of heap, 22 KB with dynamic buffers
-([mbedTLS guide](https://docs.espressif.com/projects/esp-idf/en/v6.1/esp32s3/api-reference/protocols/mbedtls.html)),
-plus the 64 KiB response. Flash: Wi-Fi, lwIP, TLS and the bundle grow the
-image by an amount still to be measured (slot 3.5 MiB).
+**REP4 `memory stable across cycles`** (limit 2 048 B between the starts of
+ten instances; unchanged). The spike failed it because the radio was on in
+some cycles only. The production service meets it by construction:
+
+- the suite makes no request, so the radio never starts during it; a stored
+  network only costs the constant interface, created at boot, not mid-suite;
+- for applications that do use the network (N4): when an instance stops and
+  nobody else wants the network, `http` releases the radio at once, without
+  the 10 s linger, and the instance counts as unloaded only after that
+  (bounded wait), so the next instance starts from the same memory. The 0.3 KB
+  kept once after the first start is inside the limit. A detached `POST`
+  keeps the radio until it ends, so a memory test must not leave one.
 
 #### 12.14.10 Energy (estimate, not measured)
 

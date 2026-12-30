@@ -220,6 +220,12 @@ static bool mic_switch(bool toggle)
     return mic_on;
 }
 static bool mic_active(void) { return mic_recording; }
+static bool wifi_on = true;
+static bool wifi_switch(bool toggle)
+{
+    wifi_on = toggle ? !wifi_on : wifi_on;
+    return wifi_on;
+}
 static const roundie_launcher_quick_t quick_mock = {
     quick_battery, quick_brightness, quick_screen_off, quick_sleep,
 };
@@ -277,6 +283,7 @@ int main(int argc, char **argv)
     roundie_launcher_gui_bind();
     roundie_launcher_gui_set_quick_settings(&quick_mock);
     roundie_launcher_gui_set_microphone(mic_switch, mic_active);
+    roundie_launcher_gui_set_network(wifi_switch);
     if (argc > 1 && strcmp(argv[1], "face-boot") == 0) {
         /* M10 board boot: the face Home is shown before storage admission
          * (BootGuard STABLE). Admission then scans once with Home kept, so
@@ -338,7 +345,7 @@ int main(int argc, char **argv)
         lv_free(pressure);
         assert(roundie_launcher_refresh() == ESP_OK);
         poll(true, false);
-        assert(nav.foreground && nav.gui_objects == 54);
+        assert(nav.foreground && nav.gui_objects == 56);
         lv_deinit();
         puts("launcher low-memory: safe refusal, boot independent");
         return 0;
@@ -348,7 +355,7 @@ int main(int argc, char **argv)
     poll(true, true);
     assert(scans == 0);
     poll(true, false);
-    assert(nav.state == ROUNDIE_NAV_LIST && nav.count == 0 && nav.gui_objects == 54);
+    assert(nav.state == ROUNDIE_NAV_LIST && nav.count == 0 && nav.gui_objects == 56);
     assert(roundie_launcher_select("org.roundie.hello", nav.revision, 2) != ESP_OK);
     packages.count = 1;
     entry(0, "org.roundie.hello", 1, ROUNDIE_PACKAGE_OK);
@@ -541,9 +548,12 @@ int main(int argc, char **argv)
     swipe(180, 110, 180, 120); /* a tap on Brightness: one step */
     assert(strcmp(lv_label_get_text(lv_obj_get_child(brightness, 0)), "Jasność 100%") == 0);
     assert(!lv_obj_has_flag(quick, LV_OBJ_FLAG_HIDDEN) && !nav.exit_pending);
-    swipe(180, 302, 180, 302); /* Microphone: the switch flips */
-    assert(!mic_on && !lv_obj_has_flag(quick, LV_OBJ_FLAG_HIDDEN));
-    assert(strcmp(lv_label_get_text(lv_obj_get_child(lv_obj_get_child(quick, 5), 0)), "Mikrofon: wył.") == 0);
+    swipe(124, 302, 124, 302); /* Microphone: the switch flips */
+    assert(wifi_on && !mic_on && !lv_obj_has_flag(quick, LV_OBJ_FLAG_HIDDEN));
+    assert(strcmp(lv_label_get_text(lv_obj_get_child(lv_obj_get_child(quick, 5), 0)), "Mikrofon\nwył.") == 0);
+    swipe(236, 302, 236, 302); /* Wi-Fi beside it: the switch flips */
+    assert(!wifi_on && !mic_on && !lv_obj_has_flag(quick, LV_OBJ_FLAG_HIDDEN));
+    assert(strcmp(lv_label_get_text(lv_obj_get_child(lv_obj_get_child(quick, 6), 0)), "Wi-Fi\nwył.") == 0);
     /* The recording indicator follows the capture path, above everything. */
     mic_recording = true;
     roundie_launcher_gui_pump(false);

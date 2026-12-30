@@ -114,6 +114,8 @@ class Hub:
         for byte in data:
             if byte == 0x0A:
                 text = bytes(self.host_line).decode("utf-8", "replace").rstrip("\r")
+                if text.startswith("!RN1 ") and " ADD " in text:
+                    text = text.partition(" ADD ")[0] + " ADD <redacted>"
                 if len(text) > HOST_ECHO_LIMIT:
                     text = text[:HOST_ECHO_LIMIT] + f"... ({len(text)} bytes)"
                 self.note(">", text)
