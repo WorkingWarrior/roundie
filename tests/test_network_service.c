@@ -139,7 +139,7 @@ static void deinit_fails(void)
     sleep_ms(500);
     if (d_init) { /* the block that found the fault asks for another stop */
         assert(!roundie_network_off());
-        roundie_network_block(ROUNDIE_NETWORK_BLOCK_SLEEP, true);
+        roundie_network_block(ROUNDIE_NETWORK_BLOCK_UPDATE, true); /* already set */
         assert(wait_off(3000));
     }
     assert(!d_init && roundie_network_off());

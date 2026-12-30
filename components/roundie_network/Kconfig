@@ -1,5 +1,7 @@
 config ROUNDIE_NETWORK
     bool "Wi-Fi on demand"
+    # OTA BEGIN waits for the radio in the runtime's admission check.
+    depends on ROUNDIE_APP_RUNTIME
     default n
     help
         The system's Wi-Fi station (docs/device-services.md section 12.14).

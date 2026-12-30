@@ -2412,7 +2412,7 @@ a reason of its own. DETACHED requests are checked separately after they end.
 Configuration (`sdkconfig.rep.defaults`): Wi-Fi and lwIP with their
 zero-initialised data in PSRAM, 4 static RX buffers, no AMPDU, fewer TX
 buffers, no SoftAP, enterprise Wi-Fi or IPv6, Wi-Fi IRAM options off. TLS
-options arrive with N4.
+memory options (buffers in PSRAM, dynamic) are set; the rest arrives with N4.
 
 Measured on the 1.85B with a spike that had this configuration and TLS, before
 audio on demand and before N1 ([memory-series.md](memory-series.md)): lowest

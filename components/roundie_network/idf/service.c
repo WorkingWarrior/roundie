@@ -93,8 +93,8 @@ static void on_event(void *argument, esp_event_base_t base, int32_t id, void *da
         }
         take();
         /* A late event of the network tried before says nothing about this one. */
-        const bool stale = lost->ssid_len != attempt_length ||
-                           memcmp(lost->ssid, attempt_ssid, attempt_length) != 0;
+        const bool stale = lost->ssid_len != 0 && (lost->ssid_len != attempt_length ||
+                           memcmp(lost->ssid, attempt_ssid, attempt_length) != 0);
         give();
         if (stale) {
             return;
@@ -255,12 +255,12 @@ static esp_err_t radio_start(uint8_t index)
         return ESP_FAIL;
     }
     if (driver_live) { /* left by a failed teardown */
+        /* Not driver_remove(): a blocker must not read OFF in between. */
         (void)esp_wifi_stop();
-        driver_remove();
-        if (driver_live) {
+        if (esp_wifi_deinit() != ESP_OK) {
             return ESP_ERR_INVALID_STATE;
         }
-        atomic_store(&radio_state, RADIO_STARTING);
+        driver_live = false;
     }
     esp_err_t error = driver_init();
     if (error != ESP_OK) {
@@ -451,6 +451,9 @@ void roundie_network_set_enabled(bool on)
 
 bool roundie_network_store_switch(void)
 {
+    if (!initialised) {
+        return false; /* the value in RAM is not the stored one */
+    }
     nvs_handle_t handle;
     esp_err_t error = nvs_open("network", NVS_READWRITE, &handle);
     if (error == ESP_OK) {
@@ -511,8 +514,13 @@ void roundie_network_block(uint32_t reason, bool blocked)
     take();
     const uint32_t before = blockers;
     blockers = blocked ? blockers | reason : blockers & ~reason;
-    if (blockers != before) {
-        retry_stop = blocked && atomic_load(&radio_state) == RADIO_FAULT;
+    /* Every block of a faulty radio tries its teardown again, also one that
+     * is already set. */
+    const bool retry = blocked && atomic_load(&radio_state) == RADIO_FAULT;
+    if (retry) {
+        retry_stop = true;
+    }
+    if (retry || blockers != before) {
         kick();
     }
     give();

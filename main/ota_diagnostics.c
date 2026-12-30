@@ -206,7 +206,7 @@ void roundie_ota_command(char *line, bool discard)
     bool restart = false;
     /* Why a request was refused before execution (docs/storage-io.md, P1 fix 3):
      * "none"; a precondition with code 259 ("app", "transfer", "package",
-     * "safe-mode", "not-ready"); or "io" with ROUNDIE_IO_BUSY_CODE (transient). */
+     * "safe-mode", "not-ready"); or "network" or "io" with ROUNDIE_IO_BUSY_CODE (transient). */
     const char *refusal = "none";
     if (error == ESP_OK) {
 #if CONFIG_ROUNDIE_APP_RUNTIME

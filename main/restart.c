@@ -10,6 +10,11 @@
 #include "freertos/task.h"
 #include "io_worker.h"
 #include "sdkconfig.h"
+#if CONFIG_ROUNDIE_NETWORK
+#include "roundie_network.h"
+
+#define RADIO_STOP_MS 2000
+#endif
 
 static const char TAG[] = "restart";
 static bool (*flush_settings)(void);
@@ -72,6 +77,14 @@ void roundie_restart_planned(void)
 #if CONFIG_ROUNDIE_APP_RUNTIME
     /* A chunk boundary; LittleFS keeps a torn write safe if the wait ends. */
     (void)roundie_io_worker_park(ROUNDIE_IO_PARK_TIMEOUT_US);
+#endif
+#if CONFIG_ROUNDIE_NETWORK
+    /* Also for the restarts that no transition leads to (diagnostics, Safe
+     * Mode). A restart goes on after the bound. */
+    roundie_network_block(ROUNDIE_NETWORK_BLOCK_RESTART, true);
+    for (int waited = 0; !roundie_network_off() && waited < RADIO_STOP_MS; waited += 10) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
 #endif
     esp_restart();
     abort();

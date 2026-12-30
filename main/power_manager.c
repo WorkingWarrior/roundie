@@ -48,8 +48,8 @@ static const char *TAG = "power";
 /* Step deadlines of a system transition (roundie_transition.h). */
 #define APP_STEP_MS 3000 /* unloading the home application */
 #define GUI_STEP_MS 10000 /* DMA idle and the finger off the panel */
+#define NETWORK_STEP_MS 3000 /* the radio's driver removed */
 /* Touch INT must be high within a second after the GUI parked. */
-#define NETWORK_STEP_MS 3000
 #define WAKE_STEP_MS 1000
 
 /* Worker only: the one transition in progress. */
