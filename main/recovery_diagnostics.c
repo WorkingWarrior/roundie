@@ -196,8 +196,9 @@ bool roundie_recovery_restart_allowed(void)
     roundie_ota_status_t ota;
     roundie_ota_status(&ota);
     return ota.initialized && ota.running.state == ESP_OTA_IMG_VALID &&
-        (ota.phase == ROUNDIE_OTA_IDLE ||
-         (ota.phase == ROUNDIE_OTA_ACTIVATION_PENDING && ota.last_error == ESP_OK));
+        /* After an activation, failed or not, a restart is the way out: the
+         * bootloader picks a valid slot and rollback covers the new one. */
+        (ota.phase == ROUNDIE_OTA_IDLE || ota.phase == ROUNDIE_OTA_ACTIVATION_PENDING);
 }
 
 bool roundie_recovery_confirmation_allowed(int ota_state)

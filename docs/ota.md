@@ -149,8 +149,9 @@ keeps the running image/selection, and never erases an image to perform cleanup.
 END consumes the IDF handle on success **or failure**. READY retains only bounded
 manager state, expires after five minutes, and requires explicit activation by
 the exact digest. Activation selects the image; restart is another explicit
-step. A failed metadata-selection write leaves ACTIVATION_PENDING locked until
-reboot/reinspection because its persistent outcome may be uncertain.
+step. A failed metadata-selection write leaves ACTIVATION_PENDING until reboot
+because its persistent outcome may be uncertain: no new session starts, but the
+software restart (menu, `RO1 RESTART`, `RS1 REBOOT`) stays available.
 
 **Important IDF v6.1 detail:** `esp_ota_begin()` invalidates inactive OTA metadata,
 even when sequential erasure is selected. BEGIN can therefore modify `otadata`

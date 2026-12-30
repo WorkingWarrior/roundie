@@ -87,6 +87,15 @@ int main(void)
     assert(strstr(reply, "\"refusal\":\"none\"}") != NULL);
     roundie_storage_claim_ota_release();
     assert(roundie_ota_restart_allowed());
+    /* R1: after an activation, failed or not, a restart is the only way out. */
+    backend.phase = ROUNDIE_OTA_ACTIVATION_PENDING;
+    backend.last_error = ESP_FAIL;
+    assert(roundie_ota_restart_allowed());
+    backend.last_error = ESP_OK;
+    assert(roundie_ota_restart_allowed());
+    backend.phase = ROUNDIE_OTA_RECEIVING;
+    assert(!roundie_ota_restart_allowed());
+    backend.phase = ROUNDIE_OTA_IDLE;
     /* M9.1: an image started from a latched Safe Mode can never confirm, so
      * BEGIN and ACTIVATE are refused before they reach the manager. */
     safe_latched = true;

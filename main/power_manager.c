@@ -107,7 +107,8 @@ static void restart(bool safe)
         report("Zamknij aplikację");
         return;
     }
-    if (roundie_recovery_active() || !ota_idle() || !roundie_recovery_restart_allowed()) {
+    /* Not ota_idle(): a pending activation needs this restart. */
+    if (roundie_recovery_active() || !roundie_recovery_restart_allowed()) {
         report("Zajęty: trwa aktualizacja");
         return;
     }

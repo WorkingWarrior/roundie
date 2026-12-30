@@ -154,8 +154,7 @@ bool roundie_ota_restart_allowed(void)
 #endif
     }
     return status.boot_checked && status.boot_passed &&
-        (status.phase == ROUNDIE_OTA_IDLE ||
-         (status.phase == ROUNDIE_OTA_ACTIVATION_PENDING && status.last_error == ESP_OK));
+        (status.phase == ROUNDIE_OTA_IDLE || status.phase == ROUNDIE_OTA_ACTIVATION_PENDING);
 }
 
 void roundie_ota_command(char *line, bool discard)

@@ -756,6 +756,11 @@ int main(void)
     ota.running.state = ESP_OTA_IMG_VALID;
     ota.phase = ROUNDIE_OTA_RECEIVING;
     assert(!command("REQUEST", false));
+    /* R1: a failed activation must still leave a software restart. */
+    ota.phase = ROUNDIE_OTA_ACTIVATION_PENDING;
+    ota.last_error = ESP_FAIL;
+    assert(roundie_recovery_restart_allowed());
+    ota.last_error = ESP_OK;
     ota.phase = ROUNDIE_OTA_IDLE;
     assert(command("REQUEST", false) && resets == 1);
     start(ROUNDIE_RESET_SOFTWARE);
