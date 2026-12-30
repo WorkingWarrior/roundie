@@ -144,6 +144,14 @@ static rep4_sub_t *sub_of(rep4_core_t *core, rep_handle_t handle)
     return NULL;
 }
 
+/* Admission refused at a quota or a full table. The caller learns it from the
+ * result; the total tells diagnostics apart from a lost event. */
+static int32_t refused(rep4_core_t *core)
+{
+    core->admission_refused++;
+    return REP_ERR_LIMIT;
+}
+
 static void free_timer(rep4_core_t *core, rep4_timer_t *timer)
 {
     rep4_events_release(&core->events, timer->record);
@@ -305,17 +313,17 @@ int32_t rep4_core_timer_start(rep4_core_t *core, int64_t now_us, uint32_t period
         }
     }
     if (index == core->limits.timer_quota) {
-        return REP_ERR_LIMIT;
+        return refused(core);
     }
     uint32_t record = 0;
     if (rep4_events_reserve(&core->events, REP4_RECORD_STATE, &record) != REP_OK) {
-        return REP_ERR_LIMIT;
+        return refused(core);
     }
     rep_handle_t handle = 0;
     if (rep4_handles_open(&core->handles, core->instance, REP4_HANDLE_TYPE_TIMER, REP_SVC_CORE, index,
                           &handle) != REP_OK) {
         rep4_events_release(&core->events, record);
-        return REP_ERR_LIMIT;
+        return refused(core);
     }
     rep4_timer_t *timer = &core->timers[index];
     timer->open = true;
@@ -371,17 +379,17 @@ int32_t rep4_core_sub_open(rep4_core_t *core, uint16_t service, uint16_t topic, 
         }
     }
     if (index == REP4_SUB_SLOTS) {
-        return REP_ERR_LIMIT;
+        return refused(core);
     }
     uint32_t record = 0;
     if (rep4_events_reserve(&core->events, REP4_RECORD_STATE, &record) != REP_OK) {
-        return REP_ERR_LIMIT;
+        return refused(core);
     }
     rep_handle_t handle = 0;
     if (rep4_handles_open(&core->handles, core->instance, REP4_HANDLE_TYPE_SUBSCRIPTION, service, index,
                           &handle) != REP_OK) {
         rep4_events_release(&core->events, record);
-        return REP_ERR_LIMIT;
+        return refused(core);
     }
     rep4_sub_t *sub = &core->subs[index];
     sub->open = true;
@@ -481,17 +489,17 @@ int32_t rep4_core_op_submit(rep4_core_t *core, uint16_t service, rep_handle_t *o
         }
     }
     if (op == NULL) {
-        return REP_ERR_LIMIT;
+        return refused(core);
     }
     uint32_t record = 0;
     if (rep4_events_reserve(&core->events, REP4_RECORD_TERMINAL, &record) != REP_OK) {
-        return REP_ERR_LIMIT;
+        return refused(core);
     }
     rep_handle_t handle = 0;
     if (rep4_handles_open(&core->handles, core->instance, REP4_HANDLE_TYPE_OPERATION, service, index,
                           &handle) != REP_OK) {
         rep4_events_release(&core->events, record);
-        return REP_ERR_LIMIT;
+        return refused(core);
     }
     core->op_serial++;
     if (core->op_serial == 0) {
@@ -522,7 +530,7 @@ int32_t rep4_core_op_submit_detached(rep4_core_t *core, uint16_t service, uint32
         }
     }
     if (op == NULL) {
-        return REP_ERR_LIMIT;
+        return refused(core);
     }
     core->op_serial++;
     if (core->op_serial == 0) {
@@ -778,6 +786,22 @@ void rep4_core_resume(rep4_core_t *core, int64_t now_us)
     }
 }
 
+/* Everything the instance owned has been closed or detached by now: a record,
+ * handle or operation still held was leaked. Checked before the tables are
+ * wiped, which would otherwise hide it. */
+static uint32_t still_owned(const rep4_core_t *core)
+{
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < REP4_EVENT_RECORDS; i++) {
+        count += core->events.records[i].state != REP4_RECORD_FREE ? 1U : 0U;
+    }
+    for (uint32_t i = 0; i < REP4_OP_SLOTS; i++) {
+        const rep4_op_t *op = &core->ops[i];
+        count += op->state != REP4_OP_FREE && op->state != REP4_OP_DETACHED && op->instance == core->instance ? 1U : 0U;
+    }
+    return count + rep4_handles_count(&core->handles, core->instance);
+}
+
 uint32_t rep4_core_stop(rep4_core_t *core)
 {
     if (core->phase == REP4_PHASE_IDLE) {
@@ -801,6 +825,17 @@ uint32_t rep4_core_stop(rep4_core_t *core)
         }
         closed++;
     }
+    for (uint32_t i = 0; i < REP4_TIMER_SLOTS; i++) {
+        if (core->timers[i].open) {
+            rep4_events_release(&core->events, core->timers[i].record);
+        }
+    }
+    for (uint32_t i = 0; i < REP4_SUB_SLOTS; i++) {
+        if (core->subs[i].open) {
+            rep4_events_release(&core->events, core->subs[i].record);
+        }
+    }
+    core->leaked += still_owned(core);
     memset(core->timers, 0, sizeof(core->timers));
     memset(core->subs, 0, sizeof(core->subs));
     rep4_events_reset(&core->events);

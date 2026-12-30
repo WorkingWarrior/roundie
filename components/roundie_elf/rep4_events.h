@@ -52,6 +52,8 @@ typedef struct {
     bool suspended;
     /* Diagnostics, never reset by suspend. */
     uint32_t total_coalesced;
+    /* A post that found no record to land in: the event is lost. Never expected. */
+    uint32_t total_lost;
 } rep4_event_queue_t;
 
 void rep4_events_init(rep4_event_queue_t *queue);

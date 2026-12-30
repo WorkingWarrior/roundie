@@ -80,9 +80,9 @@ static struct {
     bool shutdown;
     bool admitting;
 } mailbox;
-/* ABI 4 queue counters for roundie_elf_status(), under lock; defined with core4. */
-static void core4_event_counters(uint32_t *depth, uint32_t *dropped, uint32_t *coalesced);
-static void core4_event_counters_rebase(void);
+/* ABI 4 core counters for roundie_elf_status(), under lock; defined with core4. */
+static void core4_counters(roundie_elf_status_t *out);
+static void core4_counters_rebase(void);
 /* Budget counters, under lock: this instance and every instance since boot. */
 static roundie_elf_budget_t budget;
 static roundie_elf_budget_t budget_boot;
@@ -141,7 +141,7 @@ void roundie_elf_status(roundie_elf_status_t *out)
     out->control_submitted = mailbox.submitted;
     out->control_completed = mailbox.completed;
     out->control_result = mailbox.result;
-    core4_event_counters(&out->queue_depth, &out->events_dropped, &out->events_coalesced);
+    core4_counters(out);
     roundie_unlock(&lock);
 }
 
@@ -196,7 +196,7 @@ bool roundie_elf_prepare(void)
     uint32_t completed = status.completed;
     memset(&status, 0, sizeof(status));
     memset(&mailbox, 0, sizeof(mailbox));
-    core4_event_counters_rebase();
+    core4_counters_rebase();
     memset(&budget, 0, sizeof(budget));
     budget.instance = instance;
     budget_boot.instance = instance;
@@ -308,18 +308,22 @@ static bool writable_range(const void *pointer, uint32_t bytes)
  * operations from other tasks (section 8.2). */
 static rep4_core_t core4;
 static bool core4_ready;
-/* The queue's totals run since boot; status reports this instance's share.
- * ABI 4 has no stream FIFO (X1), so it drops nothing. */
+/* The core's totals run since boot; status reports this instance's share. */
 static uint32_t core4_coalesced_base;
+static uint32_t core4_lost_base;
+static uint32_t core4_refused_base;
+static uint32_t core4_leaked_base;
 
-static void core4_event_counters(uint32_t *depth, uint32_t *dropped, uint32_t *coalesced)
+static void core4_counters(roundie_elf_status_t *out)
 {
     /* Called under the manager lock. Until core4_boot() publishes core4_ready
      * there, the executor may still be writing core4. */
     if (!core4_ready) {
-        *depth = 0;
-        *dropped = 0;
-        *coalesced = 0;
+        out->queue_depth = 0;
+        out->events_dropped = 0;
+        out->events_coalesced = 0;
+        out->events_rejected = 0;
+        out->resources_leaked = 0;
         return;
     }
     const rep4_event_queue_t *queue = &core4.events;
@@ -329,14 +333,19 @@ static void core4_event_counters(uint32_t *depth, uint32_t *dropped, uint32_t *c
             pending++;
         }
     }
-    *depth = pending;
-    *dropped = 0;
-    *coalesced = queue->total_coalesced - core4_coalesced_base;
+    out->queue_depth = pending;
+    out->events_dropped = queue->total_lost - core4_lost_base;
+    out->events_coalesced = queue->total_coalesced - core4_coalesced_base;
+    out->events_rejected = core4.admission_refused - core4_refused_base;
+    out->resources_leaked = core4.leaked - core4_leaked_base;
 }
 
-static void core4_event_counters_rebase(void)
+static void core4_counters_rebase(void)
 {
+    core4_lost_base = core4.events.total_lost;
     core4_coalesced_base = core4.events.total_coalesced;
+    core4_refused_base = core4.admission_refused;
+    core4_leaked_base = core4.leaked;
 }
 
 static void core4_released(void);

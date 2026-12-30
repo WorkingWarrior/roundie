@@ -222,6 +222,11 @@ class Runner:
         stopped = self.wait_state({"STOPPED", "UNLOADED"}, 10)
         self.control("unload", instance)
         unloaded = self.wait_state({"UNLOADED", "UNLOAD_BLOCKED"}, 15)
+        # Never expected, whatever the scenario: a lost event, or a record,
+        # handle or operation still owned after the stop.
+        if unloaded.get("dropped", 0) != 0 or unloaded.get("leaked", 0) != 0:
+            self.record(f"instance {instance} lost or leaked", False, dropped=unloaded.get("dropped"),
+                        leaked=unloaded.get("leaked"))
         return stopped, unloaded, time.monotonic() - started
 
     @staticmethod
@@ -233,7 +238,8 @@ class Runner:
                 "before": status["before"], "relocated": status["relocated"], "during": status["during"],
                 "after": status["after"], "callback_max_us": status["callback_max_us"],
                 "latency_max_us": status["latency_max_us"], "over_budget": status["over_budget"],
-                "coalesced": status["coalesced"], "dropped": status["dropped"], "load_us": status["load_us"],
+                "coalesced": status["coalesced"], "dropped": status["dropped"], "leaked": status["leaked"],
+                "rejected": status["rejected"], "load_us": status["load_us"],
                 "unload_us": status["unload_us"], "init_us": status["init_us"],
                 "suspend_us": status["suspend_us"], "resume_us": status["resume_us"],
                 "shutdown_us": status["shutdown_us"], "events": status["events"], "ticks": status["ticks"]}

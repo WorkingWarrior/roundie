@@ -45,7 +45,7 @@ HEALTH_KEYS = ("uptime_us", "internal_free", "internal_min", "internal_largest",
                "psram_min", "psram_largest", "alloc_failed", "alloc_failed_size", "alloc_failed_caps",
                "tasks", "stacks")
 ELF_KEYS = ("state", "instance", "completed", "events", "ui_events", "rejected", "dropped",
-            "over_budget", "error", "resources", "latency_max_us", "after", "load_us", "unload_us")
+            "leaked", "over_budget", "error", "resources", "latency_max_us", "after", "load_us", "unload_us")
 UI_KEYS = ("generation", "widgets", "pending", "outstanding", "lvgl_bytes", "lvgl_peak", "injected",
            "delivered", "input_accepted", "input_dropped", "input_rejected", "failed", "error",
            "flush_errors", "input_latency_max_us")
@@ -410,7 +410,7 @@ class EnduranceRunner(m8.Runner):
             # Home already replaced it; the launcher relaunches home only after
             # a clean unload (launcher.c), which is the integrity evidence here.
             sample["superseded_by_home"] = True
-        for key in ("rejected", "dropped", "over_budget"):
+        for key in ("rejected", "dropped", "leaked", "over_budget"):
             if unloaded[key] != before[key]:
                 problems.append(f"{name}: executor {key} {before[key]} -> {unloaded[key]}")
         sample.update(instance=instance, lvgl_bytes=ui_after["lvgl_bytes"])

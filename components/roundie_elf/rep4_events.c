@@ -42,9 +42,11 @@ void rep4_events_reset(rep4_event_queue_t *queue)
 {
     uint32_t sequence = queue->next_sequence;
     uint32_t total_coalesced = queue->total_coalesced;
+    uint32_t total_lost = queue->total_lost;
     memset(queue, 0, sizeof(*queue));
     queue->next_sequence = sequence;
     queue->total_coalesced = total_coalesced;
+    queue->total_lost = total_lost;
 }
 
 int32_t rep4_events_reserve(rep4_event_queue_t *queue, rep4_record_class_t record_class, uint32_t *index)
@@ -78,6 +80,7 @@ int32_t rep4_events_post_state(rep4_event_queue_t *queue, uint32_t index, const 
 {
     rep4_event_record_t *record = reserved(queue, index, REP4_RECORD_STATE);
     if (record == NULL || !valid_payload(event)) {
+        queue->total_lost++;
         return REP_ERR_INVALID;
     }
     bool coalesced = record->state == REP4_RECORD_PENDING;
@@ -99,6 +102,7 @@ int32_t rep4_events_post_terminal(rep4_event_queue_t *queue, uint32_t index, con
 {
     rep4_event_record_t *record = reserved(queue, index, REP4_RECORD_TERMINAL);
     if (record == NULL || record->posted || !valid_payload(event)) {
+        queue->total_lost++;
         return REP_ERR_INVALID;
     }
     record->event = *event;

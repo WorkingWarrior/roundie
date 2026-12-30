@@ -121,6 +121,9 @@ typedef struct {
     uint32_t op_serial;
     rep4_released_t released[REP4_OP_SLOTS]; /* finished operations freed, not yet taken */
     uint32_t released_count;
+    /* Totals since boot, never reset. */
+    uint32_t admission_refused; /* REP_ERR_LIMIT at a quota or full table: expected */
+    uint32_t leaked;            /* owned by an instance after its stop: never expected */
 } rep4_core_t;
 
 /* Once per boot. `services` must outlive the core. From `limits` the core

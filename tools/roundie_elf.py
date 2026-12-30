@@ -106,12 +106,15 @@ def parse_reply(line, request_id):
             if (not isinstance(ack, list) or len(ack) != 4 or
                     any(type(v) is not int or not 0 <= v <= 0xffffffff for v in ack) or ack[2] > ack[3]):
                 raise ValueError("ack accounting")
+            # Absent before the migration's stage 0.
+            if type(status.get("leaked", 0)) is not int or not 0 <= status.get("leaked", 0) <= 0xffffffff:
+                raise ValueError("leak accounting")
             ui_events = status.get("ui_events", 0)
             if type(ui_events) is not int or not 0 <= ui_events <= 0xffffffff:
                 raise ValueError("ui event accounting")
             # events also counts types without their own counter, such as
             # REP3_EVENT_CLOCK, so it bounds the per-type counters from above.
-            if status["queue"] > 8 or status["subscriptions"] > 1 or status["events"] < status["ticks"] + status["users"] + ui_events:
+            if status["queue"] > 32 or status["subscriptions"] > 8 or status["events"] < status["ticks"] + status["users"] + ui_events:
                 raise ValueError("event accounting")
     except (ValueError, TypeError, KeyError) as error:
         raise TransportError(f"malformed ELF response: {error}") from error

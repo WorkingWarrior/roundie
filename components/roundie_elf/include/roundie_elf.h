@@ -67,13 +67,14 @@ typedef struct {
     uint32_t last_value;
     uint32_t latency_max_us;
     uint32_t queue_depth;
-    uint32_t events_dropped;
+    uint32_t events_dropped;  /* lost: a post that found no record. Never expected */
     uint32_t events_coalesced;
-    uint32_t events_rejected;
+    uint32_t events_rejected; /* admission refused at a quota or full table: expected */
     uint32_t resources_acquired;
     uint32_t resources_released;
     uint32_t resources_reclaimed;
     uint32_t resources_outstanding;
+    uint32_t resources_leaked; /* records, handles or operations still owned after stop. Never expected */
     uint32_t timer_handle;
     uint32_t subscriptions;
     uint32_t control_submitted;

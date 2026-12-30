@@ -354,8 +354,26 @@ static void test_aged_records_do_not_starve_others(void)
     assert(other_at >= 100 && other_at <= 104);
 }
 
+/* Injected loss: a post with no record to land in is counted and survives the
+ * reset at stop, so diagnostics can show it. */
+static void test_lost_posts(void)
+{
+    rep4_event_queue_t queue;
+    rep4_events_init(&queue);
+    uint32_t terminal = 0;
+    assert(rep4_events_reserve(&queue, REP4_RECORD_TERMINAL, &terminal) == REP_OK);
+    rep_event_v4_t update = event(1, 0, 1);
+    assert(rep4_events_post_terminal(&queue, terminal, &update) == REP_OK && queue.total_lost == 0);
+    assert(rep4_events_post_terminal(&queue, terminal, &update) == REP_ERR_INVALID && queue.total_lost == 1);
+    assert(rep4_events_post_state(&queue, REP4_EVENT_RECORDS - 1, &update) == REP_ERR_INVALID);
+    assert(queue.total_lost == 2);
+    rep4_events_reset(&queue);
+    assert(queue.total_lost == 2);
+}
+
 int main(void)
 {
+    test_lost_posts();
     test_terminal_exactly_once();
     test_state_coalescing();
     test_reservation_limit();

@@ -698,7 +698,7 @@ void roundie_elf_command(char *line, bool discard)
         "\"suspend_us\":%" PRIu32 ",\"resume_us\":%" PRIu32 ",\"shutdown_us\":%" PRIu32 ","
         "\"events\":%" PRIu32 ",\"ticks\":%" PRIu32 ",\"users\":%" PRIu32 ",\"ui_events\":%" PRIu32 ",\"value\":%" PRIu32 ","
         "\"latency_max_us\":%" PRIu32 ",\"queue\":%" PRIu32 ",\"dropped\":%" PRIu32 ","
-        "\"coalesced\":%" PRIu32 ",\"rejected\":%" PRIu32 ","
+        "\"coalesced\":%" PRIu32 ",\"rejected\":%" PRIu32 ",\"leaked\":%" PRIu32 ","
         "\"resources\":[%" PRIu32 ",%" PRIu32 ",%" PRIu32 ",%" PRIu32 "],"
         "\"timer\":%" PRIu32 ",\"subscriptions\":%" PRIu32 ","
         "\"ack\":[%" PRIu32 ",%" PRIu32 ",%" PRIu32 ",%" PRIu32 "],"
@@ -712,7 +712,7 @@ void roundie_elf_command(char *line, bool discard)
         current.callbacks, current.callback_max_us, current.init_us, current.suspend_us, current.resume_us,
         current.shutdown_us, current.events_delivered, current.timers_delivered, current.users_delivered,
         current.ui_delivered, current.last_value, current.latency_max_us, current.queue_depth, current.events_dropped,
-        current.events_coalesced, current.events_rejected, current.resources_acquired,
+        current.events_coalesced, current.events_rejected, current.resources_leaked, current.resources_acquired,
         current.resources_released, current.resources_reclaimed, current.resources_outstanding,
         current.timer_handle, current.subscriptions,
         current.holds, current.unload_blocked, current.ack_wait_us, current.ack_wait_max_us,

@@ -95,6 +95,27 @@ class MotionRecoveryTests(unittest.TestCase):
         self.assertEqual(runner.operations[-1], ("remove", run_rep4_diag.MOTION_ID))
 
 
+class LostOrLeakedTests(unittest.TestCase):
+    """An injected loss or leak in the unload status fails the run."""
+
+    def stop_unload(self, **counters):
+        with tempfile.TemporaryDirectory() as directory:
+            runner = run_rep4_diag.Runner(argparse.Namespace(port="link", log="hub.log", elf_dir="elf",
+                                                             report=str(Path(directory) / "r.json")))
+            states = iter([{"state": 9}, {"state": 3, **counters}])
+            with mock.patch.multiple(runner, control=lambda *arguments: None,
+                                     wait_state=lambda *arguments: next(states)), mock.patch("builtins.print"):
+                runner.stop_unload(7)
+            return results(runner)
+
+    def test_clean_unload_records_nothing(self):
+        self.assertEqual(self.stop_unload(dropped=0, leaked=0), {})
+
+    def test_injected_loss_and_leak_fail(self):
+        self.assertEqual(self.stop_unload(dropped=1, leaked=0), {"instance 7 lost or leaked": "FAIL"})
+        self.assertEqual(self.stop_unload(dropped=0, leaked=1), {"instance 7 lost or leaked": "FAIL"})
+
+
 class MotionCycleLabelTests(unittest.TestCase):
     """The real motion_cycle with a board that gives no samples (as under an
     injected NACK): the checks fail, informative only when asked."""
@@ -105,7 +126,7 @@ class MotionCycleLabelTests(unittest.TestCase):
                                                              report=str(Path(directory) / "r.json")))
             unloaded = {key: 0 for key in ("alloc", "alloc_peak", "before", "relocated", "during", "after",
                                            "callback_max_us", "latency_max_us", "over_budget", "coalesced",
-                                           "dropped", "load_us", "unload_us", "init_us", "suspend_us",
+                                           "dropped", "leaked", "rejected", "load_us", "unload_us", "init_us", "suspend_us",
                                            "resume_us", "shutdown_us", "events", "ticks")}
             unloaded.update(state=0, resources=[1, 1, 0, 0], error="")
             states = iter([{"state": 9}, {"state": 3}])

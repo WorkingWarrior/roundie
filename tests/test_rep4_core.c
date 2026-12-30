@@ -925,8 +925,44 @@ static void test_subscriptions(void)
     rep4_core_end(&core);
 }
 
+/* Admission refusals are expected and counted apart from leaks; a record or
+ * operation left behind by a stop is a leak (injected here). */
+static void test_refusals_and_leaks(void)
+{
+    boot();
+    roundie_elf_manifest_t manifest = default_manifest();
+    rep4_core_begin(&core, 1, &manifest);
+    rep_handle_t timers[TEST_TIMER_QUOTA];
+    for (uint32_t i = 0; i < TEST_TIMER_QUOTA; i++) {
+        assert(rep4_core_timer_start(&core, 0, 50000, 0, &timers[i]) == REP_OK);
+    }
+    rep_handle_t extra = 0;
+    assert(core.admission_refused == 0);
+    assert(rep4_core_timer_start(&core, 0, 50000, 0, &extra) == REP_ERR_LIMIT);
+    assert(core.admission_refused == 1);
+    rep_handle_t sub = 0;
+    assert(rep4_core_sub_open(&core, REP_SVC_POWER, 1, &sub) == REP_OK);
+    rep_handle_t op = 0;
+    uint32_t token = 0;
+    assert(rep4_core_op_submit(&core, REP_SVC_STORAGE, &op, &token) == REP_OK);
+    /* A clean stop with a timer, a subscription and an operation open. */
+    (void)rep4_core_stop(&core);
+    assert(core.leaked == 0 && core.events.total_lost == 0);
+    rep4_core_end(&core);
+    assert(core.leaked == 0 && core.admission_refused == 1);
+
+    /* Injected: a reserved record nothing owns. */
+    rep4_core_begin(&core, 2, &manifest);
+    uint32_t orphan = 0;
+    assert(rep4_events_reserve(&core.events, REP4_RECORD_STATE, &orphan) == REP_OK);
+    (void)rep4_core_stop(&core);
+    assert(core.leaked == 1);
+    rep4_core_end(&core);
+}
+
 int main(void)
 {
+    test_refusals_and_leaks();
     test_manifest_check();
     test_service_get();
     test_service_info_and_limits();

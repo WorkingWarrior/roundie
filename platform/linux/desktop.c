@@ -1190,14 +1190,14 @@ static void script_step(void)
             roundie_elf_status(status);
             printf("app-stats instance=%u state=%s events=%u timers=%u users=%u ui=%u last=%u queue=%u"
                    " dropped=%u coalesced=%u rejected=%u acquired=%u released=%u reclaimed=%u alloc=%u"
-                   " control=%d\n",
+                   " control=%d leaked=%u\n",
                    (unsigned)status->instance, app_state_name(status->state), (unsigned)status->events_delivered,
                    (unsigned)status->timers_delivered, (unsigned)status->users_delivered,
                    (unsigned)status->ui_delivered, (unsigned)status->last_value, (unsigned)status->queue_depth,
                    (unsigned)status->events_dropped, (unsigned)status->events_coalesced,
                    (unsigned)status->events_rejected, (unsigned)status->resources_acquired,
                    (unsigned)status->resources_released, (unsigned)status->resources_reclaimed,
-                   (unsigned)status->alloc_bytes, (int)status->control_result);
+                   (unsigned)status->alloc_bytes, (int)status->control_result, (unsigned)status->resources_leaked);
             fflush(stdout);
             free(status);
         } else if (strcmp(command, "app-control") == 0 && sscanf(line, "%*s %63s", word) == 1) {
