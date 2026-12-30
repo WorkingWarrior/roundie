@@ -247,6 +247,8 @@ static bool reference_edge(roundie_board_t *board, int64_t *rtc_s, int64_t *syst
     return false;
 }
 
+static void wake_tasks(bool worker);
+
 static void light_sleep(roundie_board_t *board, uint32_t limit_s)
 {
     ESP_LOGI(TAG, "Entering light sleep; USB Serial/JTAG is unavailable until wake");
@@ -312,6 +314,9 @@ static void light_sleep(roundie_board_t *board, uint32_t limit_s)
     roundie_pm_woke(&roundie_power_shared.pm, causes, user_wake, error != ESP_OK, slept_us, esp_timer_get_time());
     portEXIT_CRITICAL(&roundie_power_shared.lock);
     finish_sleep(user_wake, ROUNDIE_POWER_ALLOWED, error);
+    /* Released before the drift measurement, which waits up to about 1 s (F1). */
+    roundie_io_worker_resume();
+    wake_tasks(false);
     /* After the GUI was released: the sleep clock's drift against the RTC is
      * taken out of the system time and of the relative deadlines. */
     int64_t rtc_after = 0;
@@ -329,8 +334,6 @@ static void light_sleep(roundie_board_t *board, uint32_t limit_s)
     ESP_LOGI(TAG, "Light sleep %" PRId64 " ms, wake causes 0x%08" PRIx32 ", result %s",
              slept_us / 1000, causes, esp_err_to_name(error));
 }
-
-static void wake_tasks(bool worker);
 
 static void power_worker_step(int64_t now_us)
 {
@@ -396,6 +399,13 @@ static void power_worker_step(int64_t now_us)
         return;
     }
     roundie_power_refusal_t refusal = sleep_refusal(board, true);
+    portENTER_CRITICAL(&roundie_power_shared.lock);
+    /* Something must be shown (an alert): sleeping would leave it dark (F2). */
+    bool show = roundie_power_shared.screen_request == SCREEN_REQUEST_ON;
+    portEXIT_CRITICAL(&roundie_power_shared.lock);
+    if (show && refusal == ROUNDIE_POWER_ALLOWED) {
+        refusal = ROUNDIE_POWER_REFUSED_BUSY;
+    }
     if (refusal == ROUNDIE_POWER_REFUSED_WAKE_SOURCE && now_us - parked_at_us < WAKE_SOURCE_WAIT_US) {
         return;
     }
@@ -418,7 +428,6 @@ static void power_worker_step(int64_t now_us)
         return;
     }
     light_sleep(board, limit_s);
-    roundie_io_worker_resume();
 }
 
 bool roundie_power_worker_poll(int64_t now_us)

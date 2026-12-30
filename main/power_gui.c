@@ -338,8 +338,6 @@ bool roundie_power_gui_poll(int64_t now_us, bool dma_idle, bool keep_display)
     int64_t inhibit_expiry = roundie_power_inhibit_next_expiry(&roundie_power_shared.inhibitors);
     sleep_phase_t phase = roundie_power_shared.phase;
     bool user_wake = roundie_power_shared.user_wake;
-    screen_request_t screen_request = roundie_power_shared.screen_request;
-    roundie_power_shared.screen_request = SCREEN_REQUEST_NONE;
     uint32_t message_serial = roundie_power_shared.message_serial;
     uint32_t alert_serial = roundie_power_shared.battery_alert_serial;
     uint8_t alert = roundie_power_shared.battery_alert;
@@ -418,6 +416,11 @@ bool roundie_power_gui_poll(int64_t now_us, bool dma_idle, bool keep_display)
         return false;
     }
 
+    /* Taken only here: a pass that parks or resumes returns above (F2). */
+    roundie_lock(&roundie_power_shared.lock);
+    screen_request_t screen_request = roundie_power_shared.screen_request;
+    roundie_power_shared.screen_request = SCREEN_REQUEST_NONE;
+    roundie_unlock(&roundie_power_shared.lock);
     if (screen_request == SCREEN_REQUEST_OFF) {
         user_screen_off(); /* RW1 SCREEN off: acts as the menu's Screen off */
     } else if (screen_request == SCREEN_REQUEST_ON) {
