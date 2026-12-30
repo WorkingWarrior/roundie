@@ -14,6 +14,9 @@
 #include "app_runtime.h"
 #include "io_worker.h"
 #include "roundie_storage_io.h"
+#if CONFIG_ROUNDIE_NETWORK
+#include "roundie_network.h"
+#endif
 
 static const char *TAG = "ota";
 static portMUX_TYPE lock = portMUX_INITIALIZER_UNLOCKED;
@@ -95,9 +98,42 @@ void roundie_ota_snapshot(roundie_ota_status_t *out)
     portEXIT_CRITICAL(&lock);
 }
 
+#if CONFIG_ROUNDIE_NETWORK
+/* A refused BEGIN keeps the radio off this long, for the host to send it again. */
+#define UPDATE_HOLD_US 10000000
+static int64_t update_hold_until_us;
+
+/* No radio while an image is received, verified or waits for activation
+ * (ARCH-04). system_worker only, as every OTA command. */
+static void update_network_block(int64_t now_us)
+{
+    roundie_ota_status_t status;
+    roundie_ota_status(&status);
+    bool updating = status.phase != ROUNDIE_OTA_IDLE &&
+        /* A failed activation ends the update. */
+        !(status.phase == ROUNDIE_OTA_ACTIVATION_PENDING && status.last_error != ESP_OK);
+    roundie_network_block(ROUNDIE_NETWORK_BLOCK_UPDATE, updating || now_us < update_hold_until_us);
+}
+#endif
+
+/* Before BEGIN: true once the radio's driver is removed. */
+static bool update_network_off(void)
+{
+#if CONFIG_ROUNDIE_NETWORK
+    update_hold_until_us = esp_timer_get_time() + UPDATE_HOLD_US;
+    roundie_network_block(ROUNDIE_NETWORK_BLOCK_UPDATE, true);
+    return roundie_network_off();
+#else
+    return true;
+#endif
+}
+
 void roundie_ota_poll(int64_t now_us)
 {
     roundie_ota_tick(now_us);
+#if CONFIG_ROUNDIE_NETWORK
+    update_network_block(now_us);
+#endif
     roundie_ota_status_t status;
     roundie_ota_status(&status);
     if (status.initialized && !status.boot_checked) {
@@ -174,7 +210,9 @@ void roundie_ota_command(char *line, bool discard)
         if (command.operation != ROUNDIE_OTA_STATUS) {
             busy_reason = roundie_app_runtime_busy_reason();
         }
-        if (busy_reason == NULL && command.operation == ROUNDIE_OTA_BEGIN) {
+        /* The radio is confirmed off before anything of the update starts. */
+        bool radio_off = busy_reason != NULL || command.operation != ROUNDIE_OTA_BEGIN || update_network_off();
+        if (busy_reason == NULL && radio_off && command.operation == ROUNDIE_OTA_BEGIN) {
             claim = roundie_storage_claim_ota_try(roundie_app_runtime_busy);
             if (claim == ROUNDIE_STORAGE_CLAIM_RUNTIME_BUSY) {
                 /* Work started between the two checks. */
@@ -187,6 +225,10 @@ void roundie_ota_command(char *line, bool discard)
         if (busy_reason != NULL) {
             error = ESP_ERR_INVALID_STATE;
             refusal = busy_reason;
+        } else if (!radio_off) {
+            /* Never waited for here: the worker does not block on the radio. */
+            error = ROUNDIE_IO_BUSY_CODE;
+            refusal = "network";
         } else if (claim == ROUNDIE_STORAGE_CLAIM_IO_STEP) {
             /* io_worker is between check and claim of a package job: it ends
              * within one step, so the host may retry (docs/storage-io.md point 1). */

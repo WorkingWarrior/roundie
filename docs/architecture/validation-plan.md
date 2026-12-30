@@ -146,5 +146,8 @@ SSID (ARCH-05), an interface setup that can be repeated (ARCH-08), the N0 mbedTL
 a fake driver.
 
 Open: radio smoke on a board (needs the owner's hotspot), memory floor with TLS and REP4, ARCH-06 leases and
-deadlines (no caller until `http`), OTA admission (stage 6: the update block still does not wait). Stage 5
-does not enter `eabi` before stage 6.
+deadlines (no caller until `http`). Stages 5 and 6 enter `eabi` together.
+
+Stage 6: `OTA BEGIN` blocks the network and is refused (503, `network`) until the driver is removed; the block
+lasts while an image is received, verified or ready (ARCH-04). The self-test threshold (16 KiB free) stays: a
+liveness check, not the floor. Not verified on a board; no host harness runs `ota_diagnostics.c`.

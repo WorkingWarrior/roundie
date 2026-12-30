@@ -2370,18 +2370,16 @@ void app_main(void)
         }
         static roundie_ota_status_t update;
         roundie_ota_snapshot(&update);
-        const bool updating = update.phase == ROUNDIE_OTA_RECEIVING || update.phase == ROUNDIE_OTA_VERIFYING ||
-            /* A failed activation ends the update: show the menu again. */
-            (update.phase == ROUNDIE_OTA_ACTIVATION_PENDING && update.last_error == ESP_OK);
-        roundie_update_screen(state.display, !recovery_screen && updating);
-#if CONFIG_ROUNDIE_NETWORK
-        roundie_network_block(ROUNDIE_NETWORK_BLOCK_UPDATE, updating);
-#endif
+        roundie_update_screen(state.display, !recovery_screen &&
+            (update.phase == ROUNDIE_OTA_RECEIVING || update.phase == ROUNDIE_OTA_VERIFYING ||
+             /* A failed activation ends the update: show the menu again. */
+             (update.phase == ROUNDIE_OTA_ACTIVATION_PENDING && update.last_error == ESP_OK)));
         int64_t handler_at = esp_timer_get_time();
         uint32_t next_timer_ms = lv_timer_handler();
         uint32_t handler_us = (uint32_t)(esp_timer_get_time() - handler_at);
         roundie_heap_audit_gui_poll();
         if (!health_sent && esp_timer_get_time() >= self_test_at_us) {
+            /* A liveness check of this boot, not the 64 KiB floor. */
             bool memory_ok = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) >= 16384 &&
                 heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) >= 8192 &&
                 heap_caps_get_free_size(MALLOC_CAP_SPIRAM) >= 131072;

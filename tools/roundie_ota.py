@@ -23,6 +23,7 @@ HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 REFUSALS = {
     "none": "",
     "io": "io_worker is starting a step; retried automatically",
+    "network": "Wi-Fi is still stopping; retried automatically",
     "app": "an application ELF is loaded: stop and unload it first (`roundie_elf.py stop --instance N`, "
            "then `roundie_elf.py unload --instance N`)",
     "transfer": "an RE1/RP1/RF1 upload is open: finish it or abort it (`roundie_elf.py abort --session S` "
@@ -76,14 +77,14 @@ def parse_reply(line, request_id):
             raise ValueError("address")
         if status["refusal"] not in REFUSALS:
             raise ValueError("refusal")
-        if (int(code) == BUSY_CODE) != (status["refusal"] == "io"):
+        if (int(code) == BUSY_CODE) != (status["refusal"] in ("io", "network")):
             raise ValueError("busy code/refusal")
         if type(status["last_error"]) is not int or not isinstance(status["version"], str) or len(status["version"]) > 32:
             raise ValueError("descriptor/result")
     except (ValueError, TypeError, KeyError) as error:
         raise TransportError(f"malformed OTA response: {error}") from error
     if int(code) == BUSY_CODE:
-        raise DeviceBusy(f"OTA busy ({BUSY_CODE}): {REFUSALS['io']}")
+        raise DeviceBusy(f"OTA busy ({BUSY_CODE}): {REFUSALS[status['refusal']]}")
     if int(code) == PRECONDITION_CODE and status["refusal"] != "none":
         raise DeviceError(f"OTA refused ({int(code)}, precondition, not retried): {REFUSALS[status['refusal']]}")
     if int(code) != 0:
@@ -99,7 +100,8 @@ def request(port, command, timeout=8.0):
         reply = read_serial_reply(port, f"!RO1 {request_id} ".encode("ascii"), deadline, 1024)
         return parse_reply(reply, request_id)
     # BUSY (503) means the request was not executed, so sending it again is safe.
-    return retry_busy(send)
+    # A radio that is stopping may take longer than a Flash step.
+    return retry_busy(send, attempts=15)
 
 
 def inspect_image(stream):

@@ -134,7 +134,7 @@ These refine the design above and are implemented in P1 steps 2–4.
 
   | Code | Meaning | Host |
   |---|---|---|
-  | 503 (`ROUNDIE_IO_BUSY_CODE`) | transient, the request was not executed: the io_worker queue is full (RP1/RE1/RF1, payload `{"format":1,"error":"busy"}`), or OTA BEGIN met an io_worker step (RO1 `refusal` "io") | `DeviceBusy`; `request()` sends it again, at most 3 attempts, 200 ms apart (Python tools and Manager) |
+  | 503 (`ROUNDIE_IO_BUSY_CODE`) | transient, the request was not executed: the io_worker queue is full (RP1/RE1/RF1, payload `{"format":1,"error":"busy"}`), or OTA BEGIN met an io_worker step (RO1 `refusal` "io") or a radio that is not yet off (`refusal` "network"; `roundie_ota.py` sends it again for 3 s) | `DeviceBusy`; `request()` sends it again, at most 3 attempts, 200 ms apart (Python tools and Manager) |
   | 259 (`ESP_ERR_INVALID_STATE`) | a precondition does not hold; RO1 names it in `refusal`: "app" (an ELF is loaded or reserved), "transfer", "package", "safe-mode", "not-ready" | `DeviceError` with an instruction; never retried |
 
   The BUSY payload under any code other than 503 is a malformed reply. Each RO1 reply carries `"refusal"` ("none" when nothing was refused). `roundie_ota.py` still accepts replies without it, so OTA from older images works.
