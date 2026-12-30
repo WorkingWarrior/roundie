@@ -390,7 +390,8 @@ DMA-capable memory and the largest block: the largest internal block fell to
 | Step 1 `rep`, idle at 60 s | 118,896 | M, [memory-series.md](memory-series.md) |
 | Variant 2, scan only, full REP4 | 56,976 | M |
 | Step 1 + Wi-Fi scan / with REP4 (N1) | 60,552 / lowest free 89,007 | M |
-| Step 2 + Wi-Fi scan + full REP4 | about 105 K | E |
+| Step 2 `rep`, idle at 60 s / after REP4 | 171,532 / 171,248 (free 204,891) | M |
+| Step 2 + Wi-Fi scan + full REP4 | 102,660 (lowest free 137,991) | M |
 | Step 2 + Wi-Fi + HTTPS + full REP4 | about 96..100 K | E |
 | Alarm or sound during HTTPS, OTA with network, USB storage with Wi-Fi | unknown | not measured |
 
@@ -439,6 +440,12 @@ Step 2 as built: the 48 KiB LVGL pool is allocated in PSRAM with XIP
 receive, verify and activation the screen shows one static view and nothing is
 redrawn (`main/update_screen.c`). The GUI benchmark cannot complete frames
 while that view is shown.
+
+**Step 2 measured (2026-12-30, [memory-series.md](memory-series.md)):** REP4
+64/64, OTA to VALID and an interrupted upload passed, GUI benchmark outside OTA
+within the 1.10 limit. The look of the update view is **PENDING** (needs eyes).
+HTTPS is not measured; with 5.6..10 K for TLS the estimate stays about
+93..97 K.
 
 **After step 2, not in parallel:** before any network call `boot_min` is
 33,215 B under `free`, from allocations made and freed during start-up (seen
