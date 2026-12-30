@@ -320,23 +320,31 @@ static bool microphone_write(void)
 
 /* A change that could not be stored is shown, not only logged: after a restart
  * the old value would return. */
-static void settings_persist(int64_t now_us)
+static bool settings_persist(int64_t now_us)
 {
-    bool alarms = roundie_setting_persist(&deadline_setting, now_us) == ROUNDIE_SETTING_FAILED;
-    bool microphone = roundie_setting_persist(&microphone_setting, now_us) == ROUNDIE_SETTING_FAILED;
+    roundie_setting_result_t alarms = roundie_setting_persist(&deadline_setting, now_us);
+    roundie_setting_result_t microphone = roundie_setting_persist(&microphone_setting, now_us);
+    bool stored = alarms == ROUNDIE_SETTING_STORED && microphone == ROUNDIE_SETTING_STORED;
 #if CONFIG_ROUNDIE_POWER
-    if (alarms || microphone) {
+    /* Before a restart every change still missing is shown again. */
+    if (alarms == ROUNDIE_SETTING_FAILED || microphone == ROUNDIE_SETTING_FAILED ||
+        (!stored && now_us == INT64_MAX)) {
         roundie_power_battery_alert(ROUNDIE_POWER_ALERT_SETTING_NOT_SAVED);
     }
-#else
-    (void)alarms;
-    (void)microphone;
 #endif
+    return stored;
 }
 
-static void settings_flush(void)
+static bool settings_flush(void)
 {
-    settings_persist(INT64_MAX);
+    bool stored = settings_persist(INT64_MAX);
+    if (roundie_watchface_save_pending()) {
+#if CONFIG_ROUNDIE_POWER
+        roundie_power_battery_alert(ROUNDIE_POWER_ALERT_SETTING_NOT_SAVED);
+#endif
+        stored = false;
+    }
+    return stored;
 }
 
 /* At boot, before any application or diagnostic can record. */
@@ -1072,7 +1080,7 @@ static void sensor_worker(void *argument)
 #if CONFIG_ROUNDIE_APP_RUNTIME
         /* On the change's wake, not at the next sample: a restart may follow. */
         if (!roundie_recovery_active()) {
-            settings_persist(esp_timer_get_time());
+            (void)settings_persist(esp_timer_get_time());
         }
 #endif
         if (esp_timer_get_time() < next_sample_us) {
@@ -2319,7 +2327,8 @@ void app_main(void)
         roundie_ota_snapshot(&update);
         roundie_update_screen(state.display, !recovery_screen &&
             (update.phase == ROUNDIE_OTA_RECEIVING || update.phase == ROUNDIE_OTA_VERIFYING ||
-             update.phase == ROUNDIE_OTA_ACTIVATION_PENDING));
+             /* A failed activation ends the update: show the menu again. */
+             (update.phase == ROUNDIE_OTA_ACTIVATION_PENDING && update.last_error == ESP_OK)));
         int64_t handler_at = esp_timer_get_time();
         uint32_t next_timer_ms = lv_timer_handler();
         uint32_t handler_us = (uint32_t)(esp_timer_get_time() - handler_at);

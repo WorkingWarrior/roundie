@@ -117,6 +117,8 @@ esp_err_t roundie_watchface_install_file(const char *path);
 esp_err_t roundie_watchface_select(const char *id);
 /* Removes an installed face; removing the active one shows the fallback. */
 esp_err_t roundie_watchface_remove(const char *id);
+/* Any task: a face choice or setting is not stored yet. */
+bool roundie_watchface_save_pending(void);
 void roundie_watchface_status(roundie_watchface_status_t *out);
 
 /* --- GUI task ------------------------------------------------------------ */

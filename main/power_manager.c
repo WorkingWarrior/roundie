@@ -122,6 +122,19 @@ static void restart(bool safe)
         report("Zajęty: trwa aktualizacja");
         return;
     }
+    /* A Safe Mode latch would make the newly activated image unconfirmable and
+     * roll it back (ota_diagnostics.c refuses ACTIVATE for the same reason). */
+    if (safe && !ota_idle()) {
+        report("Zajęty: trwa aktualizacja");
+        return;
+    }
+    /* A change that cannot be stored refuses once; asking again restarts. */
+    static bool restart_unsaved;
+    if (!roundie_restart_flush() && !restart_unsaved) {
+        restart_unsaved = true;
+        report("Ponów, aby zrestartować bez zapisu");
+        return;
+    }
     if (safe) {
         /* Same persistent request as RS1 REQUEST on an idle runtime. */
         roundie_boot_enter_safe(ROUNDIE_SAFE_REQUEST);

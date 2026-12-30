@@ -32,17 +32,21 @@ int main(void)
     assert(roundie_setting_persist(&setting, 101) == ROUNDIE_SETTING_PENDING && writes == 2);
     assert(roundie_setting_persist(&setting, 100 + ROUNDIE_SETTING_RETRY_US) == ROUNDIE_SETTING_PENDING);
     assert(writes == 3);
+    /* A new change is written at once and its failure reported again. */
+    roundie_setting_changed(&setting);
+    assert(roundie_setting_persist(&setting, 101 + ROUNDIE_SETTING_RETRY_US) == ROUNDIE_SETTING_FAILED);
+    assert(writes == 4);
     /* A restart does not wait for the retry time. */
     write_ok = true;
-    assert(roundie_setting_persist(&setting, INT64_MAX) == ROUNDIE_SETTING_STORED && writes == 4);
+    assert(roundie_setting_persist(&setting, INT64_MAX) == ROUNDIE_SETTING_STORED && writes == 5);
     assert(!setting.failed);
 
     /* A change made while writing is written next. */
     roundie_setting_changed(&setting);
     changed_during_write = &setting;
-    assert(roundie_setting_persist(&setting, 0) == ROUNDIE_SETTING_STORED && writes == 5);
     assert(roundie_setting_persist(&setting, 0) == ROUNDIE_SETTING_STORED && writes == 6);
-    assert(roundie_setting_persist(&setting, 0) == ROUNDIE_SETTING_STORED && writes == 6);
+    assert(roundie_setting_persist(&setting, 0) == ROUNDIE_SETTING_STORED && writes == 7);
+    assert(roundie_setting_persist(&setting, 0) == ROUNDIE_SETTING_STORED && writes == 7);
     puts("setting persist: OK");
     return 0;
 }

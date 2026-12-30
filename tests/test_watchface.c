@@ -582,6 +582,7 @@ static void test_store(int count, char **cases, const char *directory)
     roundie_face_mailbox_persist("org.roundie.face.analog");
     roundie_watchface_poll(test_clock());
     CHECK(not_saved == 1 && strcmp(store_status().error, "preference-write") == 0);
+    CHECK(roundie_watchface_save_pending());
     CHECK(strcmp(store_status().preferred, "org.roundie.face.minimal") == 0);
     clock_skew += 6000000;
     roundie_watchface_poll(test_clock());
@@ -592,6 +593,7 @@ static void test_store(int count, char **cases, const char *directory)
     clock_skew += 6000000;
     roundie_watchface_poll(test_clock());
     CHECK(strcmp(store_status().preferred, "org.roundie.face.analog") == 0 && not_saved == 1);
+    CHECK(!roundie_watchface_save_pending());
     roundie_face_mailbox_persist("org.roundie.face.minimal");
     roundie_watchface_poll(test_clock());
     CHECK(strcmp(store_status().preferred, "org.roundie.face.minimal") == 0);

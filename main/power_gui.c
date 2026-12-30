@@ -305,6 +305,7 @@ bool roundie_power_gui_touch(int64_t now_us, bool pressed)
 static void unbind_for_recovery(void)
 {
     close_menu();
+    show_alert(0); /* Safe Mode takes no touch: it could not be dismissed */
     if (policy.state != ROUNDIE_POWER_ACTIVE) {
         apply_screen(true);
     }

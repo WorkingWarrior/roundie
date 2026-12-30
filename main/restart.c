@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include "esp_flash.h"
 #include "esp_flash_chips/esp_flash_types.h"
+#include "esp_flash_chips/spi_flash_chip_driver.h"
 #include "esp_log.h"
 #include "esp_system.h"
 #include "freertos/FreeRTOS.h"
@@ -11,10 +12,11 @@
 #include "sdkconfig.h"
 
 static const char TAG[] = "restart";
-static void (*flush_settings)(void);
+static bool (*flush_settings)(void);
 static TaskHandle_t flush_task;
 
 #if CONFIG_SPIRAM_XIP_FROM_PSRAM
+#define FLASH_IDLE_TIMEOUT_US 3000000
 /* With XIP from PSRAM a flash operation leaves the other tasks and core
  * running, so esp_restart() could reset the chip inside an erase of another
  * task; the flash stays busy across the reset. Takes the driver's lock, which
@@ -27,6 +29,11 @@ static void hold_flash(void)
     esp_flash_t *chip = esp_flash_default_chip;
     if (chip != NULL && chip->os_func != NULL && chip->os_func->start != NULL) {
         (void)chip->os_func->start(chip->os_func_data, 0);
+        /* An operation that hit its driver timeout released the lock with the
+         * chip possibly still busy: ask the chip. */
+        if (chip->chip_drv != NULL && chip->chip_drv->wait_idle != NULL) {
+            (void)chip->chip_drv->wait_idle(chip, FLASH_IDLE_TIMEOUT_US);
+        }
     }
 }
 #endif
@@ -41,18 +48,26 @@ void roundie_restart_init(void)
 #endif
 }
 
-void roundie_restart_set_flush(void (*flush)(void))
+void roundie_restart_set_flush(bool (*flush)(void))
 {
     flush_task = xTaskGetCurrentTaskHandle();
     flush_settings = flush;
 }
 
-void roundie_restart_planned(void)
+bool roundie_restart_flush(void)
 {
     /* Settings belong to their writer task; other tasks restart from states
      * that change none (USB storage mode, boot). */
     if (flush_settings != NULL && xTaskGetCurrentTaskHandle() == flush_task) {
-        flush_settings();
+        return flush_settings();
+    }
+    return true;
+}
+
+void roundie_restart_planned(void)
+{
+    if (!roundie_restart_flush()) {
+        ESP_LOGE(TAG, "Restarting with a setting that was not stored");
     }
 #if CONFIG_ROUNDIE_APP_RUNTIME
     /* A chunk boundary; LittleFS keeps a torn write safe if the wait ends. */

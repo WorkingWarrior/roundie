@@ -808,7 +808,7 @@ void roundie_watchface_poll(int64_t now_us)
     }
     roundie_lock(&lock);
     if (report.due && report.purpose == ROUNDIE_FACE_PURPOSE_SELECT && report.success &&
-        report.serial == select_serial && !persist_request.due) {
+        report.serial == select_serial && (!persist_request.due || save_failed)) {
         persist_request.due = true;
         memcpy(persist_request.id, select_id, sizeof(persist_request.id));
         save_retry_at_us = 0;
@@ -827,6 +827,14 @@ void roundie_watchface_poll(int64_t now_us)
             post(NULL, ROUNDIE_FACE_PURPOSE_PREVIEW); /* the gallery shows the refusal on the fallback */
         }
     }
+}
+
+bool roundie_watchface_save_pending(void)
+{
+    roundie_lock(&lock);
+    bool pending = persist_request.due || settings_request.due;
+    roundie_unlock(&lock);
+    return pending;
 }
 
 void roundie_watchface_status(roundie_watchface_status_t *out)

@@ -82,7 +82,9 @@ bool roundie_app_runtime_blocks_restart(void)
     }
     roundie_elf_status_t elf;
     roundie_elf_status(&elf);
-    return elf.state != ROUNDIE_ELF_UNLOAD_BLOCKED || staging_busy() || roundie_packages_busy();
+    /* Accepted storage writes still run to their end. */
+    return elf.state != ROUNDIE_ELF_UNLOAD_BLOCKED || staging_busy() || roundie_packages_busy() ||
+           roundie_elf_storage4_pending() != 0;
 }
 
 const char *roundie_app_runtime_busy_reason(void)

@@ -50,7 +50,10 @@ The driver's operation timeouts bound the wait. Panics and watchdog resets do
 not run shutdown handlers.
 
 A planned restart goes through `roundie_restart_planned()`: it stores pending
-settings and parks the storage writer at a chunk boundary first. A fault
+settings and parks the storage writer at a chunk boundary first. When a setting
+cannot be stored, the power menu refuses once and restarts on the second
+request; Safe Mode is refused while an OTA session or activation is pending. A
+pending learned gauge capacity is not flushed (the gauge keeps it). A fault
 restart (display transfer, GUI watchdog) calls `esp_restart()` directly.
 
 ## Commands
