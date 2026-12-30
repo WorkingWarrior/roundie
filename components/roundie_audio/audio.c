@@ -29,6 +29,7 @@ typedef struct {
     uint8_t volume_percent;
     bool melody;
     bool wake; /* only wakes the task: a stream was opened */
+    int64_t requested_us;
 } tone_request_t;
 
 typedef struct {
@@ -134,6 +135,9 @@ static bool codec_open(esp_codec_dev_sample_info_t *format, const char *what)
 }
 
 /* One note through the open codec. False after a write failure. */
+/* Audio task only: the pending sound's request time, 0 once reported. */
+static int64_t sound_requested_us;
+
 static bool play_note(uint32_t frequency_hz, uint32_t duration_ms, uint32_t sample_rate, int16_t *chunk)
 {
     roundie_tone_t tone;
@@ -149,6 +153,11 @@ static bool play_note(uint32_t frequency_hz, uint32_t duration_ms, uint32_t samp
             count_error();
             return false;
         }
+        /* Request to the first samples handed to I2S (E4c: 250 ms). */
+        if (sound_requested_us != 0) {
+            ESP_LOGI(TAG, "sound start %lld us", (long long)(esp_timer_get_time() - sound_requested_us));
+            sound_requested_us = 0;
+        }
     }
     return true;
 }
@@ -160,6 +169,7 @@ static void play(const tone_request_t *request)
     status.playing = true;
     status.last_volume = volume;
     portEXIT_CRITICAL(&status_lock);
+    sound_requested_us = request->requested_us;
 
     /* While a capture session records, the sound plays at its rate: the
      * clocks are shared (section 12.7). */
@@ -433,8 +443,11 @@ static bool preempt_session_locked(void)
     return true;
 }
 
-static esp_err_t request_sound(const tone_request_t *request)
+static esp_err_t request_sound(const tone_request_t *sound)
 {
+    tone_request_t stamped = *sound;
+    stamped.requested_us = esp_timer_get_time();
+    const tone_request_t *request = &stamped;
     bool expected = false;
     if (atomic_compare_exchange_strong(&busy, &expected, true)) {
         atomic_store(&stop_requested, false);
@@ -493,7 +506,7 @@ esp_err_t roundie_audio_play_tone(uint32_t frequency_hz, uint32_t duration_ms, u
         duration_ms > TONE_MAX_MS || volume_percent > 100U) {
         return ESP_ERR_INVALID_ARG;
     }
-    const tone_request_t request = {frequency_hz, duration_ms, volume_percent, false, false};
+    const tone_request_t request = {frequency_hz, duration_ms, volume_percent, false, false, 0};
     return request_sound(&request);
 }
 
@@ -505,7 +518,7 @@ esp_err_t roundie_audio_play_melody(uint8_t volume_percent)
     if (volume_percent > 100U) {
         return ESP_ERR_INVALID_ARG;
     }
-    const tone_request_t request = {0, 0, volume_percent, true, false};
+    const tone_request_t request = {0, 0, volume_percent, true, false, 0};
     return request_sound(&request);
 }
 
