@@ -3,6 +3,7 @@
 Audit date: 2026-12-30. Code: `eabi` `52394dd`. Network service: `claude/network-n1` `d2c4f73`, **not merged**.
 ESP-IDF v6.1 `fff9895c`. Labels: VERIFIED, DECISION, INFERENCE, HYPOTHESIS, PENDING.
 Nothing in this audit was run on a board; board figures are quoted from existing project documents.
+Static sizes come from a cloud build ([evidence/build-sizes.md](evidence/build-sizes.md)).
 
 ## 1. Baseline to return to (VERIFIED: asgard inventory of 2026-12-30, git)
 
@@ -59,3 +60,26 @@ Tasks, stacks, queues, locks, ISRs, timers, dependencies, boot order: [evidence/
 | `storage-io.md`, `m9-stabilization.md` | stale task priorities and executor stack size | VERIFIED |
 | `internal-heap-audit.md` §5, §9.1, §9.4 | tables predate step 2; "static view not built yet" although it is | VERIFIED |
 | `roadmap.md` | 72 h soak text predates the 2026-12-29 waiver in places | INFERENCE |
+
+## 4. What was read
+
+282 non-font source files, 55,511 lines: 119 read in full (about two thirds of the lines), 8 in part,
+the rest not read or only searched: mostly headers, the desktop simulator (`platform/linux`), board lab
+probes and LCD tables. The list is in [evidence/coverage.md](evidence/coverage.md). Managed components
+(LVGL, esp_codec_dev, TinyUSB, LittleFS, elf_loader) were not audited. Absence of a finding in unread
+code means nothing.
+
+## 5. Owner's checklist, point by point
+
+| Item | Status | What is still PENDING and why |
+|---|---|---|
+| A0.1 inventory | done | stack high-water marks only from older docs (needs board); some driver ISR IRAM flags need the built config |
+| A0.2 memory model | partial | sizes and owners inside IDF and third-party code not inspected; per-resource caps/static/reuse not filled for every row; no heap trace |
+| A0.3 budget scenarios | partial | only quoted measurements; many scenarios never measured (resource-model §2) |
+| A0.4 lifecycle | done by reading | no STOP/SUSPEND/RESUME/UNLOAD behaviour observed on a device (evidence/lifecycle-concurrency §6.2) |
+| A0.5 transitions | done by reading | timings are bounds from constants |
+| A0.6 concurrency | done by reading | no stress or race run; priority inversion (F11) is a mechanism, not an observation |
+| A0.7 ABI | done | `device-services.md` §12.4-15 mostly unread |
+| A0.8 tests | done | 330 of 349 host tests passed in the cloud; 13 need the Xtensa toolchain or IDF paths as run, so ELF teardown tests did not run; no board suite |
+| ARCH-01..08 | done | device effect of 01-03 PENDING (N1 never run against a real network) |
+| ARCH-09 | reviewed, not solved | all stability issues remain open |

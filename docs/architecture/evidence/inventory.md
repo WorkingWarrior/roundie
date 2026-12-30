@@ -103,7 +103,7 @@ Stacks are internal RAM unless stated (I: plain xTaskCreate*). "No affinity" = u
 | IDLE0/IDLE1 | 1536; HWM 788/792 (m9:27) | V doc |
 | esp_timer | prio ESP_TASK_PRIO_MAX-3 (esp_task.h:46), CPU0 default. RS1 HEALTH reported -1 (not found), m9:33 | V; why not found = P |
 | FreeRTOS timer service | no project use of software timers found (grep) | I |
-| TinyUSB | only in USB storage mode (storage_usb.c:266-267, default config). Prio/stack/core: P (component source absent) | P |
+| TinyUSB | USB storage mode only (storage_usb.c:266-267, `TINYUSB_DEFAULT_CONFIG`). Stack 4096, prio 5, **core 1** (the executor/motion core; prio above both). Source: esp_tinyusb 3.0.0 (version pinned in idf_component.yml) downloaded from the component registry, include/tinyusb_default_config.h:72-85,160-165, tinyusb_task.c:142. `msc_async_io` task exists only with CONFIG_TINYUSB_MSC_ASYNC_IO (default n, not set in sdkconfig*defaults) | V (effective sdkconfig: I, none generated) |
 | Wi-Fi, tiT (lwIP), sys_evt (N1) | created by IDF when N1 prepares/starts | I(N1) |
 
 ### 3.3 Diagnostic-only tasks
@@ -175,7 +175,13 @@ No event groups, ring buffers, stream buffers or software timers in project code
 | CPU1 tick hook | monitor_tick | yes | V executor_stack.c:260,385 |
 | panic | __wrap_esp_panic_handler | yes | V crash_target.c:85; CONFIG_ESP_PANIC_HANDLER_IRAM=y |
 | guard unmap (not an ISR) | unmap_guard: caches frozen, interrupts off | yes | V executor_stack.c:77 |
-| I2C, I2S, GDMA, USB-SJ, esp_timer, Wi-Fi | IDF driver-owned | per IDF Kconfig | P: not audited |
+| CST9217 touch GPIO, BOOT GPIO (1.75C) | touch_interrupt, boot_interrupt -> input_wake | no; flags 0 | V boards/waveshare_s3_touch_amoled_1_75c/board.c:182-225,260 |
+| touch/BOOT hook chain (DEV_ELF) | gui_wake_from_isr -> roundie_input_latency_isr (portMUX) | no (flash code, consistent with non-IRAM service) | V main.c:340-343; input_latency.c (roundie_input_latency_isr) |
+| SPI master (LCD bus) interrupt | IDF spi_intr | interrupt **not** IRAM-flagged: boards leave bus intr_flags 0 (handler code is in IRAM, CONFIG_SPI_MASTER_ISR_IN_IRAM default y) | V 1.75C board.c:309-321, spi_master.c:282; 1.85B I (grep) |
+| I2C, I2S | IDF drivers | not IRAM: CONFIG_I2C_ISR_IRAM_SAFE / I2S_ISR_IRAM_SAFE default n, not set in project defaults | I (Kconfig default; no generated sdkconfig) |
+| USB Serial/JTAG | IDF driver | no: esp_intr_alloc flags 0 | V esp_driver_usb_serial_jtag/src/usb_serial_jtag.c:225 |
+| esp_timer (systimer) | timer_alarm_isr | yes: CONFIG_ESP_TIMER_IN_IRAM default y adds ESP_INTR_FLAG_IRAM | V esp_timer_impl_systimer.c:192-204; effective value I |
+| GDMA (async_memcpy channel flags), USB OTG DCD (TinyUSB stack), Wi-Fi | driver/binary | not checked (GDMA handler code IRAM by default, alloc flags unchecked; espressif/tinyusb source not fetched) | P |
 
 `CONFIG_SPIRAM_XIP_FROM_PSRAM=y` in rep (sdkconfig.rep.defaults) keeps cache usable during flash writes, so the non-IRAM callbacks are not a flash-write hazard there (I). LVGL hot paths optionally `noflash` (main/lvgl_iram.lf); cold BSS to PSRAM (main/psram_cold.lf, V).
 
@@ -281,4 +287,27 @@ Deinit: there is effectively none. V: tasks system_worker, io_worker, audio, mot
 4. (V) GUI loop calls into N1 `roundie_network_block` every pass, taking the network mutex (main.c N1 diff); the holder never blocks on the radio, so bounded (I). NVS load and Wi-Fi driver init run on the boot path (N1).
 5. (V, N1) `change()` runs `prepare()` (netif + esp_wifi_init/deinit) inside system_worker via RN1 ADD; time not measured (P).
 6. (P) Stack HWM missing for io_worker, audio_in, network; motion only as "used" figure; all recorded HWMs predate N1.
-7. (P) TinyUSB task parameters; driver ISR IRAM settings; esp_timer task "not found" in RS1 HEALTH.
+7. (P) GDMA/DCD/Wi-Fi interrupt flags; esp_timer task "not found" in RS1 HEALTH.
+8. (V/I) TinyUSB task (prio 5, core 1) outranks executor (2) and motion (4) in storage mode; whether either can run in that mode was not traced (P).
+9. (V) Desktop simulator drift: platform/linux/power_worker.c:78-87 says the desktop never runs an application and admits light sleep without an app-state condition, but platform/linux/app_runtime.c runs apps with `--native-apps`.
+10. (V, host only) platform/linux/audio.c:128 reads `stream.closing`/`stream.client` without stream_mutex while other threads write `closing` under it (C data race).
+
+## 11. Linux desktop simulator (platform/linux, components/roundie_elf/linux). Added in follow-up; all V
+
+| Thread / handler | Creator | Does | Board counterpart |
+|---|---|---|---|
+| main = GUI (+ script, lab) | desktop.c main/run_core | LVGL, SDL, Vulkan, input, power GUI half | GUI task |
+| system_worker | desktop.c:1832 | apps poll (packages seams, watchface, storage4, draw4, app log), packages, launcher, power worker, clock/battery, face/time mailboxes | system_worker **and** io_worker (no io_worker here) |
+| executor (detached, never ends) | elf/linux/executor.c:186 on first launch | one-slot request + manager steps; 64 KiB signal stack | rep_executor |
+| audio (detached) | platform/linux/audio.c:294 | SDL playback, 5 ms poll | audio task |
+| fault_handler (SIGSEGV/BUS/ILL/FPE) | platform/linux/app_runtime.c:148 | names the app, restores previous action | panic handler + crash record |
+
+| Lock | Protects |
+|---|---|
+| elf/linux/executor.c:25 mutex+cond | pending request, kick |
+| audio.c:53 stream_mutex; :58 status_lock | stream/ring; status (order stream_mutex -> status_lock in stream_release) |
+| clock.c:29 lock; :46 zone_lock | emulated RTC/wall state; zone |
+| vhw.c:39 lock (+2 atomics for signal context) | virtual hardware model |
+| desktop.c:474,515,583 | face mailbox, time mailbox, battery sample |
+
+No motion task, BootGuard, OTA or capture. Reimplemented rather than shared (scattered responsibility): touch retry and quick settings (desktop.c:359-401,633-672), battery sample (:599-631), RT1 dispatch (:528-575), power worker (power_worker.c), app runtime flow (app_runtime.c), audio service (audio.c; stream policy shared). Virtual time: platform.c follower/gate atomics couple GUI, worker and script.

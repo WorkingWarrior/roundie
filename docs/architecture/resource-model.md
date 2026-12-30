@@ -31,6 +31,9 @@ Not measured: N1 itself, a real hotspot, TLS with recording or alarm, OTA, USB s
 radio, 1.75C, `legacy` profile. 1.75C display buffers are about 29 KiB larger (INFERENCE from
 `main.c`), which would leave about 1.6 KB of margin in the worst measured case.
 
+Static cost of the network code alone, radio never started: +17,608 B internal (VERIFIED, cloud build,
+[evidence/build-sizes.md](evidence/build-sizes.md)). It is inside every N1 scenario and is not in the eabi idle figure.
+
 ## 3. Coexistence (proposal; product decisions marked *)
 
 | Combination | Rule |

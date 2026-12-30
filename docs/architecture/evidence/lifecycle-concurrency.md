@@ -1,7 +1,8 @@
 # Roundie: lifecycle, system transitions and concurrency audit
 
 Tree: `/home/user/roundie`, branch eabi, HEAD 52394dd (unchanged). IDF fff9895c. Network plug-in points: `/home/user/roundie-n1` d2c4f73.
-Method: source reading, plus one host reproduction (F10, production `launcher.c` with stubs, built in a scratch directory, since removed). No firmware build, no
+Method: source reading, plus one host reproduction (F10, production `launcher.c` with stubs, built in a scratch directory, since removed), and one of F24
+(production `power.c`). Follow-up of the same audit: section 6 (F24-F32, file coverage, checklist). No firmware build, no
 project test suite, no device run.
 
 Labels: **VERIFIED** = follows from the source read (not a device observation unless stated); **INFERENCE** = reasoning over source with an
@@ -45,6 +46,15 @@ Paths are relative to the tree. `pm` = `main/power_manager.c`, `pg` = `main/powe
 | F21 | - | - | PENDING | LVGL panic after about 66 h: unexplained |
 | F22 | P2 | structural | VERIFIED | N1: sleep continues when the radio did not stop; the OTA block is applied by the GUI loop |
 | F23 | P2 | ordinary | VERIFIED | Deadline timer can be programmed from an older computation (self-heals in about 2 s) |
+| F24 | P2 | ordinary | VERIFIED, reproduced on host | First BOOT press after a touch wake is ignored |
+| F25 | P2 | structural | VERIFIED (path), HYPOTHESIS (trigger) | UI view not retired after a GUI stall: no later retry, launcher waits for ever |
+| F26 | P2 | ordinary | VERIFIED | Refused `roundie_ui_destroy()` ignored: app that hit a UI error cannot reopen a view |
+| F27 | P2 | ordinary | VERIFIED | Learned battery capacity lost on one I2C or NVS error |
+| F28 | P2 | structural | VERIFIED (path), PENDING (hit) | Runtime Safe Mode during a frame copy leaks the frame's hold: instance quarantined |
+| F29 | P2 | ordinary | VERIFIED | Unacknowledged alarm panel covers the runtime Safe Mode screen and cannot be dismissed |
+| F30 | P2 | ordinary | VERIFIED | Watch face gallery shows a late preview for another entry |
+| F31 | P2 | ordinary | VERIFIED | Watch face choice or settings lost: one-slot mailbox, request cleared before the write |
+| F32 | P2 | ordinary | VERIFIED | One error in speaker start leaves audio off until reboot; partial init not undone |
 
 ### F3 P1 ordinary: settings lost on a restart
 `microphone_switch()` (main/main.c:289-300) and `deadline_changed()` (:213) set a dirty flag and wake system_worker. The writers
@@ -339,8 +349,147 @@ Order of work: (1) F3, F1, F2, F8, F10, each a few lines; (2) `system_restart()`
 
 ## 5. Limits
 - `managed_components` is absent: statements about LVGL and esp_codec_dev internals rest on project documents.
-- Not read, or only skimmed: ui4.c, input4.c, power4.c, roundie_power/{lifecycle,inhibit}.c, boot_guard, launcher/render.c, gauge learning,
-  most of the 1.75C board file. Absence of findings there means nothing.
+- File coverage, including what was not read: section 6.3. Absence of findings in unread files means nothing.
 - Timing figures (1.2 s, 250 ms, 5 s) are bounds from constants, not measurements.
 - Suggested device checks: wake by one short tap with a valid RTC, time to first frame (F1); microphone off then Restart within 2 s (F3); a held
   storage/draw hold, then menu Restart (F4); RE1 RUN sent right after an unload (F10).
+
+## 6. Follow-up
+
+Labels as above. All of it is source reading, except the host run named in F24. Nothing here was observed on a device.
+
+### 6.1 New findings
+
+#### F24 P2 ordinary: first BOOT press after a touch wake is ignored (reproduced on host)
+`roundie_power_woke()` (components/roundie_power/power.c:145-162) sets `button_armed = !user_wake`. Every user wake is treated as "maybe BOOT".
+1. Sleep; wake by **touch**; BOOT was never low. `button_armed = false`, `button_low = false`.
+2. User presses BOOT. `button_pressed()` (:44-63) debounces it and returns `button_armed`, which is false. Nothing happens.
+3. Only the release arms the button. The second press opens the menu.
+Host run with production `power.c`: before sleep press -> action 3 (menu); after a touch wake 1st press -> 0, 2nd press -> 3.
+The same applies to an aborted sleep that ends as a user wake (pm:400, :410). `tests/test_power.c` covers only a held BOOT, so it does not
+contradict this. It is the same defect that M8-B fixed for the timer wake. Fix: arm when BOOT reads high at resume.
+
+#### F25 P2 structural: UI view not retired, no later retry
+`ui4_stopped()` and `ui4_ended()` (components/roundie_elf/ui4.c:108-148) try DESTROY 5 times each, about 1 s per try. After that `ui4_ended()`
+only logs "view not retired", and the instance still becomes UNLOADED. `roundie_ui_retire()` has one caller, `retire_locked()` (ui4.c:65), run
+only from view_open, stopped and ended. If the GUI finishes later, nobody retires: `ui.generation` stays non-zero, and launcher.c:466-468
+requires 0 to leave `observing`. No application starts until reboot.
+Trigger: a GUI stall of about 10 s in total. An in-flight HIDE/SHOW shortens it, because `roundie_ui_transition()` then refuses at once
+(components/roundie_app_ui/bridge.c, `transition != operation`), so 5 tries take 100 ms; but that needs a preceding suspend/resume that timed out.
+The GUI's TWDT (10 s) normally ends such a stall first. So this is a missing recovery, not a likely fault.
+Fix: retire from the GUI's destroy completion, or retry from the worker while `ui.closing`.
+
+#### F26 P2 ordinary: refused destroy ignored
+`sync_locked()` (ui4.c:54-60) sets `ui.closing = true` and drops the result of `roundie_ui_destroy()`. The bridge refuses it when
+`status.error != 0` or a transition is in flight (bridge.c:245-257, :512-528).
+Sequence: an LVGL allocation fails -> bridge error -> the app closes its view to recover -> destroy refused -> the view stays on screen and
+view_open returns BUSY until the app ends. `ui4_stopped()` then cleans up correctly. Fix: allow destroy in the error state; set `closing` on success.
+
+#### F27 P2 ordinary: learned capacity lost on one error
+`save_learned()` (main/gauge_learning_service.c:129-167) runs only on the UPDATED edge (:262). A failed `roundie_board_gauge_capacity_read()` (:133)
+or NVS write (:150-157) is logged and not retried, and a failed write also uses up the save limit (:159, deliberate). Learning needs a full
+discharge cycle, so the loss is expensive. Same class as F3: the exactly-once event is consumed before success. Fix: keep a `save_due` flag.
+
+#### F28 P2 structural: Safe Mode entered during a frame copy
+1. An app with a full-view canvas submits. `view_present()` takes the frame (hold acquired, draw4.c `roundie_elf_draw4_take`) and starts GDMA
+   (components/roundie_launcher/render.c:693-697). The hold is released only by `view_copy_finish()` in a later pump (:656-661) or `view_delete()`.
+2. Before that pump, Safe Mode becomes active (display fault main/main.c:2249, BootGuard persistence error persistence.c:223-230).
+3. `roundie_launcher_gui_pump(true)` returns early (render.c:1023-1036) and sets `disabled`. Nothing calls `view_copy_finish()` again.
+4. The app is stopped, the hold stays, 200 ms later UNLOAD_BLOCKED. By F4, OTA BEGIN and the ordinary restart are then refused ("app") in
+   exactly the mode meant for recovery; RS1 REQUEST escalates after 3 s.
+The window is one PSRAM copy per frame (duration PENDING). Rectangles copied with memcpy are not affected. Fix: call `view_delete()` before `disabled = true`.
+
+#### F29 P2 ordinary: alarm panel over the Safe Mode screen
+`alarm_panel` is opaque, 360x360, on the top layer (render.c:584-592). In Safe Mode `alarm_pump()` is not called (:1016), and the safe branch
+hides the strips, quick settings and pill but not the panel (:1023-1031). main/main.c:2267-2277 disables LVGL input and cleans only the active
+screen. If an alarm is on screen when Safe Mode starts at run time, the recovery screen stays hidden and OK does not work until reboot.
+Fix: `alarm_hide()` in the safe branch.
+
+#### F30 P2 ordinary: late preview
+`gallery_preview()` (components/roundie_watchface/gui.c:272-290) posts a request for face A. The user moves on to an entry that needs no load: the
+system face (:279-282) or the current face (:275-278). A's offer arrives later; `apply_offer()` (:477-510) checks only that the gallery is open, so A
+is shown under the other name. "Ustaw" then answers "Niedostepna" because `current_id()` differs (:305-309). Nothing wrong is stored.
+Fix: ignore a preview whose id is not `gallery_id(gallery_index)`.
+
+#### F31 P2 ordinary: watch face choice lost
+- `report` has one slot (components/roundie_watchface/store.c:47-53, :825-835), and a SELECT success is a terminal event. `roundie_watchface_poll()` samples
+  the slot (:741-746), then may load a preview. If the GUI reports SELECT success during the load and then the preview's result before the next poll, the
+  first is overwritten and the face is not persisted: shown now, gone after reboot. Needs a PC-side select while someone browses the gallery.
+- `persist()` (:710-727) and the settings write (:769-771) clear the request first; a failed write is not retried (as F3).
+- `settings_request` (:58-63) has one slot without a key: a change on face B replaces an unsaved change on face A.
+- `start()` (:429-448) sets `started = true` before mkdir and preference read: one error there means the system face for the whole boot. The
+  comment calls this deliberate for a corrupt face; for a transient error it is a side effect.
+- `.rwf` transfer is not part of `roundie_app_runtime_busy()` (main/app_runtime.c:70-73), so sleep or restart may cut it. Harmless: rename commits.
+
+#### F32 P2 ordinary: speaker partial init
+`roundie_board_speaker_start()` on the 1.75C stores `board->codec_control` (board.c:755) before the later steps. If one fails (:759-784) it
+deletes the I2S channel but not the control, data, gpio or codec objects. Any retry is refused as "already started" (:702-705), and
+`roundie_audio_init()` (components/roundie_audio/audio.c:473-498) is attempted once. The 1.85B has the same order (:744, :806). One failure while the
+codec is created at boot therefore means no sound, alarms included, until reboot. The header comment ("nothing here is torn down") shows
+it is known; the missing retry is the gap. How `es8311_codec_new()` reacts to an I2C error: PENDING (source absent).
+
+#### Refinements and minor notes
+- F9: after a failed `roundie_boot_persistence_sync()` (components/roundie_boot_guard/persistence.c:223-230) persistence stays off for that boot (:215), so one NVS error
+  puts a running system in Safe Mode until reboot. Conservative by design, but there is no second attempt.
+- OTA: BEGIN verifies both slots inside system_worker (components/roundie_ota/ota.c:74-87, :205), blocking it (duration PENDING). `last_activity_us` is the previous
+  tick's time (:243), so the 15 s session timeout is shorter by that amount. Refusals before :216 do not set `last_error`.
+- render.c:618-649: if GDMA does not finish in 1 s, the view buffer is kept but the frame's hold is released while DMA may still read the frame; a late completion
+  could also mark the next copy as done (:485). HYPOTHESIS, needs a hung GDMA.
+- render.c:69-72: if the recording indicator cannot be allocated, recording continues without it until a later pump succeeds. Privacy, not lifecycle.
+
+#### Examined and refuted in the follow-up
+- `roundie_storage_available()` returns false on a 100 ms lock timeout (storage.c:32), which would withdraw admission from a running app. In the
+  calls I traced, status and capacity are both called from system_worker, so there is no contention. INFERENCE; dev benches were not traced.
+- input4 suspend/lift race, power4 lease lock order and stale handles, inhibit generations, lifecycle.c, claim.c, bounded_io, io_forward, boot_guard trial
+  token and rollback mismatch: no defect found.
+- Watch face ownership (current/original/pending, gui.c:139-154), park and hide with an open gallery, failed activation with rollback to the old face
+  (host.c:187-230), `.rwf` install (tmp, digest twice, rename): no defect found.
+- 1.75C wake arm/disarm (board.c:625-688): the touch edge lost while armed is sampled before the interrupt is restored; correct by source.
+
+### 6.2 Owner's checklist: what is NOT verified
+
+Common to every row: no device run, so all timings and all real STOP/SUSPEND/RESUME/UNLOAD behaviour are PENDING. SUSPEND/RESUME are driven only by
+the RE1 diagnostic as far as I found. An item not listed was checked in source only (section 2.1, 6.1).
+
+| Service | Not verified (all PENDING) | Reason |
+|---|---|---|
+| Application Runtime | timeout: a native callback that never returns; recovery: from quarantine (F4); late events: queue internals after unload | TWDT path not run; hold leak never provoked; rep4_events.c, rep4_handles.c and rep4_core.c:1-149 not read |
+| ELF | partial init and rollback of a failed load; unload freeing every section; guard re-arm after light sleep; crash record | loader.c, validate*.c, crash.c, crash_target.c not read; executor_stack.c read in part |
+| GUI | ends / ack of LVGL teardown; partial init of a widget tree; recovery from F25; owner of LVGL objects after delete | LVGL source absent; app_ui/render.c, display4*.c, draw4_state.c not read; F21 unexplained |
+| Audio Out | stop: DMA and amplifier really silent; partial init and rollback of the codec; timeout inside a codec write; tone path end | esp_codec_dev absent; tone.c not read; audio.c:736-815 not read |
+| Audio In | stop: ES7210 and RX DMA off; partial init; survives instance: capture close after UNLOAD on a device; late chunks | esp_codec_dev absent; audio_in4_state.c not read, audio_in4.c read in part; on the 1.75C there is no capture (board.c:793) |
+| Motion | recovery from a persistent FIFO/status fault (F20); accepts/late events in the sampler; resume after light sleep | motion4_state.c, motion_sampler.c not read; needs the sensor |
+| Storage | ends: longest detached write; timeout: none seen for a hung Flash operation; recovery after power loss mid-rename | needs Flash measurements and a power-cut test; LittleFS source absent |
+| Power Manager | ack: park with a non-home app open; rollback when `esp_light_sleep_start()` is refused; wake sources on the 1.75C; F1, F24 on a device | docs/power-manager.md itself lists some of these as unverified; no board |
+| OTA | recovery: bootloader rollback after a failed trial; power loss in ACTIVATE; block time of BEGIN; timeout with a stalled host | needs a device; IDF OTA internals not read |
+| USB Storage | start/stop: TinyUSB install and teardown; ends: host cache flushed at eject or cable pull; partial init rollback; import resume after reset | TinyUSB source absent; roundie_storage_mode/import.c not read; needs a host |
+
+### 6.3 File coverage
+
+"Fully" = every line was printed and read; it does not mean proved. Paths under `components/roundie_*` are shortened to the part after `roundie_`.
+
+| File | Read |
+|---|---|
+| main/{power_manager, power_gui, io_worker, app_runtime, storage_usb, storage_import, gauge_learning_service}.c | fully |
+| launcher/{launcher, render}.c | fully |
+| elf/{executor, storage4, audio4, audio4_state, motion4, input4, input4_state, power4, power4_lease, power4_state, ui4, ui4_state}.c | fully |
+| power/{power, lifecycle, inhibit}.c | fully |
+| boot_guard/{boot_guard, diagnostics, persistence, history}.c | fully |
+| storage/{storage, claim, bounded_io, io_forward}.c; ota/{ota, ota_protocol}.c | fully |
+| audio/{stream, capture}.c; app_ui/bridge.c; storage_mode/{storage_mode, session}.c | fully |
+| watchface/{gui, store, host}.c | fully |
+| board/{gauge_learning, gauge_restore, qmi8658}.c; board/boards/..1_75c/{board, board_logic}.c | fully |
+| main/main.c (2395) | partially: 60-640, 760-1620, 1828-end |
+| main/ota_diagnostics.c (256), recovery_diagnostics.c (665), storage_mode_screen.c (378) | partially: from 60; all but 549-559; from 100 |
+| main/storage_diagnostics.c (223), storage_bench.c (787), package_diagnostics.c (318), elf_diagnostics.c (726) | partially: searched and excerpts only |
+| elf/manager.c (1620) | partially: lifecycle, holds, events, control; not every line |
+| elf/rep4_core.c (819), audio_in4.c (359), draw4.c (653), deadline4.c (315) | partially: from 150; 30-256; 60-425; from 20 |
+| elf/idf/executor_stack.c (453); audio/audio.c (815); packages/manager.c (710) | partially: 100-260; 1-735; from 330 |
+| board/boards/..1_85b/board.c (1321) | partially: 440-560 and 802-950 not in full |
+| elf/{crash, deadline4_state, dispatch_hist, display4, display4_state, draw4_state, audio_in4_state, log_ring, motion4_state, motion_sampler, random4, random4_state, rep4_events, rep4_handles, rep4_struct, validate, validate_x86_64}.c, elf/idf/{loader, crash_target}.c | not |
+| app_ui/render.c; audio/tone.c; storage_mode/import.c; packages/{format, resource_read, resources}.c | not |
+| watchface/{format, declarative, fallback, text}.c | not |
+| board/{rtc_time, i2c_twdt_dump, p0_alloca_stress, p0_guard_probe}.c; ..1_85b/{bq27220_config, lcd_init_tables, sensor_codec}.c | not |
+| main/{audio_diagnostics, clock_diagnostic, display_scale, face_diagnostics, gauge_diagnostics, gui_diagnostics, heap_audit, input_latency, memory_probe, stall_probe, update_screen, watchdog_gap}.c | not |
+| managed_components (LVGL, esp_codec_dev, TinyUSB, LittleFS) | not: absent from the tree |
+| esp-idf i2c_master.c; roundie-n1 (diff of power_manager.c and main.c, idf/service.c 374-480) | partially |
