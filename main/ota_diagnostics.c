@@ -119,6 +119,7 @@ static void update_network_block(int64_t now_us)
 }
 #endif
 
+#if CONFIG_ROUNDIE_APP_RUNTIME
 /* Before BEGIN: true once the radio's driver is removed. */
 static bool update_network_off(void)
 {
@@ -130,6 +131,7 @@ static bool update_network_off(void)
     return true;
 #endif
 }
+#endif
 
 void roundie_ota_poll(int64_t now_us)
 {
