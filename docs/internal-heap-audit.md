@@ -326,3 +326,120 @@ it), desktop equal to firmware.
   122,240), so the comparison stands; its source (an IDF start-up
   allocation is the working hypothesis) would show how much of the margin is
   real.
+
+## 9. Global memory model (2026-12-30, proposal, awaiting the owner)
+
+Basis: `eabi` c46a268; maps built from it (1.85B, `rep` and `rep-nodev`,
+ESP-IDF v6.1); N0 ([n0-wifi-memory.md](n0-wifi-memory.md)); the ten minute
+campaign ([roadmap.md](roadmap.md)). Labels: **M** measured on the board,
+**B** read from a build or the source, **E** estimate. No new board run.
+
+Rule (owner, 2026-12-30): a service may exist logically all the time without
+owning all of its resources all the time. Existing mechanisms are used; no new
+resource manager.
+
+### 9.1 Where internal RAM goes
+
+Static DIRAM (B), of 341,760 B:
+
+| Image | Static DIRAM | Difference |
+|---|---|---|
+| `rep` | 234,930 | |
+| `rep-nodev` | 205,630 | -29,300 |
+| N0 spike variant 1, `rep` | 252,474 | +17,544 |
+| N0 variant 2 (`d297ff8`), `rep` | 205,242 | -29,688 |
+| N0 variant 2, `rep-nodev` | 192,734 | -42,196 |
+
+Variant 2 moves development buffers that `rep-nodev` does not have, so the two
+savings do not add: with variant 2, `rep-nodev` is 12,508 B below `rep`, not
+29,300 B.
+
+In `rep-nodev` (B): `.bss` 117,888, code `.text` 64,675, `.data` 23,067.
+Largest data: LVGL pool 49,152, traces 8,448, `core4` 6,248, `log_ring`
+5,388. Largest code: `spi_flash` 10,101, `esp_hw_support` 8,371, FreeRTOS
+5,234, `hal_mspi` 4,993, heap 4,827.
+
+| Internal RAM owner | Size | Lifetime | Why internal |
+|---|---|---|---|
+| LVGL pool | 49,152 (B) | permanent | nothing requires it; GUI task only |
+| LVGL draw buffers 2 x 14,400 | about 29.9 K (M) | permanent | SPI DMA |
+| Worker stacks, USB rings | about 32.3 K (M) | permanent | Flash writes, ISR |
+| Audio: I2S DMA (12 x 992), two task stacks (7 KiB), codec, static PCM buffers | about 25.6 K (M) | boot, permanent | DMA; the rest is not bound |
+| Wi-Fi netif and event loop | 8.2 K (M) | from first use, kept | |
+| Wi-Fi driver | 50.6 K, variant 1 (M) | while the radio is on | |
+| TLS request | 5.6..10 K (M) | per request | |
+| App SDK heap | at most 4,096 per instance (B) | per instance | nothing requires it |
+
+Not internal: ELF image and its input buffer, executor stack (64 KiB + 64 KiB
+guard), draw frames, UI canvases, audio rings, TLS and Wi-Fi heap. Lowest free
+PSRAM seen with Wi-Fi: 6,167,504 B (M).
+
+DMA-capable memory and the largest block: the largest internal block fell to
+8,192 B under TLS (M, variant 1). The DMA-capable figures are not measured yet;
+`d297ff8` logs them.
+
+### 9.2 Scenarios
+
+| Scenario | Minimum internal free | Source |
+|---|---|---|
+| All services except network, 10 min | 75,216 | M, 0.3.254 |
+| REP4 suite | 76,540 | M, section 8 |
+| Spike image, before Wi-Fi (boot low) | 55,168 | M |
+| Wi-Fi scan, partial REP4 | 23,664 | M |
+| Wi-Fi + HTTPS, partial REP4 | 14,648 | M |
+| Wi-Fi + HTTPS + full REP4, variant 2 | 65..73 K | E |
+| Alarm or sound during HTTPS, OTA with network, USB storage with Wi-Fi | unknown | not measured |
+
+The boot-time minimum is an aggregate of per-region minima and need not have
+occurred at one instant. The gate stays `boot_min >= 65536`; scenario minima
+(`heap_caps_monitor_local_minimum_free_size_start`) are reported beside it.
+
+In both partial REP4 runs applications were refused at launch. Likely cause
+(B, not verified on the board): `roundie_elf_loader_reserve` requires 49,152 B
+internal free, although the image goes to PSRAM and the app heap quota is
+4 KiB.
+
+### 9.3 Reserve
+
+Proposed, from measurements: in the worst measured scenario the minimum is at
+least 64 KiB plus the cost of the largest optional subsystem measured so far
+(Wi-Fi with netif, about 59 K), so another subsystem of that size fits. That is
+about 124 K. To be confirmed by the owner; it does not replace the 64 KiB gate.
+
+### 9.4 Order of work
+
+One step at a time, each with its own baseline and revert.
+
+| # | Step | Internal gain in the worst case | Risk | Depends on |
+|---|---|---|---|---|
+| 0 | Baselines of normal `rep` and `rep-nodev`; variant 2 with scan, then with HTTPS | none, decides the rest | none | board; hotspot for HTTPS |
+| 1 | Adopt variant 2 in `eabi`; derive the loader reserve from real need; SDK heap to PSRAM with quota and no internal fallback | about 50..58 K over variant 1 (E); SDK heap at most 4 K, but frees the quota to grow | slower paths reading PSRAM; valid only with XIP; dispatch and GUI gates rerun | 0 |
+| 2 | LVGL pool to PSRAM, with a GUI policy during OTA | +48 K (B) | GUI timing | owner approves the OTA requirement before the run |
+| 3 | Move code out of internal RAM where XIP keeps the cache on (heap, ringbuf, SPI, HAL options) | 10..20 K (E) | a cache-disabled or ISR path | 1; OTA and fault tests |
+| 4 | Audio allocated only while used | 0 when sound and HTTPS overlap; 12..25 K otherwise (E) | start latency, alarm must not fail, amplifier click, teardown | 0 |
+| 5 | Release the ELF input after relocation; worker stacks | PSRAM only; about 5 K (E) | small | stack marks on OTA paths |
+
+Expected worst case (E): 65..73 K after step 1, 114..122 K after step 2,
+124..142 K after step 3.
+
+Step 2 and the record of section 8: the PSRAM pool failed only criterion 2
+(maximum frame during OTA 834 ms against 707 ms, ratio 1.18 > 1.10); no crash
+or display error. The criterion is not changed afterwards. A new run is valid
+only against a product requirement approved first, proposed: during a firmware
+update the screen shows a static update view, and the frame-time gate applies
+outside updates.
+
+### 9.5 Related findings (from the source, not run on a board)
+
+- **Light sleep and applications outside Home:** they do not block sleep.
+  `roundie_launcher_park_home` ends any foreground application first
+  (`launcher.c`, M8-B). The comment in `power_manager.c` and
+  `power-manager.md` still say otherwise. Sleep is blocked by audio, an
+  inhibitor or OTA. The application is not restored after wake. Light sleep
+  keeps RAM, so pausing instead of unloading is possible, with a suspend
+  event in the ABI.
+- **ELF input buffer:** PSRAM, held until unload (`executor.c`).
+- **Legacy:** ABI 1-3 code is removed (232e859). Left: the `legacy` Flash
+  profile (still the CMake default and built by CI), the ABI 3 data adoption,
+  the widget bridge under `ui4`, and status fields that are always 0. Removing
+  them gives little internal RAM.
