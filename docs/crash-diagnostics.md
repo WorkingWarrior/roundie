@@ -143,9 +143,13 @@ separate decision. No partition-table change.
 - **Sensitive data.** Stacks can hold user data or network credentials. Never
   commit or publish a dump or its raw memory listing; share only the decoded
   backtrace.
-- **Cost (1.85B `rep` build).** Static DIRAM +10,128 B (131,858 to 141,986),
-  image +7,324 B. Gate measurements on `rep` images are therefore
-  conservative for `rep-nodev`.
+- **Cost (1.85B `rep` build, map diff with capture off).** Static DIRAM
+  +10,128 B: `espcoredump` 7,175 (of it `.bss` 2,712, which holds the 1,792 B
+  dump stack that external task stacks require), FreeRTOS snapshot code in
+  IRAM 1,270, `spi_flash` 1,041, other 642. On the board the free, minimum and
+  largest internal figures fall by about the same 10 to 12 KB. `rep-nodev`
+  pays nothing. Compare stage figures only between images with the same
+  capture setting; readings on `rep` are lower than production, never higher.
 - **Panic path.** The panic handler writes Flash before the restart; the crash
   record is stored first (`--wrap=esp_panic_handler`), and only for the first
   panic of a boot, so a fault during the dump does not replace it. An exception
