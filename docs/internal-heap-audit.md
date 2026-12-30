@@ -447,12 +447,25 @@ within the 1.10 limit. The look of the update view is **PENDING** (needs eyes).
 HTTPS is not measured; with 5.6..10 K for TLS the estimate stays about
 93..97 K.
 
-**After step 2, not in parallel:** before any network call `boot_min` is
-33,215 B under `free`, from allocations made and freed during start-up (seen
-already at `app_main`, section 8). Find what makes them and whether they can be
-smaller or in PSRAM. The region is not known yet: the spike's window monitor
-resets the history, so it needs a region dump without the monitor. The size is
-close to `SPIRAM_MALLOC_RESERVE_INTERNAL` (32 KiB), a hypothesis only.
+**The 33,215 B start-up "dip" is not an allocation (source, IDF fff9895c; not
+yet shown on a board).** `main_task` calls `heap_caps_enable_nonos_stack_heaps`,
+which ends the start-up state, and only then
+`esp_psram_extram_reserve_dma_pool` adds the 32 KiB
+`SPIRAM_MALLOC_RESERVE_INTERNAL` pool as a heap region.
+`heap_caps_add_region_with_caps` sets the minimum of a region added after
+start-up to 0, so the pool never counts in `boot_min`: about 32 K of the gap is
+accounting, about 1.2 K is real. The same offset is in every `boot_min` above
+and in the M9 figures. Nothing can be reclaimed there. The gate and its
+definition are unchanged; lowering the reserve only to raise the figure would
+free no memory and is not proposed. Check: `heap_caps_print_heap_info` at the
+start of `app_main`, without the window monitor, should show `min_free 0` for
+that region.
+
+**Face selection refused after REP4 (source):** the fault steps end in Safe
+Mode, and the one normal trial after it starts the face store with
+`fallback_only` (`io_worker.c`, `boot_status.trial`). It is an intended block,
+not a held resource or fragmentation, and it lasts until the next restart even
+after the trial is stable.
 
 Step 2 and the record of section 8: the PSRAM pool failed only criterion 2
 (maximum frame during OTA 834 ms against 707 ms, ratio 1.18 > 1.10); no crash
