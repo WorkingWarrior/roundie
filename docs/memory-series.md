@@ -51,6 +51,63 @@ the five applications); lowest internal free with an application loaded
 155 679 B (A: 108 491 B), largest block then 81 920 B. Against A: +46.9 KB
 free, +43.3 KB minimum since boot, +44 KB largest block; PSRAM −180 KB.
 
+## Where the memory goes between step 1 and the Wi-Fi scan (N1)
+
+Step 1 image `4ebb423` plus the netspike patch
+(`trace-archive/netspike/netspike-on-step1.patch`, not committed), `rep`,
+600 mAh, no Wi-Fi data, one boot, scan cycles, no REP4.
+
+| Point | free | window low (`phase_min`) | `boot_min` | change of `boot_min` |
+|---|---|---|---|---|
+| step 1 normal image, 60 s (series above) | 155 859 | – | 118 896 | |
+| spike image, `before_netif` | 135 711 | – | 102 496 | −16 400 |
+| `off` (netif, event loop) | 127 731 | 127 731 | 95 700 | −6 796 |
+| `started` / `scanned` (first cycle) | 94 439 | 92 583 | 60 552 | −35 148 |
+| series C, the same with REP4 | | 89 007 | 56 976 | −3 576 |
+
+The four steps add up to the whole 61 920 B between 118 896 and 56 976.
+
+`boot_min` is not a level the heap reached at one time.
+`heap_caps_get_minimum_free_size` adds up each region's own lowest value. At
+`before_netif` it is 33 215 B under `free` (boot-time allocations since
+freed). When Wi-Fi starts, `boot_min` falls by exactly the drop of the
+window (95 700 − 60 552 = 127 731 − 92 583 = 35 148), which happens only if
+Wi-Fi takes its memory from regions that had no earlier dip: the boot dip and
+the Wi-Fi allocation are in different regions and at different times. The
+lowest simultaneous free memory with Wi-Fi running was 92 583 B (89 007 B
+with REP4). The 64 KiB gate is defined on `boot_min` and is unchanged.
+
+The region table printed after `before_netif` does not show the historic
+lows: the spike's local-minimum window was already active and resets them to
+the current free size (which is also why HEALTH `internal_min` of a spike
+image is not its boot minimum). Which region holds the boot dip is therefore
+not identified.
+
+```text
+phase=before_netif free=135711 phase_min=0 boot_min=102496 largest=63488 dma_free=127971 dma_phase_min=0 dma_largest=63488 psram_free=6594408
+phase=off free=127731 phase_min=127731 boot_min=95700 largest=55296 dma_free=119991 dma_phase_min=119991 dma_largest=55296 psram_free=6593932
+phase=started free=94439 phase_min=92583 boot_min=60552 largest=31744 dma_free=86719 dma_phase_min=84843 dma_largest=31744 psram_free=6558212
+phase=scanned_no_credentials free=94359 phase_min=94111 boot_min=60552 largest=31744 dma_free=86619 dma_phase_min=86371 dma_largest=31744 psram_free=6557932
+phase=deinit free=127055 phase_min=94319 boot_min=60552 largest=31744 dma_free=119315 dma_phase_min=86579 dma_largest=31744 psram_free=6593884
+phase=idle_off free=127055 phase_min=127055 boot_min=60552 largest=31744 dma_free=119315 dma_phase_min=119315 dma_largest=31744 psram_free=6593884
+```
+
+```text
+Heap summary for capabilities 0x00000800:
+  At 0x3fcbf904 len 32767 free 32031 allocated 0 min_free 32031
+    largest_free_block 31744 alloc_blocks 0 free_blocks 1 total_blocks 1
+  At 0x600fe030 len 8120 free 7740 allocated 0 min_free 7740
+    largest_free_block 7680 alloc_blocks 0 free_blocks 1 total_blocks 1
+  At 0x3fce9710 len 22308 free 4 allocated 21108 min_free 4
+    largest_free_block 0 alloc_blocks 115 free_blocks 0 total_blocks 115
+  At 0x3fcf0000 len 32768 free 32032 allocated 0 min_free 32032
+    largest_free_block 31744 alloc_blocks 0 free_blocks 1 total_blocks 1
+  At 0x3fcba210 len 193792 free 63904 allocated 128540 min_free 63904
+    largest_free_block 63488 alloc_blocks 102 free_blocks 1 total_blocks 103
+  Totals:
+    free 135711 allocated 149648 min_free 135711 largest_free_block 63488
+```
+
 ## Returning from `rep-nodev`
 
 `rep-nodev` has no OTA commands. RS1 `REQUEST`, then `SELECT`, then `REBOOT`
@@ -61,5 +118,5 @@ the running app partition only (NVS, storage and otadata untouched).
 `REQUEST`, **`CLEAR`**, `SELECT`, `REBOOT` works (verified twice, C to A and
 D to A).
 
-The board ends on `c46a268` `rep` in both slots; packages, watch face and
+After N1 the board has `4ebb423` `rep` (0.3.266) in both slots; packages, watch face and
 battery settings as before.
