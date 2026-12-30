@@ -77,3 +77,27 @@ Not verified, carried as open:
 - 1.75C: built, not measured.
 
 The independent review ran on `5d09fa4`; its fixes were not reviewed a second time.
+
+## 7. Stage 1 results (2026-12-30)
+
+`e1e5152`, 1.85B `rep` (`0.3.285-stage1`); logs in `trace-archive/stage1-e1e5152/` on the development host.
+
+| Check | Result |
+|---|---|
+| boot | image VALID, internal free 209,107 B, minimum 175,748 B, largest 131,072 B, `alloc_failed` 0, no panic or WDT |
+| R2: 400 software restarts, 200 of them 0.5-6.3 s into an `FSBENCH` 1 MiB LittleFS write | 0 anomalies, one boot each, BootGuard failures 0; 37 files on `/storage` with identical SHA-256 before and after |
+| diagnostics, 1 cycle | 6/6 PASS (too short for the leak trend) |
+
+`RS1 REBOOT` works only in Safe Mode, where the write is refused, so the restarts during writes used
+`RS1 REQUEST` and returned with `CLEAR` and `REBOOT`.
+
+In all 200 restarts during a write the storage writer did not park within 250 ms: `FSBENCH` writes without a
+park point. The restart then relies on the shutdown handler of `main/restart.c`, which holds the flash lock and
+waits for the chip (source reading; the handler is linked in the image and logs nothing, so the board run does
+not show it directly). R2 stays a hypothesis: there was no control run without the handler.
+
+Not verified, carried as open:
+
+- restart during a package or face installation (same flash driver and lock, different writer);
+- microphone off then menu Restart, and menu Restart with home loaded (need touch);
+- the items of §6 not closed above, the live `RS1 CRASH` frame included.
