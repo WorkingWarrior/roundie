@@ -36,7 +36,7 @@ config ROUNDIE_LCD_STRIP_LINES
     range 20 60
     default 20
     help
-        Compile-time experiment; firmware accepts only 20 or 60. Each draw
+        Compile-time experiment; firmware accepts 20, 60 and, for experiments, 36. Each draw
         buffer and the SPI transfer limit use 720 bytes per line of internal
         DMA memory.
 

@@ -256,4 +256,29 @@ config ROUNDIE_HEAP_AUDIT
         critical section takes the tracking mutex, and while the dump held
         it the interrupt watchdog fired (docs/internal-heap-audit.md).
 
+choice ROUNDIE_EXP_VIEW
+    prompt "Experiment: ABI 4 draw view presentation"
+    default ROUNDIE_EXP_VIEW_GDMA
+    help
+        Performance experiment only (experiments/perf). The default is the
+        current path.
+
+config ROUNDIE_EXP_VIEW_GDMA
+    bool "GDMA copy while LVGL may redraw the view (current)"
+
+config ROUNDIE_EXP_VIEW_HOLD
+    bool "The GUI waits for the GDMA copy before rendering"
+
+config ROUNDIE_EXP_VIEW_DOUBLE
+    bool "Two view buffers in PSRAM, swapped between refreshes"
+
+endchoice
+
+config ROUNDIE_EXP_COHERENCE
+    bool "Experiment: check the flushed pixels for mixed frames"
+    default n
+    help
+        Used with examples/rep4_diag_elf coherence.c, which draws only known
+        colours. The check costs GUI time: no timing results from such a build.
+
 endmenu

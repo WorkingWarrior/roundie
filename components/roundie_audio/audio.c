@@ -102,9 +102,9 @@ static SemaphoreHandle_t stream_mutex;
 static uint32_t total_underruns;
 static uint32_t total_pauses;
 #define MUTEX_WAIT_MS 50
-/* One tick (10 ms at CONFIG_FREERTOS_HZ=100). pdMS_TO_TICKS() of a shorter time is 0,
+/* 10 ms: one tick at CONFIG_FREERTOS_HZ=100. pdMS_TO_TICKS() of a shorter time is 0,
  * which turns a wait into a busy loop that starves lower-priority tasks such as the GUI. */
-#define POLL_TICKS ((TickType_t)1)
+#define POLL_TICKS pdMS_TO_TICKS(10)
 
 static esp_err_t fail(const char *step, esp_err_t error)
 {

@@ -1278,6 +1278,57 @@ static uint32_t lv_tick_now(void)
 }
 
 #if !DISPLAY_SCALED
+static roundie_gui_exp_t exp_counters;
+#if CONFIG_ROUNDIE_EXP_COHERENCE
+/* examples/rep4_diag_elf/coherence.c draws frames of one colour, alternately
+ * red and blue; green is only in pixels outside a submitted rectangle. */
+#define EXP_RED 0xF800U
+#define EXP_BLUE 0x001FU
+#define EXP_GREEN 0x07E0U
+/* The part a partial submit does not touch: once it shows below EXP_LOWER_Y,
+ * red or blue there is an old frame's content. */
+#define EXP_MAGENTA 0xF81FU
+#define EXP_LOWER_Y 200
+static unsigned exp_seen;
+static bool exp_lower_kept;
+
+/* The pixels of one area as LVGL rendered them, before the byte swap. */
+static void exp_scan(const lv_area_t *area, const uint8_t *pixels)
+{
+    const uint16_t *row = (const uint16_t *)(const void *)pixels;
+    int32_t width = lv_area_get_width(area);
+    static const int32_t columns[] = {100, 180, 260};
+    for (int32_t y = area->y1; y <= area->y2; y++, row += width) {
+        for (unsigned i = 0; i < 3; i++) {
+            if (columns[i] < area->x1 || columns[i] > area->x2) {
+                continue;
+            }
+            uint16_t color = row[columns[i] - area->x1];
+            exp_seen |= color == EXP_RED ? 1U : color == EXP_BLUE ? 2U : color == EXP_GREEN ? 4U : 0U;
+            if (y >= EXP_LOWER_Y) {
+                exp_lower_kept = exp_lower_kept || color == EXP_MAGENTA;
+                if (exp_lower_kept && (color == EXP_RED || color == EXP_BLUE)) {
+                    exp_seen |= 8U;
+                }
+            }
+        }
+    }
+}
+#endif
+
+static void exp_refresh_ready(void)
+{
+#if CONFIG_ROUNDIE_EXP_COHERENCE
+    if (exp_seen != 0) {
+        exp_counters.refreshes++;
+        exp_counters.mixed += (exp_seen & 3U) == 3U;
+        exp_counters.foreign += (exp_seen & 4U) != 0;
+        exp_counters.stale += (exp_seen & 8U) != 0;
+        exp_seen = 0;
+    }
+#endif
+}
+
 static bool lcd_transfer_done(void *user_context)
 {
     gui_state_t *state = user_context;
@@ -1354,6 +1405,9 @@ static void flush_display(lv_display_t *display, const lv_area_t *area,
     state->work.last_submit_id = state->transfer_id;
     state->work.flushes++;
     state->work.pixels += (uint32_t)lv_area_get_size(area);
+#if CONFIG_ROUNDIE_EXP_COHERENCE
+    exp_scan(area, pixels);
+#endif
 #if ROUNDIE_BOARD_DISPLAY_SWAP_RGB565
     /* LVGL stores RGB565 in CPU byte order; the panel expects MSB first. */
     lv_draw_sw_rgb565_swap(pixels, lv_area_get_size(area));
@@ -1578,9 +1632,13 @@ static void display_event(lv_event_t *event)
     } else if (code == LV_EVENT_REFR_START) {
         state->refresh_started_us = esp_timer_get_time();
     } else if (code == LV_EVENT_RENDER_START) {
+#if CONFIG_ROUNDIE_APP_RUNTIME
+        roundie_launcher_exp_render_start();
+#endif
         state->render_started_us = esp_timer_get_time();
         state->work.layout_us += (uint64_t)(state->render_started_us - state->refresh_started_us);
     } else if (code == LV_EVENT_RENDER_READY) {
+        exp_refresh_ready();
         state->work.render_us += (uint64_t)(esp_timer_get_time() - state->render_started_us);
     }
 }
@@ -2305,7 +2363,7 @@ void app_main(void)
         portENTER_CRITICAL(&state.dma_lock);
         bool dma_idle = state.dma_completions == (uint32_t)state.transfer_id;
         portEXIT_CRITICAL(&state.dma_lock);
-        if (!roundie_power_gui_poll(iteration_at, dma_idle, roundie_gui_bench_due() || storage_mode)) {
+        if (!roundie_power_gui_poll(iteration_at, dma_idle, roundie_gui_bench_active() || storage_mode)) {
             /* Parked for light sleep: no LVGL or LCD work until resumed. */
             error = esp_task_wdt_reset();
             if (error != ESP_OK) {
@@ -2417,6 +2475,19 @@ void app_main(void)
         portENTER_CRITICAL(&state.dma_lock);
         uint32_t dma_completions = state.dma_completions;
         portEXIT_CRITICAL(&state.dma_lock);
+#if CONFIG_ROUNDIE_APP_RUNTIME
+        roundie_launcher_exp_t launcher_exp = roundie_launcher_exp_counters();
+        exp_counters.presents = launcher_exp.presents;
+        exp_counters.render_overlaps = launcher_exp.render_overlaps;
+#if CONFIG_ROUNDIE_EXP_COHERENCE
+        static uint32_t views;
+        if (launcher_exp.views != views) { /* a view ended: a new run */
+            views = launcher_exp.views;
+            exp_lower_kept = false;
+        }
+#endif
+#endif
+        roundie_gui_exp_update(&exp_counters);
         roundie_gui_record(iteration_at, pump_us, handler_us, wake_us, ui_before.pending,
             app_ui.pending, applied, &state.work, state.transfer_errors, dma_completions);
         /* E5b.1: the earliest deadline; INT64_MAX waits for a wake only. */

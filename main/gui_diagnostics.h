@@ -33,7 +33,19 @@ typedef struct {
 
 unsigned roundie_gui_batch(void);
 /* GUI task only: true while a bounded full-frame benchmark wants invalidation. */
-bool roundie_gui_bench_due(void);
+bool roundie_gui_bench_due(void);    /* active and invalidating */
+bool roundie_gui_bench_active(void); /* also a passive one */
+
+/* Experiment counters since boot (experiments/perf); the GUI updates them. */
+typedef struct {
+    uint32_t presents;        /* ABI 4 view frames shown */
+    uint32_t render_overlaps; /* renders started while a view copy ran */
+    uint32_t refreshes;       /* coherence: refreshes holding test colours */
+    uint32_t mixed;           /* ... with both frame colours */
+    uint32_t foreign;         /* ... with a colour no presented area has */
+    uint32_t stale;           /* ... with old content in an untouched part */
+} roundie_gui_exp_t;
+void roundie_gui_exp_update(const roundie_gui_exp_t *value);
 /* E5b.1: wakes the GUI task when a benchmark starts; it waits for events. */
 void roundie_gui_set_wake(void (*wake)(void));
 void roundie_gui_record(int64_t at_us, uint32_t pump_us, uint32_t handler_us,

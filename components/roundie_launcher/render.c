@@ -17,7 +17,9 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "sdkconfig.h"
 #endif
 
 static roundie_thread_t gui_task;
@@ -472,6 +474,13 @@ static void surface_touched(lv_event_t *event)
 
 #define VIEW_STRIDE (ROUNDIE_UI_WIDTH * 2)
 
+static roundie_launcher_exp_t exp_counters;
+
+roundie_launcher_exp_t roundie_launcher_exp_counters(void)
+{
+    return exp_counters;
+}
+
 static bool (*_Atomic view_wake_from_isr)(void); /* roundie_launcher_set_gui_wake_from_isr() */
 
 void roundie_launcher_set_gui_wake_from_isr(bool (*wake)(void))
@@ -488,7 +497,7 @@ void roundie_launcher_set_gui_wake_from_isr(bool (*wake)(void))
  * invalidation after it shows the whole. Other rectangles use memcpy. */
 #define VIEW_ALIGNMENT 64U  /* view buffer: a multiple of the GDMA burst and cache line */
 #define VIEW_DMA_BURST 16U  /* a row (720 B) is a multiple: PSRAM RX needs aligned bursts */
-#define VIEW_DMA_WAIT_TICKS 100U
+#define VIEW_DMA_WAIT_TICKS pdMS_TO_TICKS(1000) /* 100 ticks at 100 Hz */
 static const char *VIEW_TAG = "launcher";
 static async_memcpy_handle_t view_copier;
 static bool view_copier_failed;
@@ -502,6 +511,70 @@ static uint32_t view_dma_presents;
 static uint32_t view_block_max_us;
 static uint64_t view_block_sum_us;
 static int view_checked; /* first GDMA copy of a view compared with its source: 0 not yet, 1 equal, -1 differs */
+#if CONFIG_ROUNDIE_EXP_VIEW_HOLD
+static SemaphoreHandle_t view_done; /* given by the GDMA interrupt */
+#endif
+#if CONFIG_ROUNDIE_EXP_VIEW_DOUBLE
+/* view_pixels is what LVGL reads; a frame is written into view_back, which
+ * differs from it only in the rectangle of the last presented frame. */
+static uint8_t *view_back;
+static lv_area_t view_stale; /* that rectangle; empty when x2 < x1 */
+#endif
+
+/* The buffer the next frame is written into. */
+static uint8_t *view_target(void)
+{
+#if CONFIG_ROUNDIE_EXP_VIEW_DOUBLE
+    if (view_back != NULL) {
+        return view_back;
+    }
+#endif
+    return view_pixels;
+}
+
+/* Before a frame is written: brings view_back up to date outside it. */
+static void view_prepare(const roundie_elf_draw_frame_t *frame)
+{
+#if CONFIG_ROUNDIE_EXP_VIEW_DOUBLE
+    if (view_back == NULL || view_stale.x2 < view_stale.x1) {
+        return;
+    }
+    if (view_stale.x1 >= frame->x && view_stale.y1 >= frame->y && view_stale.x2 < frame->x + frame->width &&
+        view_stale.y2 < frame->y + frame->height) {
+        return; /* the frame overwrites all of it */
+    }
+    size_t length = (size_t)(view_stale.x2 - view_stale.x1 + 1) * 2U;
+    for (int32_t y = view_stale.y1; y <= view_stale.y2; y++) {
+        size_t offset = (size_t)y * VIEW_STRIDE + (size_t)view_stale.x1 * 2U;
+        memcpy(view_back + offset, view_pixels + offset, length);
+    }
+#else
+    (void)frame;
+#endif
+}
+
+/* A frame is complete in view_target(): show it. */
+static void view_publish(const roundie_elf_draw_frame_t *frame)
+{
+    lv_area_t area = {frame->x, frame->y, frame->x + frame->width - 1, frame->y + frame->height - 1};
+    exp_counters.presents++;
+#if CONFIG_ROUNDIE_EXP_VIEW_DOUBLE
+    if (view_back != NULL && view != NULL) {
+        uint8_t *front = view_back;
+        view_back = view_pixels;
+        view_pixels = front;
+        view_stale = area;
+        /* The canvas keeps its size and object; only its memory changes, so
+         * that only the frame's rectangle is invalidated. */
+        lv_draw_buf_t *buffer = lv_canvas_get_draw_buf(view);
+        buffer->data = front;
+        buffer->unaligned_data = front; /* no image cache: LV_CACHE_DEF_SIZE is 0 */
+    }
+#endif
+    if (view != NULL) {
+        lv_obj_invalidate_area(view, &area);
+    }
+}
 
 static void view_block(int64_t started)
 {
@@ -519,6 +592,13 @@ static bool view_copy_complete(async_memcpy_handle_t copier, async_memcpy_event_
     (void)event;
     (void)context;
     atomic_store(&view_copied, true);
+#if CONFIG_ROUNDIE_EXP_VIEW_HOLD
+    BaseType_t woken = pdFALSE;
+    (void)xSemaphoreGiveFromISR(view_done, &woken);
+    if (woken == pdTRUE) {
+        return true;
+    }
+#endif
     bool (*wake)(void) = atomic_load(&view_wake_from_isr);
     return wake != NULL && wake();
 }
@@ -549,11 +629,17 @@ static bool view_copy_start(const roundie_elf_draw_frame_t *frame, int64_t start
     if (view_copier == NULL) {
         return false;
     }
+#if CONFIG_ROUNDIE_EXP_VIEW_HOLD
+    if (view_done == NULL && (view_done = xSemaphoreCreateBinary()) == NULL) {
+        return false;
+    }
+    (void)xSemaphoreTake(view_done, 0);
+#endif
     view_frame = *frame;
     view_copy_started = started;
     atomic_store(&view_copied, false);
     view_copying = true;
-    esp_err_t error = esp_async_memcpy(view_copier, view_pixels + offset, (void *)source, length, view_copy_complete,
+    esp_err_t error = esp_async_memcpy(view_copier, view_target() + offset, (void *)source, length, view_copy_complete,
                                        NULL);
     if (error != ESP_OK) {
         view_copying = false;
@@ -571,19 +657,24 @@ static void view_copy_finish(void)
         /* Once per view: the copy as the CPU reads it (cache coherence check). */
         size_t offset = (size_t)view_frame.y * VIEW_STRIDE;
         size_t length = (size_t)view_frame.height * VIEW_STRIDE;
-        view_checked = memcmp(view_pixels + offset, view_frame.pixels + offset, length) == 0 ? 1 : -1;
+        view_checked = memcmp(view_target() + offset, view_frame.pixels + offset, length) == 0 ? 1 : -1;
         if (view_checked < 0) {
             ESP_LOGE(VIEW_TAG, "view copy GDMA: the view differs from the frame");
         }
     }
-    if (view != NULL) {
-        lv_area_t area = {view_frame.x, view_frame.y, view_frame.x + view_frame.width - 1,
-                          view_frame.y + view_frame.height - 1};
-        lv_obj_invalidate_area(view, &area);
-    }
+    view_publish(&view_frame);
     roundie_elf_draw4_done(&view_frame, elapsed_us(roundie_time_us(), view_copy_started));
 }
 #endif
+
+void roundie_launcher_exp_render_start(void)
+{
+#ifdef ESP_PLATFORM
+    if (view_copying && !atomic_load(&view_copied)) {
+        exp_counters.render_overlaps++;
+    }
+#endif
+}
 
 /* The system notification of a fired deadline (section 12.11): above the
  * application and every system control, until the user acknowledges it. */
@@ -661,6 +752,9 @@ static void view_delete(void)
         }
         if (!atomic_load(&view_copied)) {
             ESP_LOGE(VIEW_TAG, "view copy GDMA did not complete; view buffer kept");
+#if CONFIG_ROUNDIE_EXP_VIEW_DOUBLE
+            view_back = NULL;
+#endif
             view_pixels = NULL; /* never freed under the DMA */
         }
         view_copy_finish();
@@ -677,11 +771,16 @@ static void view_delete(void)
     view_block_sum_us = 0;
 #endif
     if (view != NULL) {
+        exp_counters.views++;
         lv_obj_delete(view);
         view = NULL;
     }
     free(view_pixels);
     view_pixels = NULL;
+#if defined(ESP_PLATFORM) && CONFIG_ROUNDIE_EXP_VIEW_DOUBLE
+    free(view_back);
+    view_back = NULL;
+#endif
 }
 
 /* ABI 4 draw: copies the submitted rectangle into the view. The view keeps
@@ -722,25 +821,47 @@ static void view_present(void)
             lv_canvas_set_buffer(view, view_pixels, ROUNDIE_UI_WIDTH, ROUNDIE_UI_HEIGHT, LV_COLOR_FORMAT_RGB565);
             lv_obj_set_pos(view, 0, 0);
             lv_obj_remove_flag(view, LV_OBJ_FLAG_CLICKABLE);
+#if defined(ESP_PLATFORM) && CONFIG_ROUNDIE_EXP_VIEW_DOUBLE
+            view_back = heap_caps_aligned_calloc(VIEW_ALIGNMENT, ROUNDIE_UI_HEIGHT, VIEW_STRIDE,
+                                                 MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            view_stale = (lv_area_t){0, 0, -1, -1};
+            if (view_back == NULL) {
+                ESP_LOGE(VIEW_TAG, "no memory for the second view buffer");
+            }
+#endif
         }
     }
     if (view != NULL && frame.x + frame.width <= ROUNDIE_UI_WIDTH && frame.y + frame.height <= ROUNDIE_UI_HEIGHT) {
 #ifdef ESP_PLATFORM
+        view_prepare(&frame);
         if (view_copy_start(&frame, started)) {
             view_dma_presents++;
+#if CONFIG_ROUNDIE_EXP_VIEW_HOLD
+            /* No render while the copy runs; the next frame is taken in the
+             * next pass, after this one's render. */
+            (void)xSemaphoreTake(view_done, pdMS_TO_TICKS(1000));
+            if (atomic_load(&view_copied)) {
+                view_copy_finish();
+            }
+#endif
             view_block(started);
             return;
         }
+        uint8_t *target = view_target();
+#else
+        uint8_t *target = view_pixels;
 #endif
         for (uint32_t row = 0; row < frame.height; row++) {
             uint32_t y = (uint32_t)frame.y + row;
-            memcpy(view_pixels + y * VIEW_STRIDE + (uint32_t)frame.x * 2U,
+            memcpy(target + y * VIEW_STRIDE + (uint32_t)frame.x * 2U,
                    frame.pixels + y * frame.stride + (uint32_t)frame.x * 2U, (size_t)frame.width * 2U);
         }
+#ifdef ESP_PLATFORM
+        view_publish(&frame);
+        view_block(started);
+#else
         lv_area_t area = {frame.x, frame.y, frame.x + frame.width - 1, frame.y + frame.height - 1};
         lv_obj_invalidate_area(view, &area);
-#ifdef ESP_PLATFORM
-        view_block(started);
 #endif
     }
     roundie_elf_draw4_done(&frame, elapsed_us(roundie_time_us(), started));

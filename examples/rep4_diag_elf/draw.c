@@ -28,7 +28,8 @@ REP4_MANIFEST(rep4_manifest, 0,
 #define TIMEOUT_US 12000000U
 #define SPRITE 64
 #define FAILED_NAMES 160U
-#define REPORT_BYTES 600U
+#define REPORT_BYTES 700U
+#define INTERVALS 600U
 
 static const rep_core_v1_t *core;
 static const rep_draw_service_v1_t *draw;
@@ -66,6 +67,8 @@ static struct {
 } diag;
 
 static char report[REPORT_BYTES];
+static uint32_t intervals[INTERVALS]; /* between FRAME_DONE events */
+static uint32_t interval_count;
 static uint32_t report_length;
 
 /* ---- text ------------------------------------------------------------- */
@@ -167,6 +170,20 @@ static void write_report(void)
     field("present_us_max", diag.present_us_max);
     field("copy_us_avg", (int64_t)(diag.copy_us / presented));
     field("copy_us_max", diag.copy_us_max);
+    for (uint32_t i = 1; i < interval_count; i++) {
+        uint32_t value = intervals[i];
+        uint32_t at = i;
+        for (; at > 0 && intervals[at - 1U] > value; at--) {
+            intervals[at] = intervals[at - 1U];
+        }
+        intervals[at] = value;
+    }
+    static const uint32_t percent[3] = {50, 95, 99};
+    static const char *const names[3] = {"interval_us_p50", "interval_us_p95", "interval_us_p99"};
+    for (uint32_t i = 0; i < 3U; i++) {
+        field(names[i], interval_count != 0 ? intervals[(interval_count * percent[i] + 99U) / 100U - 1U] : 0);
+    }
+    field("intervals", interval_count);
     text(report, sizeof(report), &report_length, "done=1\n");
     if (storage->write(instance, "draw.txt", report, report_length, &diag.report_write) != REP_OK) {
         log_line("DIAG draw report-write FAIL");
@@ -354,6 +371,8 @@ static void frame_done(const rep_event_v4_t *event)
     uint64_t now = now_us();
     if (diag.frames == 0) {
         diag.first_us = now;
+    } else if (interval_count < INTERVALS) {
+        intervals[interval_count++] = (uint32_t)(now - diag.last_us);
     }
     diag.last_us = now;
     diag.frames++;

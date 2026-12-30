@@ -19,7 +19,7 @@ TRACE_BY_FORMAT = {1: TRACE, 2: TRACE_V2, 4: TRACE_V4}
 
 
 def request(port, operation='PERF', timeout=4, allow_error=False):
-    if operation != 'PERF' and re.fullmatch(r'PERF [0-9]{1,10}|BATCH (?:4|12)|BENCH(?: [0-9]{2,4})?', operation) is None:
+    if operation != 'PERF' and re.fullmatch(r'PERF [0-9]{1,10}|BATCH (?:4|12)|BENCH(?: [0-9]{2,4}(?: P)?)?', operation) is None:
         raise DeviceError('invalid display diagnostic')
     if operation.startswith('PERF ') and int(operation[5:]) > 0xffffffff:
         raise DeviceError('cursor exceeds uint32')
@@ -60,9 +60,9 @@ def request(port, operation='PERF', timeout=4, allow_error=False):
     return result
 
 
-def bench(port, frames):
+def bench(port, frames, passive=False):
     """Bounded consecutive full frames; the period is GUI iteration end to end."""
-    request(port, f'BENCH {frames}')
+    request(port, f'BENCH {frames}' + (' P' if passive else ''))
     deadline = time.monotonic() + frames * 0.2 + 5
     while time.monotonic() < deadline:
         time.sleep(0.5)
@@ -88,10 +88,11 @@ def main():
     batch.add_argument('limit', type=int, choices=(4, 12))
     full = sub.add_parser('bench', help='consecutive full-frame period, 30..1000 frames')
     full.add_argument('frames', type=int)
+    full.add_argument('--passive', action='store_true', help='record only; an application draws')
     args = parser.parse_args()
     if args.command == 'bench':
         with open_serial(args.port) as port:
-            print(json.dumps(bench(port, args.frames), indent=2))
+            print(json.dumps(bench(port, args.frames, args.passive), indent=2))
         return
     operation = 'PERF' if args.command == 'status' else f'PERF {args.after}' if args.command == 'trace' else f'BATCH {args.limit}'
     with open_serial(args.port) as port:

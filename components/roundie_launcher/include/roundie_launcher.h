@@ -113,6 +113,16 @@ void roundie_launcher_set_gui_wake(void (*wake)(void));
  * an ABI 4 draw frame copy) and returns whether it woke a task. Without it
  * the GUI copies frames itself. */
 void roundie_launcher_set_gui_wake_from_isr(bool (*wake)(void));
+
+/* Experiment counters (experiments/perf), GUI task only: view frames
+ * presented, and LVGL renders started while a view copy was running. */
+typedef struct {
+    uint32_t presents;
+    uint32_t render_overlaps;
+    uint32_t views; /* views deleted */
+} roundie_launcher_exp_t;
+void roundie_launcher_exp_render_start(void);
+roundie_launcher_exp_t roundie_launcher_exp_counters(void);
 /* Quick settings, opened by a swipe down from the top edge of the home
  * application (docs/quick-settings.md). The actions run on the GUI task and
  * must not block. battery returns false without a valid charge reading;

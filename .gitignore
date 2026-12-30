@@ -36,3 +36,4 @@ __pycache__/
 # Core dumps hold RAM contents: never commit them.
 *.coredump
 coredump*.bin
+/build-exp/
