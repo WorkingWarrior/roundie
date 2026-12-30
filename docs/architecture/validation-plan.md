@@ -130,3 +130,21 @@ Open:
   (too few to compare rates). Cause unknown; samples are not masked. Evidence: `trace-archive/mic-spike-st6/`
   on asgard;
 - the alarm notification about 2 s after a deadline wake is the early wake margin (E4b, `docs/roadmap.md`).
+
+## 10. Known capture spike: tone dependence (2026-12-30)
+
+On `fe4bed3` the channel 0 spike of section 9 appeared in 5 of 10 captures with the diagnostic tone and in 0 of
+10 without it (peaks 44-50). It goes with playback during a recording, not with recording alone. That the
+playback path starting about 40 ms after the tone request causes it is a hypothesis.
+
+## 11. Stage 5 (network), host results
+
+N1 is merged with: one radio state published before the first driver call (ARCH-02), a failed teardown kept
+as a fault and retried (ARCH-03), a lost link winning over an address and events checked against the attempt's
+SSID (ARCH-05), an interface setup that can be repeated (ARCH-08), the N0 mbedTLS memory options (M1), and a
+`network` step in the sleep and restart transitions. `tests/test_network_service.c` runs the real service with
+a fake driver.
+
+Open: radio smoke on a board (needs the owner's hotspot), memory floor with TLS and REP4, ARCH-06 leases and
+deadlines (no caller until `http`), OTA admission (stage 6: the update block still does not wait). Stage 5
+does not enter `eabi` before stage 6.

@@ -1,0 +1,15 @@
+config ROUNDIE_NETWORK
+    bool "Wi-Fi on demand"
+    default n
+    help
+        The system's Wi-Fi station (docs/device-services.md section 12.14).
+        The radio runs only while something wants the network.
+
+config ROUNDIE_DEV_NETWORK
+    bool "RN1 development commands for Wi-Fi"
+    depends on ROUNDIE_NETWORK
+    default n
+    help
+        Store and remove networks, switch and connect over the development
+        serial port (tools/roundie_network.py). Passwords cross the cable
+        unencrypted and are never reported back.

@@ -27,6 +27,9 @@
 #include "roundie_power.h"
 #include "roundie_transition.h"
 #include "power_shared.h"
+#if CONFIG_ROUNDIE_NETWORK
+#include "roundie_network.h"
+#endif
 #if CONFIG_ROUNDIE_APP_RUNTIME
 #include "app_runtime.h"
 #include "roundie_elf.h"
@@ -46,6 +49,7 @@ static const char *TAG = "power";
 #define APP_STEP_MS 3000 /* unloading the home application */
 #define GUI_STEP_MS 10000 /* DMA idle and the finger off the panel */
 /* Touch INT must be high within a second after the GUI parked. */
+#define NETWORK_STEP_MS 3000
 #define WAKE_STEP_MS 1000
 
 /* Worker only: the one transition in progress. */
@@ -461,6 +465,50 @@ static void io_undo(void *context, uint32_t epoch)
     roundie_io_worker_resume();
 }
 
+#if CONFIG_ROUNDIE_NETWORK
+/* A network request never blocks a sleep or restart: the radio stops first. */
+static void network_block(uint32_t reason)
+{
+    roundie_network_block(reason, true);
+}
+
+static void sleep_network_request(void *context, uint32_t epoch)
+{
+    (void)context;
+    (void)epoch;
+    network_block(ROUNDIE_NETWORK_BLOCK_SLEEP);
+}
+
+static void restart_network_request(void *context, uint32_t epoch)
+{
+    (void)context;
+    (void)epoch;
+    network_block(ROUNDIE_NETWORK_BLOCK_RESTART);
+}
+
+static roundie_step_result_t network_poll(void *context, uint32_t epoch)
+{
+    (void)context;
+    (void)epoch;
+    step_refusal = ROUNDIE_POWER_REFUSED_BUSY; /* if the deadline passes */
+    return roundie_network_off() ? ROUNDIE_STEP_DONE : ROUNDIE_STEP_PENDING;
+}
+
+static void sleep_network_undo(void *context, uint32_t epoch)
+{
+    (void)context;
+    (void)epoch;
+    roundie_network_block(ROUNDIE_NETWORK_BLOCK_SLEEP, false);
+}
+
+static void restart_network_undo(void *context, uint32_t epoch)
+{
+    (void)context;
+    (void)epoch;
+    roundie_network_block(ROUNDIE_NETWORK_BLOCK_RESTART, false);
+}
+#endif
+
 /* Everything once more with the GUI parked, the wake source included. */
 static roundie_step_result_t wake_poll(void *context, uint32_t epoch)
 {
@@ -482,6 +530,9 @@ static roundie_step_result_t wake_poll(void *context, uint32_t epoch)
 static const roundie_step_t sleep_steps[] = {
     {"app", NULL, sleep_app_poll, app_undo, APP_STEP_MS},
     {"gui", gui_request, gui_poll, gui_undo, GUI_STEP_MS},
+#if CONFIG_ROUNDIE_NETWORK
+    {"network", sleep_network_request, network_poll, sleep_network_undo, NETWORK_STEP_MS},
+#endif
     {"io", io_request, io_poll, io_undo, ROUNDIE_IO_PARK_TIMEOUT_US / 1000},
     {"wake", NULL, wake_poll, NULL, WAKE_STEP_MS},
 };
@@ -489,6 +540,9 @@ static const roundie_step_t sleep_steps[] = {
 /* The restart itself stores settings and parks io_worker (main/restart.c). */
 static const roundie_step_t restart_steps[] = {
     {"app", NULL, restart_app_poll, app_undo, APP_STEP_MS},
+#if CONFIG_ROUNDIE_NETWORK
+    {"network", restart_network_request, network_poll, restart_network_undo, NETWORK_STEP_MS},
+#endif
 };
 
 /* A sleep that did not get as far as sleeping. */

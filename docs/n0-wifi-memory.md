@@ -2,7 +2,17 @@
 
 Spike `f506f52` (branch `claude/project-thread-qfvme1`, not merged), 600 mAh
 unit settings, temporary phone hotspot (credentials not recorded). Threshold:
-minimum free internal heap >= 65536 B in every boot. **Result: FAIL.**
+minimum free internal heap >= 65536 B in every boot. **Result of this first
+run: FAIL.**
+
+**Superseded: the rerun after the memory work PASSES** (same day, `eabi` with
+step 2 and the netspike patch, temporary phone hotspot). Lowest free internal
+heap `boot_min` 96 140 B on `rep` with a full REP4 run and 14 verified HTTPS
+GETs, 115 872 B on `rep-nodev` idle with 7 GETs; no `alloc_failed`, panic or
+watchdog. REP4 was 63/64: `memory stable across cycles` saw the radio being
+switched on and off ([audit §9.4](internal-heap-audit.md)). Full table:
+[memory-series.md](memory-series.md). The sections below record the first run
+and its analysis.
 
 | Run | Minimum internal free | REP4 alongside | alloc_failed, panic, WDT |
 |---|---|---|---|

@@ -76,6 +76,10 @@
 #include "roundie_elf_crash.h"
 #include "storage_mode_screen.h"
 #include "update_screen.h"
+#if CONFIG_ROUNDIE_NETWORK
+#include "network_console.h"
+#include "roundie_network.h"
+#endif
 #include "storage_import.h"
 #include "io_worker.h"
 #include "roundie_storage_io.h"
@@ -320,14 +324,24 @@ static bool microphone_write(void)
 
 /* A change that could not be stored is shown, not only logged: after a restart
  * the old value would return. */
+#if CONFIG_ROUNDIE_NETWORK
+static roundie_setting_t network_setting = {.write = roundie_network_store_switch};
+#endif
+
 static bool settings_persist(int64_t now_us)
 {
     roundie_setting_result_t alarms = roundie_setting_persist(&deadline_setting, now_us);
     roundie_setting_result_t microphone = roundie_setting_persist(&microphone_setting, now_us);
-    bool stored = alarms == ROUNDIE_SETTING_STORED && microphone == ROUNDIE_SETTING_STORED;
+    roundie_setting_result_t network = ROUNDIE_SETTING_STORED;
+#if CONFIG_ROUNDIE_NETWORK
+    network = roundie_setting_persist(&network_setting, now_us);
+#endif
+    bool stored = alarms == ROUNDIE_SETTING_STORED && microphone == ROUNDIE_SETTING_STORED &&
+                  network == ROUNDIE_SETTING_STORED;
 #if CONFIG_ROUNDIE_POWER
     /* Before a restart every change still missing is shown again. */
     if (alarms == ROUNDIE_SETTING_FAILED || microphone == ROUNDIE_SETTING_FAILED ||
+        network == ROUNDIE_SETTING_FAILED ||
         (!stored && now_us == INT64_MAX)) {
         roundie_power_battery_alert(ROUNDIE_POWER_ALERT_SETTING_NOT_SAVED);
     }
@@ -363,6 +377,21 @@ static void microphone_load(void)
     atomic_store(&microphone_on, stored != 0);
     roundie_audio_capture_set_hook(microphone_wake);
     roundie_audio_capture_set_allowed(stored != 0);
+}
+#endif
+
+#if CONFIG_ROUNDIE_NETWORK && CONFIG_ROUNDIE_APP_RUNTIME
+/* The user's Wi-Fi switch in quick settings; system_worker stores it. */
+static bool network_switch(bool toggle)
+{
+    bool enabled = roundie_network_enabled();
+    if (toggle) {
+        enabled = !enabled;
+        roundie_network_set_enabled(enabled);
+        roundie_setting_changed(&network_setting);
+        system_worker_wake();
+    }
+    return enabled;
 }
 #endif
 
@@ -839,6 +868,11 @@ static void poll_time_commands(int serial_fd, sensor_state_t *shared,
 #if CONFIG_ROUNDIE_DEV_OTA
                 if (strncmp(frame->line, "!RO1 ", 5) == 0) {
                     roundie_ota_command(frame->line, frame->discard);
+                } else
+#endif
+#if CONFIG_ROUNDIE_DEV_NETWORK
+                if (strncmp(frame->line, "!RN1 ", 5) == 0) {
+                    roundie_network_console(frame->line, frame->discard);
                 } else
 #endif
 #if CONFIG_ROUNDIE_DEV_AUDIO
@@ -2005,6 +2039,12 @@ void app_main(void)
         }
     }
 #endif
+#if CONFIG_ROUNDIE_NETWORK
+    /* Normal mode only: never in Safe Mode or USB storage mode. */
+    if (!roundie_recovery_active() && !storage_mode) {
+        (void)roundie_network_init();
+    }
+#endif
     /* Startup samples remain private until the complete board is published. */
     roundie_rtc_sample_t initial_rtc;
     roundie_battery_sample_t initial_battery;
@@ -2187,6 +2227,11 @@ void app_main(void)
     if (!recovery_screen && (ROUNDIE_BOARD_CAPABILITIES & ROUNDIE_BOARD_CAP_MICROPHONE) != 0) {
         roundie_launcher_gui_set_microphone(microphone_switch, roundie_audio_capture_active);
     }
+#if CONFIG_ROUNDIE_NETWORK
+    if (!recovery_screen && !storage_mode) {
+        roundie_launcher_gui_set_network(network_switch);
+    }
+#endif
 #endif
 
     if (storage_mode) {
@@ -2325,10 +2370,13 @@ void app_main(void)
         }
         static roundie_ota_status_t update;
         roundie_ota_snapshot(&update);
-        roundie_update_screen(state.display, !recovery_screen &&
-            (update.phase == ROUNDIE_OTA_RECEIVING || update.phase == ROUNDIE_OTA_VERIFYING ||
-             /* A failed activation ends the update: show the menu again. */
-             (update.phase == ROUNDIE_OTA_ACTIVATION_PENDING && update.last_error == ESP_OK)));
+        const bool updating = update.phase == ROUNDIE_OTA_RECEIVING || update.phase == ROUNDIE_OTA_VERIFYING ||
+            /* A failed activation ends the update: show the menu again. */
+            (update.phase == ROUNDIE_OTA_ACTIVATION_PENDING && update.last_error == ESP_OK);
+        roundie_update_screen(state.display, !recovery_screen && updating);
+#if CONFIG_ROUNDIE_NETWORK
+        roundie_network_block(ROUNDIE_NETWORK_BLOCK_UPDATE, updating);
+#endif
         int64_t handler_at = esp_timer_get_time();
         uint32_t next_timer_ms = lv_timer_handler();
         uint32_t handler_us = (uint32_t)(esp_timer_get_time() - handler_at);
