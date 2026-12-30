@@ -40,12 +40,11 @@ static atomic_uint_least32_t failed_allocation_caps;
 /* RS1 PHASE START/END: the lowest internal free heap inside one measured
  * phase. While a phase runs, the IDF monitor makes
  * heap_caps_get_minimum_free_size() return the phase's minima; PHASE END
- * restores the since-boot ones. internal_min stays the since-boot figure: it
- * is exact with phase 0 and an upper bound while a phase runs, so gates read
- * it only with phase 0. System worker only. */
+ * restores the since-boot ones. HEALTH reports internal_min and psram_min as 0
+ * while a phase runs, so no gate can pass on a phase figure. System worker
+ * only. */
 static bool phase_active;
-static size_t phase_boot_min; /* internal_min when the phase started */
-static size_t phase_min;      /* of the last ended phase; 0 before the first */
+static size_t phase_min; /* of the last ended phase; 0 before the first */
 
 static size_t internal_minimum(void)
 {
@@ -57,10 +56,8 @@ static esp_err_t phase_start(void)
     if (phase_active) {
         return ESP_ERR_INVALID_STATE;
     }
-    size_t boot_min = internal_minimum();
     esp_err_t error = heap_caps_monitor_local_minimum_free_size_start();
     if (error == ESP_OK) {
-        phase_boot_min = boot_min;
         phase_active = true;
     }
     return error;
@@ -110,12 +107,9 @@ static int append_health(char *response, size_t capacity, int length)
     if (length < 0 || (size_t)length >= capacity) {
         return -1;
     }
-    size_t boot_min = internal_minimum();
-    size_t current_phase_min = phase_min;
-    if (phase_active) {
-        current_phase_min = boot_min;
-        boot_min = boot_min < phase_boot_min ? boot_min : phase_boot_min;
-    }
+    size_t boot_min = phase_active ? 0 : internal_minimum();
+    size_t psram_boot_min = phase_active ? 0 : heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM);
+    size_t current_phase_min = phase_active ? internal_minimum() : phase_min;
     int added = snprintf(response + length, capacity - (size_t)length,
         ",\"uptime_us\":%lld,\"internal_min\":%zu,\"internal_largest\":%zu,"
         "\"dma_free\":%zu,\"dma_largest\":%zu,\"phase\":%u,\"phase_min\":%zu,"
@@ -130,7 +124,7 @@ static int append_health(char *response, size_t capacity, int length)
         phase_active ? 1U : 0U,
         current_phase_min,
         heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
-        heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM),
+        psram_boot_min,
         heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM),
         (unsigned long)atomic_load(&failed_allocations),
         (unsigned long)atomic_load(&failed_allocation_size),

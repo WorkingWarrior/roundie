@@ -68,6 +68,7 @@ Steps:
 import argparse
 import json
 import random
+import statistics
 import re
 import subprocess
 import sys
@@ -91,28 +92,24 @@ BENCH_ID = "org.roundie.rep4bench"
 
 
 # A small leak stays under the 2048 B spread of the stability check for many
-# cycles; its trend does not. Fixed before any run: more than 8 B per cycle.
-TREND_LIMIT_BYTES = 8.0
-TREND_MIN_SAMPLES = 6
-
-
-def slope(series):
-    """Theil-Sen: the median slope over all sample pairs, bytes per cycle."""
-    slopes = sorted((series[b] - series[a]) / (b - a)
-                    for a in range(len(series)) for b in range(a + 1, len(series)))
-    middle = len(slopes) // 2
-    return slopes[middle] if len(slopes) % 2 else (slopes[middle - 1] + slopes[middle]) / 2
+# cycles. Fixed before any run: over at least 20 cycles past the warm-up, the
+# median free memory of the last third is more than 192 B below that of the
+# first third (about 15 B per cycle). Slower leaks need a longer series.
+TREND_LOSS_BYTES = 192
+TREND_MIN_SAMPLES = 20
 
 
 def trend(series, warmup=1):
-    """A leak keeps going: free memory past the warm-up falls in both halves of
-    the series. A one-time allocation falls in one half only."""
+    """Loss of free memory from the first to the last third of the series. The
+    medians ignore single outliers; a few small one-time allocations stay under
+    the threshold."""
     steady = series[warmup:]
     if len(steady) < TREND_MIN_SAMPLES:
         return {"verdict": "insufficient", "samples": len(steady)}
-    halves = [slope(steady[:(len(steady) + 1) // 2]), slope(steady[len(steady) // 2:])]
-    return {"verdict": "leak" if all(h < -TREND_LIMIT_BYTES for h in halves) else "stable",
-            "bytes_per_cycle": [round(h, 1) for h in halves], "samples": len(steady)}
+    third = len(steady) // 3
+    loss = statistics.median(steady[:third]) - statistics.median(steady[-third:])
+    return {"verdict": "leak" if loss > TREND_LOSS_BYTES else "stable", "lost_bytes": loss,
+            "samples": len(steady)}
 
 
 class Runner:
@@ -249,9 +246,15 @@ class Runner:
         unloaded = self.wait_state({"UNLOADED", "UNLOAD_BLOCKED"}, 15)
         # Never expected, whatever the scenario: a lost event, or a record,
         # handle or operation still owned after the stop.
-        if unloaded.get("dropped", 0) != 0 or unloaded.get("leaked", 0) != 0:
+        # Operations detached at the stop must end on their own.
+        ops = unloaded.get("ops", 0)
+        deadline = time.monotonic() + 10
+        while ops != 0 and time.monotonic() < deadline:
+            time.sleep(0.2)
+            ops = self.status().get("ops", 0)
+        if ops != 0 or unloaded.get("dropped", 0) != 0 or unloaded.get("leaked", 0) != 0:
             self.record(f"instance {instance} lost or leaked", False, dropped=unloaded.get("dropped"),
-                        leaked=unloaded.get("leaked"))
+                        leaked=unloaded.get("leaked"), ops_left=ops)
         return stopped, unloaded, time.monotonic() - started
 
     @staticmethod
@@ -263,7 +266,7 @@ class Runner:
                 "before": status["before"], "relocated": status["relocated"], "during": status["during"],
                 "after": status["after"], "callback_max_us": status["callback_max_us"],
                 "latency_max_us": status["latency_max_us"], "over_budget": status["over_budget"],
-                "coalesced": status["coalesced"], "dropped": status["dropped"], "leaked": status["leaked"],
+                "coalesced": status["coalesced"], "dropped": status["dropped"], "leaked": status.get("leaked"),
                 "rejected": status["rejected"], "load_us": status["load_us"],
                 "unload_us": status["unload_us"], "init_us": status["init_us"],
                 "suspend_us": status["suspend_us"], "resume_us": status["resume_us"],

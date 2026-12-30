@@ -147,7 +147,10 @@ separate decision. No partition-table change.
   image +7,324 B. Gate measurements on `rep` images are therefore
   conservative for `rep-nodev`.
 - **Panic path.** The panic handler writes Flash before the restart; the crash
-  record is stored first (`--wrap=esp_panic_handler`).
+  record is stored first (`--wrap=esp_panic_handler`), and only for the first
+  panic of a boot, so a fault during the dump does not replace it. An exception
+  frame in the executor's guard page may make the dump itself fault (from
+  source, not reproduced); the record is kept.
 - **Board verification: PENDING.** A decoded dump from the fault_elf `store`
   and `stack` cases (the `stack` case may leave the stack pointer in the guard
   page), its size, the time to restart, no watchdog report during the write,

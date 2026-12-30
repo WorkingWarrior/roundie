@@ -22,6 +22,8 @@ class Unsupported(DeviceError):
 
 
 def parse(values):
+    if len(values) == 14:  # images before the migration: five dead counters follow
+        values = values[:len(FIELDS)]
     if len(values) != len(FIELDS) or any(type(v) is not int or not 0 <= v <= 0xffffffff for v in values):
         raise ValueError("counters")
     return dict(zip(FIELDS, values))

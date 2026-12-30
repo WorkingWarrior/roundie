@@ -951,6 +951,21 @@ static void test_refusals_and_leaks(void)
     rep4_core_end(&core);
     assert(core.leaked == 0 && core.admission_refused == 1);
 
+    /* Injected: a timer slot left open after its handle was closed, and a
+     * completion too large to deliver. */
+    rep4_core_begin(&core, 2, &manifest);
+    assert(rep4_core_timer_start(&core, 0, 50000, 0, &timers[0]) == REP_OK);
+    rep4_timer_t stale = core.timers[0];
+    assert(rep4_core_handle_close(&core, timers[0]) == REP_OK);
+    core.timers[0] = stale;
+    uint8_t large[REP_EVENT_DATA_SIZE + 1] = {0};
+    assert(rep4_core_op_finish(&core, 1, 0, 0, large, sizeof(large), 0) == REP_ERR_INVALID);
+    assert(core.events.total_lost == 1);
+    (void)rep4_core_stop(&core);
+    assert(core.leaked == 1);
+    rep4_core_end(&core);
+    core.leaked = 0;
+
     /* Injected: a reserved record nothing owns. */
     rep4_core_begin(&core, 2, &manifest);
     uint32_t orphan = 0;

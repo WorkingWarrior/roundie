@@ -622,6 +622,7 @@ int32_t rep4_core_op_finish(rep4_core_t *core, uint32_t token, int32_t status, u
                             const void *payload, uint32_t length, int64_t now_us)
 {
     if (length > REP_EVENT_DATA_SIZE || (length != 0 && payload == NULL)) {
+        core->events.total_lost++; /* a service bug: this completion never arrives */
         return REP_ERR_INVALID;
     }
     rep4_op_t *op = op_by_token(core, token);
@@ -802,6 +803,25 @@ static uint32_t still_owned(const rep4_core_t *core)
     return count + rep4_handles_count(&core->handles, core->instance);
 }
 
+/* A timer or subscription slot still open although its handle is gone: close
+ * frees the slot, so nothing would ever release its record. */
+static uint32_t orphan_slots(const rep4_core_t *core)
+{
+    uint32_t count = 0;
+    uint32_t resource = 0;
+    for (uint32_t i = 0; i < REP4_TIMER_SLOTS; i++) {
+        count += core->timers[i].open &&
+            rep4_handles_lookup(&core->handles, core->instance, core->timers[i].handle, REP4_HANDLE_TYPE_TIMER,
+                                &resource) != REP_OK ? 1U : 0U;
+    }
+    for (uint32_t i = 0; i < REP4_SUB_SLOTS; i++) {
+        count += core->subs[i].open &&
+            rep4_handles_lookup(&core->handles, core->instance, core->subs[i].handle, REP4_HANDLE_TYPE_SUBSCRIPTION,
+                                &resource) != REP_OK ? 1U : 0U;
+    }
+    return count;
+}
+
 uint32_t rep4_core_stop(rep4_core_t *core)
 {
     if (core->phase == REP4_PHASE_IDLE) {
@@ -814,6 +834,7 @@ uint32_t rep4_core_stop(rep4_core_t *core)
             op_drop_handle(core, op);
         }
     }
+    core->leaked += orphan_slots(core);
     uint32_t closed = 0;
     rep_handle_t handle = 0;
     while (rep4_handles_next_owned(&core->handles, core->instance, &handle)) {

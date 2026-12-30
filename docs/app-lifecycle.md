@@ -89,10 +89,11 @@ prevent them. Deterministic host tests in `tests/test_elf.c`
 (`budget_tests`) cover the boundaries and a series of expensive callbacks.
 
 Event and resource accounting is part of `RE1 STATUS`, per instance:
-`dropped` (a post that found no record: a lost event), `rejected` (admission
-refused at a quota or a full table: expected), `coalesced`, `queue` (pending
-now) and `leaked` (records, handles or operations still owned after stop).
-`dropped` and `leaked` are zero in correct firmware.
+`rejected` (ABI 4 core admission refused at a quota or a full table:
+expected), `coalesced`, `queue` (pending now) and `ops` (occupied operation
+slots), and since boot `dropped` (lost posts and completions) and `leaked`
+(core resources still owned at a stop). `dropped` and `leaked` are zero in
+correct firmware.
 
 `!RE1 <id> BUDGET` (development diagnostics, read-only) replies with
 `{"budget":[…],"boot":[…]}`: nine counters each, in the field order of

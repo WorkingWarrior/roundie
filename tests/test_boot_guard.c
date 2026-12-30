@@ -660,7 +660,7 @@ int main(void)
     /* PHASE: the phase minimum apart from the since-boot one. */
     assert(command("PHASE START", false));
     assert(strstr(response, "\"phase\":1,") != NULL && strstr(response, "\"phase_min\":100000") != NULL);
-    assert(strstr(response, "\"internal_min\":90000,") != NULL);
+    assert(strstr(response, "\"internal_min\":0,") != NULL && strstr(response, "\"psram_min\":0,") != NULL);
     assert(!command("PHASE START", false));
     heap_minimum = 95000; /* a dip inside the phase, above the boot minimum */
     assert(command("PHASE END", false));

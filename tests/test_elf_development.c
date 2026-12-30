@@ -34,7 +34,7 @@ bool roundie_ui_inject_value(uint32_t generation, uint32_t widget, int32_t value
 static char digest_hex[65];
 void roundie_elf_budget(roundie_elf_budget_t *instance, roundie_elf_budget_t *boot)
 {
-    roundie_elf_budget_t counters = {42, 9, {1, 2, 3, 2, 1}, 150000, 60000, 8, 2, 1, 3, 4294967295U};
+    roundie_elf_budget_t counters = {42, 9, {1, 2, 3, 2, 1}, 150000, 4294967295U};
     if (instance != NULL) {
         *instance = counters;
     }
@@ -227,8 +227,8 @@ int main(int argc, char **argv)
     assert(command("STATUS") == ESP_OK && allow);
     assert(command("RESOURCES") == ESP_OK);
     assert(command("BUDGET") == ESP_OK);
-    assert(strcmp(response, "\n!RE1 12345678 0 {\"budget\":[42,9,1,2,3,2,1,150000,60000,8,2,1,3,4294967295],"
-                  "\"boot\":[42,4294967295,1,2,3,2,1,150000,60000,8,2,1,3,4294967295]}\n") == 0);
+    assert(strcmp(response, "\n!RE1 12345678 0 {\"budget\":[42,9,1,2,3,2,1,150000,4294967295],"
+                  "\"boot\":[42,4294967295,1,2,3,2,1,150000,4294967295]}\n") == 0);
     assert(command("BUDGET x") != ESP_OK); /* Only the exact command reads counters. */
     /* Generation parsing of the lifecycle commands. */
     assert(command("STOP 4294967296") == ESP_ERR_INVALID_ARG);

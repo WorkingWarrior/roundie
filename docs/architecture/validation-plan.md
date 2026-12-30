@@ -30,11 +30,15 @@ At the end of the migration: REP4 and the 10 minute all-services run.
 | Criterion | Rule | Proven to detect by |
 |---|---|---|
 | `boot_min >= 65536` | unchanged; `internal_min` of RS1 HEALTH read with `phase` 0 | unchanged |
-| per-phase figures | `RS1 PHASE START`/`END` gives `phase_min`; HEALTH also reports largest block, DMA free and largest, PSRAM | host test (`test_boot_guard`) |
-| per owner and lifetime | after stop: SDK bytes 0, outstanding 0, `leaked` 0 (records, handles, operations), `dropped` 0; DETACHED work checked when it ends | injected orphan record and lost post (`test_rep4_core`, `test_rep4_events`), injected counters in the runner (`test_run_rep4_diag`) |
-| expected refusal vs loss | `rejected` counts admission refusals at a quota; `dropped` counts lost events | same |
+| per-phase figures | `RS1 PHASE START`/`END` gives `phase_min`; during a phase `internal_min` and `psram_min` read 0; HEALTH also reports largest block, DMA free and largest, PSRAM | host test (`test_boot_guard`) |
+| per owner and lifetime | after stop: SDK bytes 0, outstanding 0, core `leaked` 0, `dropped` 0; `ops` (DETACHED included) back to 0 within 10 s | injected orphan record, orphan slot and oversized completion (`test_rep4_core`, `test_rep4_events`), injected counters and a stuck operation in the runner (`test_run_rep4_diag`) |
+| expected refusal vs loss | `rejected` counts this instance's ABI 4 core refusals (timers, subscriptions, operations, heap quota); `dropped` counts lost posts and completions since boot | same |
 | global heap across cycles | kept: spread within 2,048 B in comparable states | existing |
-| global heap trend | falls by more than 8 B per cycle in both halves of the series (6 or more cycles after warm-up) | injected 32 B per cycle leak that the spread check misses |
+| global heap trend | 20 or more cycles after warm-up: median free of the last third more than 192 B under the first third | injected 32 B per cycle and 100 B per 5 cycles leaks; one-time steps and noise pass |
+
+Not covered: service-owned leases and sessions are not in `leaked` (holds are checked through `ack`, widgets
+through UI STATUS); service `BUSY`/`LIMIT` results are not counted; leaks under about 15 B per cycle need a
+longer series.
 
 `CONFIG_HEAP_TASK_TRACKING` is not used (Interrupt WDT panic, `docs/internal-heap-audit.md` §6).
 The frame-time limit is unchanged. Remaining criteria: [evidence/abi-tests.md](evidence/abi-tests.md) §4.

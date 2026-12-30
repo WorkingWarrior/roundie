@@ -96,22 +96,23 @@ class MotionRecoveryTests(unittest.TestCase):
 
 
 class TrendTests(unittest.TestCase):
-    def test_stable_series_and_one_step_pass(self):
-        self.assertEqual(run_rep4_diag.trend([200000] * 10)["verdict"], "stable")
-        # A lazy one-time allocation is a step, not a leak.
-        self.assertEqual(run_rep4_diag.trend([200000] * 5 + [198000] * 5)["verdict"], "stable")
-        noisy = [200000, 200000, 199984, 200000, 200016, 200000, 199984, 200000, 200000, 200000]
-        self.assertEqual(run_rep4_diag.trend(noisy)["verdict"], "stable")
+    def verdict(self, series):
+        return run_rep4_diag.trend(series)["verdict"]
 
-    def test_injected_small_leak_is_found(self):
-        series = [200000 - 32 * cycle for cycle in range(10)]
-        self.assertLessEqual(max(series) - min(series), 2048)  # the spread check misses it
-        self.assertEqual(run_rep4_diag.trend(series), {"verdict": "leak", "bytes_per_cycle": [-32.0, -32.0], "samples": 9})
-        every_other = [200000 - 32 * (cycle // 2) for cycle in range(10)]
-        self.assertEqual(run_rep4_diag.trend(every_other)["verdict"], "leak")
+    def test_stable_series_and_one_time_steps_pass(self):
+        self.assertEqual(self.verdict([200000] * 21), "stable")
+        self.assertEqual(self.verdict([200000] * 7 + [199936] * 7 + [199872] * 7), "stable")
+        noisy = [200000, 200000, 199984, 200000, 200016, 200000, 199984] * 3
+        self.assertEqual(self.verdict(noisy), "stable")
+
+    def test_injected_small_leaks_are_found(self):
+        steady = [200000 - 32 * cycle for cycle in range(21)]
+        self.assertLessEqual(max(steady) - min(steady), 2048)  # the spread check misses it
+        self.assertEqual(self.verdict(steady), "leak")
+        self.assertEqual(self.verdict([200000 - 100 * (cycle // 5) for cycle in range(21)]), "leak")
 
     def test_too_few_cycles_are_not_judged(self):
-        self.assertEqual(run_rep4_diag.trend([200000, 190000, 180000])["verdict"], "insufficient")
+        self.assertEqual(self.verdict([200000 - 500 * cycle for cycle in range(20)]), "insufficient")
 
 
 class LostOrLeakedTests(unittest.TestCase):
@@ -123,7 +124,10 @@ class LostOrLeakedTests(unittest.TestCase):
                                                              report=str(Path(directory) / "r.json")))
             states = iter([{"state": 9}, {"state": 3, **counters}])
             with mock.patch.multiple(runner, control=lambda *arguments: None,
-                                     wait_state=lambda *arguments: next(states)), mock.patch("builtins.print"):
+                                     wait_state=lambda *arguments: next(states),
+                                     status=lambda: {"ops": counters.get("ops", 0)}), mock.patch("builtins.print"), \
+                    mock.patch.object(run_rep4_diag.time, "sleep", lambda seconds: None), \
+                    mock.patch.object(run_rep4_diag.time, "monotonic", side_effect=range(0, 1000, 4)):
                 runner.stop_unload(7)
             return results(runner)
 
@@ -133,6 +137,8 @@ class LostOrLeakedTests(unittest.TestCase):
     def test_injected_loss_and_leak_fail(self):
         self.assertEqual(self.stop_unload(dropped=1, leaked=0), {"instance 7 lost or leaked": "FAIL"})
         self.assertEqual(self.stop_unload(dropped=0, leaked=1), {"instance 7 lost or leaked": "FAIL"})
+        # A detached operation that never ends.
+        self.assertEqual(self.stop_unload(dropped=0, leaked=0, ops=1), {"instance 7 lost or leaked": "FAIL"})
 
 
 class MotionCycleLabelTests(unittest.TestCase):

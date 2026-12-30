@@ -410,9 +410,15 @@ class EnduranceRunner(m8.Runner):
             # Home already replaced it; the launcher relaunches home only after
             # a clean unload (launcher.c), which is the integrity evidence here.
             sample["superseded_by_home"] = True
-        for key in ("rejected", "dropped", "leaked", "over_budget"):
-            if unloaded[key] != before[key]:
-                problems.append(f"{name}: executor {key} {before[key]} -> {unloaded[key]}")
+        # dropped and leaked count since boot and are never expected, whichever
+        # instance the status now describes; rejected is per instance.
+        for key in ("dropped", "leaked"):
+            if unloaded.get(key, 0) != 0:
+                problems.append(f"{name}: executor {key} {unloaded[key]} since boot")
+        if ours and unloaded["rejected"] != 0:
+            problems.append(f"{name}: {unloaded['rejected']} admissions refused")
+        if unloaded["over_budget"] != before["over_budget"]:
+            problems.append(f"{name}: executor over_budget {before['over_budget']} -> {unloaded['over_budget']}")
         sample.update(instance=instance, lvgl_bytes=ui_after["lvgl_bytes"])
         self.latency["start_ms"].setdefault(name, []).append(sample["start_ms"])
         self.latency["close_ms"].setdefault(name, []).append(sample["close_ms"])

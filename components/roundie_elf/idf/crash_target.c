@@ -82,9 +82,14 @@ static inline uint32_t IRAM_ATTR guard_cache_fault(const roundie_elf_crash_stack
     return address;
 }
 
+/* Only the first panic of a boot is recorded: a fault while the first one is
+ * handled (for example during the core dump) must not replace it. */
+static DRAM_ATTR volatile bool panic_recorded;
+
 void IRAM_ATTR __wrap_esp_panic_handler(panic_info_t *info)
 {
-    if (info != NULL) {
+    if (info != NULL && !panic_recorded) {
+        panic_recorded = true;
         roundie_elf_crash_stack_t stack;
         roundie_elf_crash_executor_layout(&stack);
         roundie_elf_crash_fault_t fault = {

@@ -308,11 +308,10 @@ static bool writable_range(const void *pointer, uint32_t bytes)
  * operations from other tasks (section 8.2). */
 static rep4_core_t core4;
 static bool core4_ready;
-/* The core's totals run since boot; status reports this instance's share. */
+/* The core's totals run since boot; status reports this instance's share of
+ * the expected ones. */
 static uint32_t core4_coalesced_base;
-static uint32_t core4_lost_base;
 static uint32_t core4_refused_base;
-static uint32_t core4_leaked_base;
 
 static void core4_counters(roundie_elf_status_t *out)
 {
@@ -324,6 +323,7 @@ static void core4_counters(roundie_elf_status_t *out)
         out->events_coalesced = 0;
         out->events_rejected = 0;
         out->resources_leaked = 0;
+        out->ops_live = 0;
         return;
     }
     const rep4_event_queue_t *queue = &core4.events;
@@ -334,18 +334,17 @@ static void core4_counters(roundie_elf_status_t *out)
         }
     }
     out->queue_depth = pending;
-    out->events_dropped = queue->total_lost - core4_lost_base;
+    out->events_dropped = queue->total_lost; /* since boot: any value is a defect */
     out->events_coalesced = queue->total_coalesced - core4_coalesced_base;
     out->events_rejected = core4.admission_refused - core4_refused_base;
-    out->resources_leaked = core4.leaked - core4_leaked_base;
+    out->resources_leaked = core4.leaked; /* since boot, as dropped */
+    out->ops_live = rep4_core_op_count(&core4);
 }
 
 static void core4_counters_rebase(void)
 {
-    core4_lost_base = core4.events.total_lost;
     core4_coalesced_base = core4.events.total_coalesced;
     core4_refused_base = core4.admission_refused;
-    core4_leaked_base = core4.leaked;
 }
 
 static void core4_released(void);
@@ -515,6 +514,9 @@ static int32_t core4_alloc(uint32_t instance, uint32_t bytes, void **out)
     uint32_t quota = core4.limits.heap_quota_bytes;
     if (quota < CORE4_BLOCK_HEADER || bytes > quota - CORE4_BLOCK_HEADER ||
         bytes + CORE4_BLOCK_HEADER > quota - core4_heap_used) {
+        roundie_lock(&lock);
+        core4.admission_refused++;
+        roundie_unlock(&lock);
         return REP_ERR_LIMIT;
     }
     core4_block_t *block = roundie_elf_loader_alloc(CORE4_BLOCK_HEADER + bytes);
