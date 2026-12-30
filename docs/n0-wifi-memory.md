@@ -90,3 +90,55 @@ off free=78911 min=14648 largest=30720 psram=6266584
 started free=28907 min=14648 largest=15360 psram=6201476
 online free=28879 min=14648 largest=15360 psram=6200652
 ```
+
+## Analysis and variants (2026-12-30, cloud build, not measured)
+
+**Where it went** (from the lines above):
+
+| Step | Internal free | Cost |
+|---|---|---|
+| netif and event loop | 88383 -> 80215 | 8.2 KB, kept |
+| Wi-Fi init and start | 80215 -> 29627 | 50.6 KB, returned by deinit except about 1.3 KB |
+| TLS request | about 28.8 -> 18.8..23.3 KB | 5.6..10 KB while it runs |
+
+The low before Wi-Fi (55168 B against about 75 KB of the normal image)
+matches the spike image's 17.5 KB of extra static DIRAM (linker map: libphy
+8.5, libpp 3.8, net80211 and esp_wifi 1.8, other 3.4) plus the spike's 4 KB
+control task. It is the boot's own low, 33 KB under the free heap there, not
+a runtime use.
+
+**Variant 2** (`8345126` on `claude/project-thread-qfvme1`): static RX buffers 4,
+RX management buffers 2, no AMPDU, fewer TX buffers, no SoftAP, enterprise
+Wi-Fi or IPv6, and 47220 B of zero-initialised buffers in PSRAM. Verified on
+the built image (`nm`, linker map): static DIRAM 252474 -> 205210 B
+(-47264 B); the default `rep` image is byte-for-byte the same size and
+static DIRAM as before. `ESP_PHY_IRAM_OPT=n` saved nothing.
+
+Moved: about 28 KB of development diagnostic buffers (absent from
+`rep-nodev`) and about 19 KB of system state (ABI 4 core table, launcher and
+watch face status copies, package registry, UI command queue and objects).
+Selection, checked in the source: used from tasks only; no DMA, ISR, atomics,
+locks or semaphores inside. The `rep` profile runs XIP from PSRAM, where the
+[IDF guide](https://docs.espressif.com/projects/esp-idf/en/v6.1/esp32s3/api-reference/peripherals/spi_flash/spi_flash_concurrency.html)
+keeps the cache enabled during Flash writes; a non-XIP profile must not move
+them. Timing of the paths that now read PSRAM is not measured.
+
+**Prediction, not a measurement:** low under TLS = 14648 + 47264 (static) +
+3..11 KB (fewer buffers) = **about 65..73 KB**, against 65536. The full REP4
+suite never ran to the end with Wi-Fi, so its true low is unknown.
+
+| Variant | Expected low | Cost |
+|---|---|---|
+| Wi-Fi options only | 18..26 KB, fails | throughput |
+| Variant 2 (built) | 65..73 KB, thin margin | PSRAM 47 KB; dispatch gate to rerun if adopted |
+| Variant 2 + audio DMA and buffers allocated only while audio is used | about 23 KB more ([audit](internal-heap-audit.md) §5) | audio change; a sound and a request cannot overlap |
+| Only deferring Wi-Fi while audio plays | no gain | audio memory is allocated at boot |
+
+Already in place and not a lever: Wi-Fi, lwIP and mbedTLS heap in PSRAM,
+dynamic TLS buffers, Wi-Fi and lwIP IRAM options off, the HTTPS task stack in
+PSRAM. Not proposed: the LVGL pool in PSRAM (failed its test), lowering
+`SPIRAM_MALLOC_ALWAYSINTERNAL` (system-wide, unmeasured). Small unchecked
+reserves: worker stacks about 5 KB, `log_ring` 5.4 KB.
+
+**Recommendation:** measure variant 2 with the full REP4 suite. Below about
+70 KB, add the on-demand audio allocation before N1. The threshold stays.
