@@ -63,6 +63,8 @@ class ElfTests(unittest.TestCase):
                             "-DTEST_ELF_WRAP_IO", "-Wl,--wrap=roundie_io_opendir", "-Wl,--wrap=roundie_elf_op_finish",
                             "-o", executable], check=True)
             subprocess.run([executable, str(Path(probe) / "probe.app.elf")], check=True, timeout=20)
+            subprocess.run([executable, str(Path(probe) / "probe.app.elf"), "struct-size"], check=True,
+                           timeout=20)
             staging = str(Path(temporary) / "staging")
             staging_command = ["cc", "-std=gnu2x", "-Wall", "-Wextra", "-Werror", "-g",
                             "-fsanitize=address,undefined", "-ffunction-sections", "-Wl,--gc-sections",

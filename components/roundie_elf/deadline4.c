@@ -113,7 +113,7 @@ static int32_t deadline_arm_at(uint32_t instance, const char *key, uint32_t key_
 
 static int32_t deadline_read(uint32_t instance, const char *key, uint32_t key_length, rep_deadline_state_t *out)
 {
-    if (!roundie_elf_app_range(instance, out, sizeof(*out), true) || ((uintptr_t)out & 3U) != 0) {
+    if (!roundie_elf_struct_output(instance, out)) {
         return REP_ERR_INVALID;
     }
     char copy[REP_DEADLINE_KEY_MAX];
@@ -150,7 +150,7 @@ static int32_t deadline_cancel(uint32_t instance, const char *key, uint32_t key_
 
 static int32_t time_now(uint32_t instance, rep_time_t *out)
 {
-    if (!roundie_elf_app_range(instance, out, sizeof(*out), true) || ((uintptr_t)out & 3U) != 0) {
+    if (!roundie_elf_struct_output(instance, out)) {
         return REP_ERR_INVALID;
     }
     int32_t result = roundie_elf_caller_check(instance);

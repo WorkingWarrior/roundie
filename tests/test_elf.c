@@ -13,6 +13,7 @@
  * IDF/loader backend. No Xtensa code is executed on the host. */
 #include "roundie_audio.h"
 #include "../components/roundie_elf/manager.c"
+#include "roundie_elf_deadline.h"
 #include "roundie_elf_motion.h"
 #include "roundie_elf_audio.h"
 #include "../components/roundie_elf/audio4_state.h"
@@ -1434,6 +1435,7 @@ static int32_t input_event(uint32_t id, const rep_event_v4_t *event)
  * fails or the system withdraws permission from inside one. Modes 4 and 5 of
  * `mode` make its entry return no descriptor or one of another ABI. */
 #define ABI4_PLAIN 13U
+#define ABI4_STRUCT_SIZE 14U
 #define PLAIN_PERIOD_US 250000
 typedef enum {
     PLAIN_OK,
@@ -1527,6 +1529,9 @@ static int32_t abi4_init(const rep_context_v4_t *context)
     if (abi4_mode == ABI4_PLAIN) {
         return plain_init(id);
     }
+    if (abi4_mode == ABI4_STRUCT_SIZE) {
+        return REP_OK;
+    }
     if (abi4_mode == 1) {
         assert(core->alloc(id, 32, &abi4_data.kept) == REP_OK);
         return -5; /* destroy runs; the system frees the allocation */
@@ -1606,6 +1611,31 @@ static int32_t abi4_init(const rep_context_v4_t *context)
     return REP_OK;
 }
 
+/* G1: an output struct_size far beyond the application's memory is refused
+ * before anything is written; the firmware used to zero-fill that far. */
+static uint16_t struct_size_service;
+
+static int32_t struct_size_start(uint32_t id)
+{
+    const void *table = NULL;
+    assert(abi4_core->service_get(id, struct_size_service, 1, 0, &table) == REP_OK);
+    if (struct_size_service == REP_SVC_TIME) {
+        const rep_time_service_v1_t *time = table;
+        rep_time_t value = {.struct_size = 0x40000000U};
+        assert(time->now(id, &value) == REP_ERR_INVALID && value.struct_size == 0x40000000U);
+        value.struct_size = sizeof(value);
+        assert(time->now(id, &value) != REP_ERR_INVALID && value.struct_size == sizeof(value));
+    } else {
+        const rep_deadline_service_v1_t *deadline = table;
+        rep_deadline_state_t state = {.struct_size = 0x40000000U};
+        assert(deadline->read(id, "a", 1, &state) == REP_ERR_INVALID && state.struct_size == 0x40000000U);
+        state.struct_size = sizeof(state);
+        (void)deadline->read(id, "a", 1, &state);
+        assert(state.struct_size == sizeof(state));
+    }
+    return REP_OK;
+}
+
 static int32_t abi4_start(const rep_context_v4_t *context)
 {
     const rep_core_v1_t *core = abi4_core;
@@ -1617,6 +1647,9 @@ static int32_t abi4_start(const rep_context_v4_t *context)
     }
     if (abi4_mode == 12) {
         return REP_OK; /* optional callbacks absent: nothing to start */
+    }
+    if (abi4_mode == ABI4_STRUCT_SIZE) {
+        return struct_size_start(id);
     }
     const uint32_t min_period = abi4_data.limits.timer_min_period_us;
     if (abi4_mode == 6) {
@@ -1691,6 +1724,9 @@ static int32_t abi4_start(const rep_context_v4_t *context)
 static int32_t abi4_event(const rep_context_v4_t *context, const rep_event_v4_t *event)
 {
     abi4_calls[2]++;
+    if (abi4_mode == ABI4_STRUCT_SIZE) {
+        return REP_OK;
+    }
     if (abi4_mode == ABI4_PLAIN) {
         return plain_event(context);
     }
@@ -1749,6 +1785,9 @@ static int32_t abi4_event(const rep_context_v4_t *context, const rep_event_v4_t 
 static int32_t abi4_suspend(const rep_context_v4_t *context)
 {
     abi4_calls[3]++;
+    if (abi4_mode == ABI4_STRUCT_SIZE) {
+        return REP_OK;
+    }
     if (abi4_mode == ABI4_PLAIN) {
         return plain_callback(3, context);
     }
@@ -1764,6 +1803,9 @@ static int32_t abi4_suspend(const rep_context_v4_t *context)
 static int32_t abi4_resume(const rep_context_v4_t *context)
 {
     abi4_calls[4]++;
+    if (abi4_mode == ABI4_STRUCT_SIZE) {
+        return REP_OK;
+    }
     if (abi4_mode == ABI4_PLAIN) {
         return plain_callback(4, context);
     }
@@ -1793,6 +1835,9 @@ static int32_t abi4_stop(const rep_context_v4_t *context)
     const rep_core_v1_t *core = abi4_core;
     uint32_t id = context->instance;
     abi4_calls[5]++;
+    if (abi4_mode == ABI4_STRUCT_SIZE) {
+        return REP_OK;
+    }
     if (abi4_mode == ABI4_PLAIN) {
         return plain_callback(5, context);
     }
@@ -1909,6 +1954,9 @@ static int32_t abi4_stop(const rep_context_v4_t *context)
 static int32_t abi4_destroy(const rep_context_v4_t *context)
 {
     abi4_calls[6]++;
+    if (abi4_mode == ABI4_STRUCT_SIZE) {
+        return REP_OK;
+    }
     if (abi4_mode == ABI4_PLAIN) {
         return plain_callback(6, context);
     }
@@ -4647,9 +4695,43 @@ static void load_tests(void)
     assert(abi4_core->limits(plain_previous, &abi4_data.limits) == REP_ERR_INVALID);
 }
 
+static int64_t struct_size_clock(void)
+{
+    return esp_timer_get_time();
+}
+
+static void struct_size_tests(void)
+{
+    unsigned char *declared = malloc(fixture_size);
+    assert(declared != NULL);
+    memcpy(declared, fixture, fixture_size);
+    roundie_elf_info_t info;
+    char error[ROUNDIE_ELF_ERROR_SIZE];
+    assert(roundie_elf_validate(declared, fixture_size, &info, error));
+    size_t offset = info.manifest_offset + sizeof(rep4_manifest_header_t) + sizeof(rep4_service_decl_t);
+    rep4_service_decl_t declaration;
+    memcpy(&declaration, declared + offset, sizeof(declaration));
+    assert(declaration.service == REP_SVC_TIME);
+    const uint16_t services[] = {REP_SVC_TIME, REP_SVC_DEADLINE};
+    for (size_t i = 0; i < 2; i++) {
+        struct_size_service = services[i];
+        declaration.service = services[i];
+        memcpy(declared + offset, &declaration, sizeof(declaration));
+        abi4_load(ABI4_STRUCT_SIZE, declared, fixture_size);
+        uint32_t generation = status.instance;
+        assert(status.state == ROUNDIE_ELF_RUNNING && abi4_calls[1] == 1);
+        control_step(ROUNDIE_ELF_UNLOAD);
+        abi4_unloaded(generation);
+    }
+    free(declared);
+    puts("ABI4 output struct_size beyond the application: refused PASS; host only");
+}
+
 int main(int argc, char **argv)
 {
-    assert(argc == 2);
+    /* "struct-size": a second run with the time and deadline services, which
+     * the other cases expect to be absent. */
+    assert(argc == 2 || (argc == 3 && strcmp(argv[2], "struct-size") == 0));
     FILE *source = fopen(argv[1], "rb");
     assert(source != NULL);
     fixture_size = fread(fixture, 1, sizeof(fixture), source);
@@ -4669,9 +4751,18 @@ int main(int argc, char **argv)
     assert(roundie_elf_service_add(ABI4_TEST_SERVICE, 0, 0, &abi4_test_table, &abi4_test_ops));
     assert(roundie_elf_service_add(ABI4_HOOK_SERVICE, 0, 0, &abi4_second_table, &abi4_second_ops));
     roundie_elf_set_worker_wake(count_worker_wake);
+    if (argc == 3) {
+        static roundie_deadline_table_t retained;
+        static const roundie_elf_deadline_port_t port = {.clock_us = struct_size_clock};
+        roundie_elf_deadline4_configure(&port, &retained);
+    }
     assert(!roundie_elf_prepare()); /* Default denied: Safe Mode/pending boot. */
     roundie_elf_set_allowed(true);
     roundie_elf_bind_executor((void *)1);
+    if (argc == 3) {
+        struct_size_tests();
+        return 0;
+    }
     load_tests();
     assert(roundie_elf_prepare());
     assert(roundie_elf_execute(NULL, 0));
