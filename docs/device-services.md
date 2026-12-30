@@ -2323,9 +2323,19 @@ password ends a turn within seconds, so the list is tried again until the
 attempt has lasted 15 s. Then the state is `FAILED` until a new request, a
 changed list or the switch turned off and on. A connection lost while wanted
 starts a new attempt from the first network. A user that leaves before
-the connection is made stops the radio at once. The network interface and the
-event loop cannot be removed in ESP-IDF (8.2 KB), so they are created on the
-first radio start, and a boot that never connects does not pay for them.
+the connection is made stops the radio at once.
+
+A radio session leaves some allocations for good: the network interface and
+the event loop, which ESP-IDF cannot remove (about 8 KB), and one-time locks of
+the driver (about 0.6 KB). Made during the first session they split the largest
+internal block (127 -> 82 KB until restart, measured on `4a5184c`). So when the
+switch is on and a network is stored, they are made at boot, by creating the
+interface and initialising and removing the driver without starting the radio.
+The same happens when the first network is added later; that one time the
+largest block may stay smaller until the restart. With the switch off or no
+network at boot, nothing is created, and switching on later has the same
+one-time effect on the first session. The `tcpip` and event task stacks stay
+internal: ESP-IDF offers no setting to place them in PSRAM.
 
 #### 12.14.6 Credentials
 
@@ -2375,8 +2385,8 @@ free internal heap `boot_min` 96 140 B (`rep` with REP4 and HTTPS), 115 872 B
 with Wi-Fi.
 
 N1 adds 18 008 B of static DIRAM to the `rep` build (131 842 -> 149 850 B,
-linker map, the radio used or not), about 8 KB of heap from the first
-connection of a boot, and 491 KB of image (1 319 920 -> 1 810 864 B, slot 3.5 MiB). The driver's buffers and the
+linker map, the radio used or not), about 9 KB of heap when a network is
+stored, and 491 KB of image (1 319 920 -> 1 810 864 B, slot 3.5 MiB). The driver's buffers and the
 4 KB worker stack are held only while the radio runs. Not yet measured on a
 board.
 
@@ -2395,11 +2405,8 @@ image without Wi-Fi gets it back.
 ten instances; unchanged). The spike failed it because the radio was on in
 some cycles only. The production service meets it by construction:
 
-- the suite makes no request, so neither the radio nor the interface appears
-  during it;
-- `http` creates the interface when it admits an application with the
-  `NETWORK` permission, before that application's memory is first compared,
-  so the 8.2 KB is not a step between two instances;
+- the suite makes no request, so the radio never starts during it; the
+  interface exists from boot when a network is stored, not mid-suite;
 - for applications that do use the network (N4): when an instance stops and
   nobody else wants the network, `http` releases the radio at once, without
   the 10 s linger, and the instance counts as unloaded only after that

@@ -93,8 +93,7 @@ static void on_event(void *argument, esp_event_base_t base, int32_t id, void *da
     give();
 }
 
-/* Worker task, on the first radio start: ESP-IDF cannot remove the interface
- * and the event loop again, so boots that never connect do not get them. */
+/* Worker task, or prepare() while no worker can exist. */
 static bool netif_setup(void)
 {
     if (netif_ready) {
@@ -121,6 +120,39 @@ static bool netif_setup(void)
         ESP_LOGE(TAG, "interface: %s", esp_err_to_name(error));
     }
     return netif_ready;
+}
+
+static esp_err_t driver_init(void)
+{
+    wifi_init_config_t init = WIFI_INIT_CONFIG_DEFAULT();
+    init.nvs_enable = 0; /* this service owns the credentials */
+    return esp_wifi_init(&init);
+}
+
+/*
+ * What a radio session leaves allocated for good (the interface and the event
+ * loop, about 8 KB, and the driver's one-time locks) is created here, before a
+ * session, so that it does not end up in the middle of the free internal
+ * memory that the driver's buffers leave behind. The driver is initialised and
+ * removed again without starting the radio. No worker may run.
+ */
+static void prepare(void)
+{
+    static bool done;
+    if (done || !netif_setup()) {
+        return;
+    }
+    const int64_t started_us = esp_timer_get_time();
+    esp_err_t error = driver_init();
+    if (error == ESP_OK) {
+        error = esp_wifi_deinit();
+    }
+    done = error == ESP_OK;
+    if (done) {
+        ESP_LOGI(TAG, "prepared in %u ms", (unsigned)((esp_timer_get_time() - started_us) / 1000));
+    } else {
+        ESP_LOGW(TAG, "not prepared: %s", esp_err_to_name(error));
+    }
 }
 
 /* Worker task: connect to the stored network `index`. */
@@ -172,9 +204,7 @@ static esp_err_t radio_start(uint8_t index)
     if (!netif_setup()) {
         return ESP_FAIL;
     }
-    wifi_init_config_t init = WIFI_INIT_CONFIG_DEFAULT();
-    init.nvs_enable = 0; /* this service owns the credentials */
-    esp_err_t error = esp_wifi_init(&init);
+    esp_err_t error = driver_init();
     if (error != ESP_OK) {
         return error;
     }
@@ -317,6 +347,9 @@ esp_err_t roundie_network_init(void)
     /* The driver prints the SSID. */
     esp_log_level_set("wifi", ESP_LOG_ERROR);
     load();
+    if (atomic_load(&enabled) && store.count > 0) {
+        prepare();
+    }
     initialised = true;
     return ESP_OK;
 }
@@ -496,6 +529,15 @@ static esp_err_t change(const char *ssid, size_t ssid_length, const char *passwo
         take();
         store = *next;
         generation++;
+        /* The first network since boot: prepare before a worker can exist;
+         * claiming the worker keeps the switch from starting one meanwhile. */
+        if (atomic_load(&enabled) && store.count > 0 && !worker_running) {
+            worker_running = true;
+            give();
+            prepare();
+            take();
+            worker_running = false;
+        }
         kick();
         give();
     }
