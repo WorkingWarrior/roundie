@@ -23,6 +23,7 @@
  */
 
 #define SPIKE_CAPS (MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)
+#define SPIKE_DMA_CAPS (MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA)
 #define SPIKE_GOT_IP BIT0
 #define SPIKE_FAILED BIT1
 #define SPIKE_GET_DONE BIT2
@@ -30,12 +31,31 @@
 static const char *TAG = "netspike";
 static EventGroupHandle_t events;
 
+/*
+ * One line per boundary. "phase_min" is the low since the previous line, taken
+ * with the IDF local-minimum monitor; "boot_min" is the historical low since
+ * boot without that reset. Both add up per-region lows, which need not happen
+ * at the same moment. While a window is open, any other reader of the minimum
+ * (HEALTH) sees the window's value.
+ */
 static void report(const char *phase)
 {
-    ESP_LOGI(TAG, "phase=%s free=%u min=%u largest=%u psram_free=%u", phase,
-             (unsigned)heap_caps_get_free_size(SPIKE_CAPS), (unsigned)heap_caps_get_minimum_free_size(SPIKE_CAPS),
+    static bool monitoring;
+    const unsigned phase_min = monitoring ? (unsigned)heap_caps_get_minimum_free_size(SPIKE_CAPS) : 0;
+    const unsigned dma_phase_min = monitoring ? (unsigned)heap_caps_get_minimum_free_size(SPIKE_DMA_CAPS) : 0;
+    if (monitoring) {
+        (void)heap_caps_monitor_local_minimum_free_size_stop();
+    }
+    ESP_LOGI(TAG,
+             "phase=%s free=%u phase_min=%u boot_min=%u largest=%u dma_free=%u dma_phase_min=%u dma_largest=%u "
+             "psram_free=%u",
+             phase, (unsigned)heap_caps_get_free_size(SPIKE_CAPS), phase_min,
+             (unsigned)heap_caps_get_minimum_free_size(SPIKE_CAPS),
              (unsigned)heap_caps_get_largest_free_block(SPIKE_CAPS),
+             (unsigned)heap_caps_get_free_size(SPIKE_DMA_CAPS), dma_phase_min,
+             (unsigned)heap_caps_get_largest_free_block(SPIKE_DMA_CAPS),
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+    monitoring = heap_caps_monitor_local_minimum_free_size_start() == ESP_OK;
 }
 
 static bool ok(const char *step, esp_err_t error)
@@ -147,6 +167,7 @@ static void spike_task(void *argument)
     for (;;) {
         cycle();
         vTaskDelay(pdMS_TO_TICKS(10000));
+        report("idle_off");
     }
 }
 
