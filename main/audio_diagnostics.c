@@ -212,7 +212,7 @@ static esp_err_t mic_start(const char *arguments)
         }
         cursor = end + 1;
     }
-    if (mic.running || values[1] < 1 || values[1] > 2 || values[2] < 100 || values[2] > 10000 || values[0] > 48000) {
+    if (mic.running || values[1] < 1 || values[1] > 2 || values[2] < 100 || values[2] > 10000 || values[0] < 1000 || values[0] > 48000) {
         return ESP_ERR_INVALID_ARG;
     }
     memset(&mic, 0, sizeof(mic));
@@ -365,8 +365,11 @@ void roundie_audio_command(char *line, bool discard)
                 return;
             }
         } else if (strcmp(operation, "MICRESULT") == 0) {
-            mic_result(id);
-            return;
+            if (mic.rate != 0U) { /* 0: no recording was ever started */
+                mic_result(id);
+                return;
+            }
+            error = ESP_ERR_INVALID_STATE;
         } else if (strncmp(operation, "TONE ", 5) == 0) {
             char *end = NULL;
             long frequency = strtol(operation + 5, &end, 10);

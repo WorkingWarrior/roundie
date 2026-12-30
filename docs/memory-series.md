@@ -230,9 +230,13 @@ file and the images built with it are deleted.
   touch this path.
 - `i2s_channel_disable: the channel has not been enabled yet` is logged when
   the codec opens a capture, as on the baseline.
-- PENDING: the 250 ms start of a system alert. No diagnostic measures it.
+- The 250 ms start of a system alert, measured afterwards (log `sound start`,
+  request to the first samples written to I2S, one sample each): idle 53 ms,
+  preempting an application session (`audio_out`) 86 ms, during a recording
+  46 ms. It leaves out what the DMA already holds (6 x 960 B, at most 90 ms
+  at 16 kHz stereo). PASS.
 
 A first run was invalid: a malformed `MIC` command of the test script was
 refused, and `MICRESULT` with no recording then divided by zero
-(`main/audio_diagnostics.c`, `block_frames` = 0, present before this change),
-which left the board in safe mode. The rerun used valid commands.
+(`main/audio_diagnostics.c`, `block_frames` = 0, present before this change;
+fixed since: it now answers `ESP_ERR_INVALID_STATE`), which left the board in safe mode. The rerun used valid commands.
