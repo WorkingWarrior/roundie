@@ -209,3 +209,30 @@ FAIL (14 648 B) was with the old configuration.
 
 The board ends on `eabi` `rep` (0.3.273) in both slots; the Wi-Fi settings
 file and the images built with it are deleted.
+
+## Audio on demand (`9316af1`): PASS
+
+1.85B, 600 mAh, 2026-12-30, `rep`, fresh build directory; baseline `eabi`.
+
+- Idle internal free 204 891 -> 219 215 B (+14 324), largest block 131 072 ->
+  143 360 B. After recording and playback sessions it returns to
+  218 939..219 207 B. `alloc_failed` 0.
+- First recording after boot (24 000 samples), recording with the system
+  tone, playback through the diagnostic stream during recording, five
+  start/stop rounds, and a tone and recording with 32 KiB of internal memory
+  held: no codec error, no overrun, no panic. First chunk 389..430 ms
+  (baseline 398 ms). Tone level 608/555 (baseline 602/541).
+- REP4 services `audio_out` and `audio_in`, 2 cycles each: 10 PASS, 0 FAIL;
+  `audio_out` includes the system tone preempting an application session,
+  `audio_in` hears its own playback. Full REP4: 64/64.
+- A tone is refused (`ESP_ERR_INVALID_STATE`) while the diagnostic stream
+  plays; that stream is not an application session, and the change does not
+  touch this path.
+- `i2s_channel_disable: the channel has not been enabled yet` is logged when
+  the codec opens a capture, as on the baseline.
+- PENDING: the 250 ms start of a system alert. No diagnostic measures it.
+
+A first run was invalid: a malformed `MIC` command of the test script was
+refused, and `MICRESULT` with no recording then divided by zero
+(`main/audio_diagnostics.c`, `block_frames` = 0, present before this change),
+which left the board in safe mode. The rerun used valid commands.
