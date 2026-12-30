@@ -375,8 +375,9 @@ guard), draw frames, UI canvases, audio rings, TLS and Wi-Fi heap. Lowest free
 PSRAM seen with Wi-Fi: 6,167,504 B (M).
 
 DMA-capable memory and the largest block: the largest internal block fell to
-8,192 B under TLS (M, variant 1). The DMA-capable figures are not measured yet;
-`d297ff8` logs them.
+8,192 B under TLS (M, variant 1). After step 2, with HTTPS and REP4 (M,
+2026-12-30): largest block at least 59,392 B (also for DMA), lowest DMA-capable
+free 120,431 B.
 
 ### 9.2 Scenarios
 
@@ -392,7 +393,8 @@ DMA-capable memory and the largest block: the largest internal block fell to
 | Step 1 + Wi-Fi scan / with REP4 (N1) | 60,552 / lowest free 89,007 | M |
 | Step 2 `rep`, idle at 60 s / after REP4 | 171,532 / 171,248 (free 204,891) | M |
 | Step 2 + Wi-Fi scan + full REP4 | 102,660 (lowest free 137,991) | M |
-| Step 2 + Wi-Fi + HTTPS + full REP4 | about 96..100 K | E |
+| Step 2 + Wi-Fi + HTTPS + full REP4, `rep` | **96,140** (lowest free 128,171) | M, [memory-series.md](memory-series.md) |
+| Step 2 + Wi-Fi + HTTPS idle, `rep-nodev` | 115,872 (lowest free 147,903) | M |
 | Alarm or sound during HTTPS, OTA with network, USB storage with Wi-Fi | unknown | not measured |
 
 The boot-time minimum is an aggregate of per-region minima and need not have
@@ -431,9 +433,9 @@ scan -35.1 K, REP4 -3.6 K. Lowest simultaneous free memory was 92.6 K (89.0 K
 with REP4); `boot_min` is lower because it adds per-region lows from different
 moments. Both are reported; the gate stays on `boot_min`.
 
-Expected worst case (E): about 96..100 K after step 2 (HTTPS included),
-step 3 is dropped. The proposed reserve (9.3, about 124 K) is not reached by
-these estimates.
+Worst measured case after step 2, HTTPS included: `boot_min` 96,140 B, 30,604 B
+over the gate; step 3 is dropped. The proposed reserve (9.3, about 124 K) is
+not reached.
 
 Step 2 as built: the 48 KiB LVGL pool is allocated in PSRAM with XIP
 (`main/lvgl_pool`), static DIRAM 187,762 -> 139,010 B (build). During OTA
@@ -444,8 +446,19 @@ while that view is shown.
 **Step 2 measured (2026-12-30, [memory-series.md](memory-series.md)):** REP4
 64/64, OTA to VALID and an interrupted upload passed, GUI benchmark outside OTA
 within the 1.10 limit. The look of the update view is **PENDING** (needs eyes).
-HTTPS is not measured; with 5.6..10 K for TLS the estimate stays about
-93..97 K.
+HTTPS was measured later on the same day (table in 9.2).
+
+**REP4 63/64 with the network spike (from the saved logs):** the failed check,
+`diag memory stable across cycles`, compares free memory when each of ten
+instances starts, limit 2,048 B. The spike keeps switching Wi-Fi on and off, so
+the instances start in different states: internal free about 175.1 K with the
+driver released, 142.3 K with it started, 136.4 K with TLS open (PSRAM differs
+likewise). Within one state the internal figure differs by at most 60 B. After
+each release free internal memory returns to the same level for the whole run
+(13 releases over 380 s, 175,031..175,107 B, apart from one reading taken at
+170,607 B and recovered at the next); about 0.3 K is retained once after the
+first start. The same check passes without the spike. Not a leak; the criterion
+is unchanged, so the run stays 63/64.
 
 **The 33,215 B start-up "dip" is not an allocation (source, IDF fff9895c; not
 yet shown on a board).** `main_task` calls `heap_caps_enable_nonos_stack_heaps`,
@@ -509,12 +522,11 @@ globals were already in PSRAM.
 
 - **Light sleep and applications outside Home:** they do not block sleep.
   `roundie_launcher_park_home` ends any foreground application first
-  (`launcher.c`, M8-B). The comment in `power_manager.c` and
-  `power-manager.md` still say otherwise. Sleep is blocked by audio, an
+  (`launcher.c`, M8-B). Sleep is blocked by audio, an
   inhibitor or OTA. The application is not restored after wake. Light sleep
   keeps RAM, so pausing instead of unloading is possible, with a suspend
   event in the ABI.
-- **ELF input buffer:** PSRAM, held until unload (`executor.c`).
+- **ELF input buffer:** PSRAM, freed as soon as the load returns (`executor.c`).
 - **Legacy:** ABI 1-3 code is removed (232e859). Left: the `legacy` Flash
   profile (still the CMake default and built by CI), the ABI 3 data adoption,
   the widget bridge under `ui4`, and status fields that are always 0. Removing
