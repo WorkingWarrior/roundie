@@ -475,6 +475,12 @@ esp_err_t roundie_audio_init(roundie_board_t *board)
     status.init_step = "start";
     roundie_board_speaker_t speaker;
     esp_err_t error = roundie_board_speaker_start(board, ROUNDIE_AUDIO_SAMPLE_RATE, &speaker);
+    /* One failed I2C or I2S step must not mute the alarms until the next boot (F32). */
+    for (unsigned attempt = 1; error != ESP_OK && attempt < 3U; attempt++) {
+        ESP_LOGW(TAG, "Speaker start: %s at %s, retrying", esp_err_to_name(error), speaker.failed_step);
+        vTaskDelay(pdMS_TO_TICKS(100));
+        error = roundie_board_speaker_start(board, ROUNDIE_AUDIO_SAMPLE_RATE, &speaker);
+    }
     status.codec_ack = speaker.codec_ack;
     memcpy(status.codec_id, speaker.codec_id, sizeof(status.codec_id));
     if (error != ESP_OK) {

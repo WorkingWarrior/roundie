@@ -687,6 +687,30 @@ void roundie_board_wake_disarm(roundie_board_t *board)
     board->wake_armed = false;
 }
 
+/* A failed start leaves nothing behind, so it can be tried again (F32). */
+static void speaker_release(roundie_board_t *board, const audio_codec_ctrl_if_t *control,
+                            const audio_codec_data_if_t *data, const audio_codec_gpio_if_t *gpio,
+                            const audio_codec_if_t *codec, i2s_chan_handle_t transmit, i2s_chan_handle_t receive)
+{
+    if (codec != NULL) {
+        audio_codec_delete_codec_if(codec);
+    }
+    if (data != NULL) {
+        audio_codec_delete_data_if(data);
+    }
+    if (control != NULL) {
+        audio_codec_delete_ctrl_if(control);
+    }
+    if (gpio != NULL) {
+        audio_codec_delete_gpio_if(gpio);
+    }
+    board->codec_control = NULL;
+    if (receive != NULL) {
+        i2s_del_channel(receive);
+    }
+    i2s_del_channel(transmit);
+}
+
 /* Identity probe, then I2S, then the ES8311 through esp_codec_dev, as on the
  * 1.85B with this board's pins. Started once; nothing here is torn down. */
 esp_err_t roundie_board_speaker_start(roundie_board_t *board, uint32_t sample_rate,
@@ -757,7 +781,7 @@ esp_err_t roundie_board_speaker_start(roundie_board_t *board, uint32_t sample_ra
     const audio_codec_data_if_t *data = audio_codec_new_i2s_data(&i2s_config);
     const audio_codec_gpio_if_t *gpio = audio_codec_new_gpio();
     if (control == NULL || data == NULL || gpio == NULL) {
-        i2s_del_channel(transmit);
+        speaker_release(board, control, data, gpio, NULL, transmit, NULL);
         speaker->failed_step = "codec interfaces";
         return ESP_ERR_NO_MEM;
     }
@@ -771,14 +795,14 @@ esp_err_t roundie_board_speaker_start(roundie_board_t *board, uint32_t sample_ra
     };
     const audio_codec_if_t *codec = es8311_codec_new(&codec_config);
     if (codec == NULL) {
-        i2s_del_channel(transmit);
+        speaker_release(board, control, data, gpio, NULL, transmit, NULL);
         speaker->failed_step = "es8311";
         return ESP_FAIL;
     }
     esp_codec_dev_cfg_t device_config = {.dev_type = ESP_CODEC_DEV_TYPE_OUT, .codec_if = codec, .data_if = data};
     speaker->device = esp_codec_dev_new(&device_config);
     if (speaker->device == NULL) {
-        i2s_del_channel(transmit);
+        speaker_release(board, control, data, gpio, codec, transmit, NULL);
         speaker->failed_step = "codec device";
         return ESP_FAIL;
     }
