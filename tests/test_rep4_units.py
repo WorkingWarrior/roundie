@@ -30,6 +30,7 @@ UNITS = {
     "draw": ("tests/test_rep4_draw.c", "components/roundie_elf/draw4_state.c"),
     "ui": ("tests/test_rep4_ui.c", "components/roundie_elf/ui4_state.c"),
     "setting": ("tests/test_setting_persist.c",),
+    "transition": ("tests/test_transition.c", "components/roundie_power/transition.c"),
 }
 
 
@@ -43,6 +44,7 @@ class Rep4UnitTests(unittest.TestCase):
                                 "-I" + str(ROOT / "include"), "-I" + str(ROOT / "main"),
                                 "-I" + str(ROOT / "components/roundie_elf/include"),
                                 "-I" + str(ROOT / "components/roundie_board/include"),
+                                "-I" + str(ROOT / "components/roundie_power/include"),
                                 "-I" + str(ROOT / "components/roundie_audio/include"),
                                 "-I" + str(ROOT / "components/roundie_app_ui/include"),
                                 *(str(ROOT / source) for source in UNITS[name]), "-o", str(output)], check=True)
@@ -77,6 +79,9 @@ class Rep4UnitTests(unittest.TestCase):
 
     def test_deadline(self):
         self.run_unit("deadline")
+
+    def test_transition(self):
+        self.run_unit("transition")
 
     def test_setting(self):
         self.run_unit("setting")
