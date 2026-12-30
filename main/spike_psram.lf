@@ -1,0 +1,60 @@
+# Measurement spike N0 only: buffers moved to PSRAM to see what they give
+# back. Without CONFIG_ROUNDIE_NET_SPIKE nothing moves. Selection rule: plain
+# zero-initialised data used from tasks only (no ISR, DMA, atomics, locks or
+# semaphores inside). The rep profile runs XIP from PSRAM, so PSRAM stays
+# reachable during Flash writes.
+
+[mapping:spike_main]
+archive: libmain.a
+entries:
+    if ROUNDIE_NET_SPIKE = y:
+        gui_diagnostics:traces (extram_bss)
+        audio_diagnostics:mic_dump (extram_bss)
+        gauge_learning_service:telemetry (extram_bss)
+    else:
+        * (default)
+
+[mapping:spike_elf]
+archive: libroundie_elf.a
+entries:
+    if ROUNDIE_NET_SPIKE = y:
+        manager:core4 (extram_bss)
+    else:
+        * (default)
+
+[mapping:spike_launcher]
+archive: libroundie_launcher.a
+entries:
+    if ROUNDIE_NET_SPIKE = y:
+        launcher:status (extram_bss)
+        launcher:discovered (extram_bss)
+        render:model (extram_bss)
+    else:
+        * (default)
+
+[mapping:spike_packages]
+archive: libroundie_packages.a
+entries:
+    if ROUNDIE_NET_SPIKE = y:
+        manager:registry (extram_bss)
+    else:
+        * (default)
+
+[mapping:spike_ui]
+archive: libroundie_app_ui.a
+entries:
+    if ROUNDIE_NET_SPIKE = y:
+        bridge:commands (extram_bss)
+        render:objects (extram_bss)
+    else:
+        * (default)
+
+[mapping:spike_watchface]
+archive: libroundie_watchface.a
+entries:
+    if ROUNDIE_NET_SPIKE = y:
+        gui:report (extram_bss)
+        gui:listing (extram_bss)
+        store:status (extram_bss)
+    else:
+        * (default)

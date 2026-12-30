@@ -26,6 +26,7 @@
 #if CONFIG_ROUNDIE_APP_RUNTIME
 #include "app_runtime.h"
 #include "roundie_elf.h"
+#include "spike_bss.h"
 static bool deferred_safe_restart;
 static int64_t deferred_safe_deadline_us;
 #endif
@@ -605,7 +606,7 @@ void roundie_recovery_command(char *line, bool discard)
      * its widest (fault_app 63, version 32, labels 16, 10-digit counters, the
      * nine stacks) it is about 1370. 1024 dropped the whole reply when a field
      * grew. Below the 2048-byte TX ring; static: system worker only. */
-    static char response[1536];
+    static ROUNDIE_SPIKE_BSS char response[1536];
     int length_out = snprintf(response, sizeof(response),
         "\n!RS1 %s %d {\"safe\":%u,\"reason\":\"%s\",\"latch\":%lu,\"failures\":%lu,"
         "\"reset\":%lu,\"raw_reset\":%d,\"stage\":%lu,\"previous_stage\":%lu,"

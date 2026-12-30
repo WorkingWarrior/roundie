@@ -18,6 +18,7 @@
 #include "memory_probe.h"
 #include "stall_probe.h"
 #include "psa/crypto.h"
+#include "spike_bss.h"
 
 static esp_err_t transfer_command(const roundie_ota_command_t *command)
 {
@@ -156,9 +157,9 @@ static bool navigation_command(const char *operation, const roundie_ota_command_
         result = navigation_number(&end, &request) && *end == '\0' ?
             roundie_launcher_back(request) : ESP_ERR_INVALID_ARG;
     }
-    static roundie_launcher_status_t navigation;
+    static ROUNDIE_SPIKE_BSS roundie_launcher_status_t navigation;
     roundie_launcher_status(&navigation);
-    static char reply[1800];
+    static ROUNDIE_SPIKE_BSS char reply[1800];
     char name[ROUNDIE_PACKAGE_NAME * 2 + 1];
     json_text(name, navigation.selected_name);
     int length = snprintf(reply, sizeof(reply),
@@ -266,7 +267,7 @@ void roundie_package_command(char *line, bool discard)
     bool capacity = roundie_app_runtime_allowed() && roundie_storage_usage(&total, &used);
     /* Sole system-worker scratch: do not keep a 1900-byte reply frame on the
      * stack across nested LittleFS/PSA validation and commit calls. */
-    static char response[1900];
+    static ROUNDIE_SPIKE_BSS char response[1900];
     int count = snprintf(response, sizeof(response),
         "\n!RP1 %s %d {\"format\":1,\"allowed\":%u,\"busy\":%u,\"phase\":%u,"
         "\"session\":\"%08" PRIx32 "\",\"received\":%zu,\"total\":%zu,\"count\":%u,\"orphans\":%u,"
