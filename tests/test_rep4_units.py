@@ -29,6 +29,7 @@ UNITS = {
     "input": ("tests/test_rep4_input.c", "components/roundie_elf/input4_state.c"),
     "draw": ("tests/test_rep4_draw.c", "components/roundie_elf/draw4_state.c"),
     "ui": ("tests/test_rep4_ui.c", "components/roundie_elf/ui4_state.c"),
+    "setting": ("tests/test_setting_persist.c",),
 }
 
 
@@ -39,7 +40,8 @@ class Rep4UnitTests(unittest.TestCase):
                 output = Path(temporary) / f"{name}-{standard}"
                 subprocess.run(["cc", f"-std={standard}", "-O1", "-g", "-Wall", "-Wextra", "-Werror", "-pedantic", "-pthread",
                                 "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
-                                "-I" + str(ROOT / "include"), "-I" + str(ROOT / "components/roundie_elf/include"),
+                                "-I" + str(ROOT / "include"), "-I" + str(ROOT / "main"),
+                                "-I" + str(ROOT / "components/roundie_elf/include"),
                                 "-I" + str(ROOT / "components/roundie_board/include"),
                                 "-I" + str(ROOT / "components/roundie_audio/include"),
                                 "-I" + str(ROOT / "components/roundie_app_ui/include"),
@@ -75,6 +77,9 @@ class Rep4UnitTests(unittest.TestCase):
 
     def test_deadline(self):
         self.run_unit("deadline")
+
+    def test_setting(self):
+        self.run_unit("setting")
 
     def test_audio(self):
         self.run_unit("audio")

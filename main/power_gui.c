@@ -139,6 +139,8 @@ static void show_alert(uint8_t alert)
         "Test baterii:\nzbliża się koniec.\nPrzygotuj kabel USB.",
         "Koniec testu baterii.\nPodłącz USB.",
         "Test baterii przerwany.\nPodłącz USB.",
+        /* ROUNDIE_POWER_ALERT_SETTING_NOT_SAVED */
+        "Nie zapisano ustawienia.\nPo restarcie wróci\npoprzednia wartość.",
     };
     if (alert_box != NULL) {
         lv_obj_delete(alert_box);

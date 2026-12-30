@@ -49,7 +49,9 @@ bool roundie_power_request_timed_sleep(uint32_t limit_s);
 void roundie_power_set_worker_wake(void (*wake)(void));
 /* Once, by the GUI task before its loop: how the worker wakes it (E5b). */
 void roundie_power_set_gui_wake(void (*wake)(void));
+#define ROUNDIE_POWER_ALERT_SETTING_NOT_SAVED 4U
 /* System worker: show a battery alert (roundie_gauge_alert_t; 0 removes it).
+ * Also the notice of a setting that Flash did not take (F3).
  * A non-zero alert also turns the screen on. */
 void roundie_power_battery_alert(uint8_t alert);
 /* Any task: turns a screen that is off back on, as the battery alert does

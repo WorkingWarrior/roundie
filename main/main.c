@@ -68,6 +68,7 @@
 #include "roundie_launcher.h"
 #include "roundie_app_ui.h"
 #include "power_manager.h"
+#include "setting_persist.h"
 #include "gauge_diagnostics.h"
 #include "gauge_learning_service.h"
 #include "roundie_storage_mode.h"
@@ -207,20 +208,10 @@ static void deadline_alert(void)
 
 /* The wall-clock alarms in NVS. system_worker writes them: a flash write
  * must not run in the GUI task or in an application callback. */
-static atomic_bool deadline_store_dirty;
 static void system_worker_wake(void);
 
-static void deadline_changed(void)
+static bool deadline_write(void)
 {
-    atomic_store(&deadline_store_dirty, true);
-    system_worker_wake();
-}
-
-static void deadline_persist(void)
-{
-    if (!atomic_exchange(&deadline_store_dirty, false)) {
-        return;
-    }
     static roundie_deadline_store_t store;
     static roundie_deadline_store_t stored;
     roundie_elf_deadline4_export(&store);
@@ -242,6 +233,15 @@ static void deadline_persist(void)
     if (error != ESP_OK) {
         ESP_LOGE("deadline", "alarms not stored: %s", esp_err_to_name(error));
     }
+    return error == ESP_OK;
+}
+
+static roundie_setting_t deadline_setting = {.write = deadline_write};
+
+static void deadline_changed(void)
+{
+    roundie_setting_changed(&deadline_setting);
+    system_worker_wake();
 }
 
 static void deadline_load(void)
@@ -279,7 +279,8 @@ static void deadline_start(void)
 /* The user's microphone switch (section 7.1), kept in NVS across restarts.
  * system_worker writes it: the GUI task must not wait for flash. */
 static atomic_bool microphone_on = true;
-static atomic_bool microphone_dirty;
+static bool microphone_write(void);
+static roundie_setting_t microphone_setting = {.write = microphone_write};
 
 static void microphone_wake(void)
 {
@@ -293,17 +294,14 @@ static bool microphone_switch(bool toggle)
         allowed = !allowed;
         atomic_store(&microphone_on, allowed);
         roundie_elf_audio_in4_set_allowed(allowed);
-        atomic_store(&microphone_dirty, true);
+        roundie_setting_changed(&microphone_setting);
         system_worker_wake();
     }
     return allowed;
 }
 
-static void microphone_persist(void)
+static bool microphone_write(void)
 {
-    if (!atomic_exchange(&microphone_dirty, false)) {
-        return;
-    }
     nvs_handle_t handle;
     esp_err_t error = nvs_open("audio", NVS_READWRITE, &handle);
     if (error == ESP_OK) {
@@ -316,6 +314,23 @@ static void microphone_persist(void)
     if (error != ESP_OK) {
         ESP_LOGE("microphone", "switch not stored: %s", esp_err_to_name(error));
     }
+    return error == ESP_OK;
+}
+
+/* A change that could not be stored is shown, not only logged: after a restart
+ * the old value would return. */
+static void settings_persist(int64_t now_us)
+{
+    bool alarms = roundie_setting_persist(&deadline_setting, now_us) == ROUNDIE_SETTING_FAILED;
+    bool microphone = roundie_setting_persist(&microphone_setting, now_us) == ROUNDIE_SETTING_FAILED;
+#if CONFIG_ROUNDIE_POWER
+    if (alarms || microphone) {
+        roundie_power_battery_alert(ROUNDIE_POWER_ALERT_SETTING_NOT_SAVED);
+    }
+#else
+    (void)alarms;
+    (void)microphone;
+#endif
 }
 
 /* At boot, before any application or diagnostic can record. */
@@ -1045,6 +1060,12 @@ static void sensor_worker(void *argument)
                      atomic_load(&gui_lcd_errors));
             next_health_log_us = esp_timer_get_time() + 300000000;
         }
+#if CONFIG_ROUNDIE_APP_RUNTIME
+        /* On the change's wake, not at the next sample: a restart may follow. */
+        if (!roundie_recovery_active()) {
+            settings_persist(esp_timer_get_time());
+        }
+#endif
         if (esp_timer_get_time() < next_sample_us) {
             continue;
         }
@@ -1061,10 +1082,6 @@ static void sensor_worker(void *argument)
         roundie_board_battery_read(shared->board, &battery);
         power4_publish(&battery);
         roundie_wall_clock_poll(&rtc);
-#if CONFIG_ROUNDIE_APP_RUNTIME
-        deadline_persist();
-        microphone_persist();
-#endif
         if (rtc.state != last_rtc) {
             ESP_LOGI(TAG, "RTC %s, OS=%u, error=%s",
                      sensor_state_name(rtc.state), rtc.oscillator_stopped,
