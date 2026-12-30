@@ -195,7 +195,7 @@ static void execute(void *unused)
     if (!guarded) {
         ESP_LOGE("elf", "Executor stack guard unavailable; native applications are disabled");
     }
-    uint8_t *retained = NULL;
+    bool input_held = false; /* input_owned until the instance is gone */
     uint32_t wait_us = ROUNDIE_ELF_WAIT_NONE; /* submit() wakes after queueing */
     bool stepped_last = false; /* the hint came from roundie_elf_step() */
     loop_stats_t stats = {0};
@@ -238,7 +238,9 @@ static void execute(void *unused)
             } else {
                 roundie_elf_cancel_prepare();
             }
-            retained = request.bytes;
+            /* The loader copied all it needs; nothing points into the input. */
+            heap_caps_free(request.bytes);
+            input_held = true;
         }
         roundie_elf_status_t current;
         roundie_elf_status(&current);
@@ -266,7 +268,7 @@ static void execute(void *unused)
             }
         }
         roundie_elf_status(&current);
-        if (current.state == ROUNDIE_ELF_UNLOADED && retained != NULL) {
+        if (current.state == ROUNDIE_ELF_UNLOADED && input_held) {
             if (stats.yields > 0U) {
                 ESP_LOGI("elf", "Executor session: steps=%" PRIu32 " step_us=%" PRId64 " full_steps=%" PRIu32
                          " full_us=%" PRId64 " yields=%" PRIu32 " yield_us=%" PRId64 " yield_max_us=%" PRId64
@@ -283,8 +285,7 @@ static void execute(void *unused)
                          storage.kind, storage.total_us, storage.wait_us, storage.scan_us, storage.run_us,
                          storage.files);
             }
-            heap_caps_free(retained);
-            retained = NULL;
+            input_held = false;
             atomic_store(&input_owned, false);
             roundie_elf_worker_wake(); /* roundie_elf_busy() is now false (E5b) */
         }

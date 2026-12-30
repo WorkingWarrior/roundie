@@ -173,8 +173,10 @@ callback may return before shutdown. Executor-only guards prohibit recursion.
 **Decision:** every loaded state, including SUSPENDED and STOPPED, excludes OTA
 and development staging writes. Unload, rather than suspend, is necessary.
 The sole system worker serializes RE1 staging, RO1 mutations and RS1 policy.
-The input reservation remains busy until the executor frees its retained input,
-preventing another submission from overtaking completed teardown. OTA requests
+The executor frees the input file (PSRAM) as soon as the load returns, because
+the loader keeps no pointer into it; the `after` PSRAM figure therefore exceeds
+`before` by the file size. The input reservation stays busy until the instance
+is unloaded, preventing another submission from overtaking completed teardown. OTA requests
 cannot race new starts through a separate caller in the current integration.
 
 PENDING_VERIFY, failed self-test, non-STABLE BootGuard, active OTA and Safe Mode
