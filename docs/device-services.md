@@ -2338,14 +2338,51 @@ weakens expiry checks only.
 
 #### 12.14.8 Lifecycle and power
 
-- STOP: a `GET` is cancelled; a `POST` accepted before STOP still runs
-  detached (§8.3), bounded by its timeout, and its result is discarded.
-- SUSPEND: the request runs, completion is held.
-- Screen off: nothing changes.
-- Light sleep, OTA, USB storage mode, restart: the worker aborts the request
-  (also a detached `POST`) and stops the radio first. A request never blocks
-  an explicit sleep. No application stays loaded across sleep (V11).
-- Safe Mode never starts the network.
+A request is in one of three hands: its instance's (normal), the system's
+(**DETACHED**: the worker finishes it on the system's copies and delivers
+nothing) or nobody's (ended). For `http`, DETACHED is **best effort**: unlike
+an accepted storage write (§8.3), which sleep and OTA wait for, it is aborted
+by any event below that stops the network.
+
+| Event | `GET` | `POST` accepted before it | Radio |
+|---|---|---|---|
+| `cancel` | CANCEL_REQUESTED, completes as cancelled | the same; the body may already have left | unchanged |
+| handle closed (§8.2.1) | cancelled: a read has nothing left to deliver | DETACHED, keeps its own deadline | unchanged |
+| SUSPEND | runs; completion held | runs; completion held | unchanged |
+| STOP, instance end | cancelled (the same rule) | DETACHED, keeps its own deadline | unchanged |
+| screen off | runs | runs | unchanged |
+| last user gone | - | - | off after the 10 s linger (§12.14.5) |
+| Wi-Fi switched off by the user | ends as no network | aborted | stopped at once, no linger |
+| light sleep, OTA, USB storage mode, restart | aborted | aborted | stopped before the transition goes on |
+| Safe Mode | the network never starts | | |
+
+- **Instance end never waits for the radio** (§8.4 step 6). The instance owns
+  no radio state: its requests hold leases of the network service, and a
+  DETACHED `POST` keeps its lease until it ends.
+- A request never blocks an explicit sleep. A blocker cancels with its own
+  reason, never as a timeout.
+- Sleep, OTA and restart go on only after the service reports the radio off. A
+  stop that does not finish by its step's deadline aborts a sleep, refuses an
+  OTA, and lets a restart go on (a timeout is never "off").
+
+**Deadlines.** The outermost operation creates one absolute monotonic deadline
+(submit time plus the request's timeout; for a system user its own). Queue
+wait, radio start, association, DHCP, SNTP, DNS, TCP, TLS and the body all get
+that same deadline and none adds a total of its own.
+
+- A lease is taken with a deadline and ends with exactly one outcome: online,
+  failed (reason), cancelled or expired. Each lease expires on its own; a
+  connection attempt is bounded by the latest deadline among live leases.
+- With several stored networks, a network's turn is a share of the remaining
+  time with a floor, and the rotation starts at the last network that worked
+  and resumes where the previous attempt stopped, so a short deadline cannot
+  keep a later network from ever being tried.
+- Cancellation flows down (STOP, switch, sleep, OTA -> request -> lease).
+  Completion flows up only after the lower layer stopped touching the buffers.
+
+**Memory tests** compare samples only in a quiescent system: radio off and no
+DETACHED request, waited for with a bound. Not reaching it fails the test with
+a reason of its own. DETACHED requests are checked separately after they end.
 
 #### 12.14.9 Memory (estimate, not measured)
 

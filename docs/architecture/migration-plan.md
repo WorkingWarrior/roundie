@@ -22,6 +22,8 @@ owner's approval first.
 
 N1's own defects (ARCH-02, 03, 05 and the mbedTLS options) do not depend on the transition work and can be
 fixed on its branch with host tests at any time after approval. N1 merges at stage 5, not before.
+Its copy of `device-services.md` §12.14.9 (an instance counts as unloaded only after the radio is released) is
+superseded by §12.14.8 and must not come back with the merge.
 
 Temporary adapters: during stage 2 the old `phase`/`command` fields may mirror the step state;
 they are removed in the same stage.
