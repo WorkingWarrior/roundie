@@ -156,3 +156,28 @@ Independent review of stages 5-6 (`01364c3..72775d1`): no P0/P1; the four P2 fin
 (OFF published during a fault recovery, RN1 switch stored before init, restarts outside the transitions, no
 teardown retry while a block stayed set). For the hotspot smoke: stop time against the 3 s step and the host's
 BEGIN retries, and how fast a missing access point ends a turn.
+
+## 12. Stages 5-6 on the board (1.85B, `03b47cf`, 2026-12-30)
+
+PASS: boot, diagnostics 6/6 and an OTA with no network stored; online 6.4 s after a request (rssi -84); the
+switch off and on, also across a restart; five timed light sleeps (three online, two 10 ms after a connect
+request), the radio off before each; `OTA BEGIN` with the radio online refused once (503 `network`), accepted on
+the retry 0.2 s later, radio off until the new image was valid; a planned restart while online; no network name
+or password in 324 log files.
+
+Figures (internal heap, bytes): idle with a stored network free 184 195, min 150 700; radio on free 146 775,
+min 113 020. Largest block: 131 072 before stage 5, 118 784 with no network stored, 94 208 after the boot
+warm-up, 73 728 after the first connection (unchanged over five sessions), 65 536 lowest while connecting.
+
+Open:
+
+- floor with TLS and REP4 (row 5 of the migration plan) not measured: no TLS client exists before `http`, and
+  REP4 did not run with the radio on;
+- the warm-up does not keep the largest block whole. It leaves 28 allocations, 8 489 B (lwIP about 4 KB, the
+  event loop about 3.7 KB); two of 84 B sit far above the rest (`esp_phy` init, `eloop_init`) and may be what
+  splits the block (not confirmed). The further step at the first connection was not traced;
+- with no access point the state is `failed` after 17.3 s: 15 s is the least an attempt lasts (section
+  12.14.5), and the reason is not reported before leases exist (ARCH-06);
+- reconnection after a lost link was not exercised on the board.
+
+Evidence: `trace-archive/stage56-wifi-03b47cf/` on asgard.
