@@ -8,6 +8,7 @@
 #include "freertos/FreeRTOS.h"
 #include "roundie_ota_protocol.h"
 #include "roundie_watchface.h"
+#include "cold_bss.h"
 
 /* "!RF1 " + 8-character request id + space. */
 #define FRAME_HEADER 14U
@@ -80,8 +81,8 @@ void roundie_face_command(char *line, bool discard)
         }
     }
     /* Status and the reply frame are system-worker scratch, as in RP1. */
-    static roundie_watchface_status_t status;
-    static char response[1900];
+    static ROUNDIE_COLD_BSS roundie_watchface_status_t status;
+    static ROUNDIE_COLD_BSS char response[1900];
     roundie_watchface_status(&status);
     json_safe(status.preferred, sizeof(status.preferred));
     json_safe(status.active, sizeof(status.active));

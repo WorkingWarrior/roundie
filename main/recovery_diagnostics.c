@@ -23,6 +23,7 @@
 #endif
 #include "io_worker.h"
 #include "input_latency.h"
+#include "cold_bss.h"
 #if CONFIG_ROUNDIE_APP_RUNTIME
 #include "app_runtime.h"
 #include "roundie_elf.h"
@@ -605,7 +606,7 @@ void roundie_recovery_command(char *line, bool discard)
      * its widest (fault_app 63, version 32, labels 16, 10-digit counters, the
      * nine stacks) it is about 1370. 1024 dropped the whole reply when a field
      * grew. Below the 2048-byte TX ring; static: system worker only. */
-    static char response[1536];
+    static ROUNDIE_COLD_BSS char response[1536];
     int length_out = snprintf(response, sizeof(response),
         "\n!RS1 %s %d {\"safe\":%u,\"reason\":\"%s\",\"latch\":%lu,\"failures\":%lu,"
         "\"reset\":%lu,\"raw_reset\":%d,\"stage\":%lu,\"previous_stage\":%lu,"

@@ -10,6 +10,7 @@
 #include "roundie_app_ui.h"
 #include "roundie_elf.h"
 #include "roundie_launcher.h"
+#include "cold_bss.h"
 
 #define TRACE_COUNT 32U
 #define TRACE_FIELDS 33U
@@ -111,7 +112,7 @@ void roundie_gui_record(int64_t at_us, uint32_t pump_us, uint32_t handler_us,
     const roundie_gui_work_t *work, uint32_t errors, uint32_t isr_done)
 {
     /* GUI-only scratch, outside app_main's stack. */
-    static roundie_launcher_status_t nav;
+    static ROUNDIE_COLD_BSS roundie_launcher_status_t nav;
     roundie_launcher_status(&nav);
     uint32_t stack = uxTaskGetStackHighWaterMark(NULL);
     int64_t now_us = esp_timer_get_time();
@@ -249,7 +250,7 @@ bool roundie_gui_command(const char *operation, const char *id, int parsed)
     }
     /* One worker owns reply scratch. Serialize outside the lock. */
     static uint64_t trace[TRACE_FIELDS];
-    static char response[1400];
+    static ROUNDIE_COLD_BSS char response[1400];
     uint32_t oldest;
     uint32_t latest;
     uint64_t summary[14];

@@ -1,6 +1,6 @@
 /* ESP-IDF backend of the loader port (loader.h): espressif/elf_loader with a
- * strict symbol resolver, application heap in internal RAM. Moved unchanged
- * from manager.c. */
+ * strict symbol resolver. The application heap is in PSRAM, with no fallback
+ * to internal RAM. */
 #include "../loader.h"
 #include <inttypes.h>
 #include <string.h>
@@ -131,7 +131,7 @@ void roundie_elf_loader_phase(uint32_t phase)
 
 void *roundie_elf_loader_alloc(uint32_t bytes)
 {
-    return heap_caps_malloc(bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    return heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 }
 
 void roundie_elf_loader_free(void *pointer)

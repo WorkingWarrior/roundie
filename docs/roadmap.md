@@ -49,6 +49,13 @@ Długie próby planujemy tak, by nie blokowały implementacji: soak działa na p
 
 **Co może iść dalej mimo odroczonej bramki 72 h.** EABI-F (przegląd kontraktu, testy hosta i buildy) nie zależy od długiej próby. E6 może ruszyć po EABI-F; jego bramka sprzętowa jest osobna. Rzeczywiste zależności zostają: pełne GO E5b.2 wymaga soaku 72 h, a zamrożenie ABI 4 wymaga pełnej kwalifikacji wraz z walidacją współbieżności usług.
 
+## Priorytet P0: model pamięci (decyzja użytkownika, 2026-12-30)
+
+- Bez wymagań zgodności wstecznej ABI, również ABI 4.
+- Nowe funkcje (w tym E7 poza pomiarami) czekają, aż będzie zapas pamięci wewnętrznej; bramek nie obniżamy.
+- Kolejność, zyski i ryzyka: [internal-heap-audit.md §9](internal-heap-audit.md). Jeden krok naraz: pomiary, przeniesienia do PSRAM, pula LVGL w PSRAM, kod poza pamięcią wewnętrzną, audio na żądanie.
+- Nowe wymaganie: podczas aktualizacji firmware ekran pokazuje statyczny widok aktualizacji, a próg czasu klatki obowiązuje poza aktualizacją. Niezaimplementowane (krok 2).
+
 ## E0 — baza obu płytek i runner
 
 **Fakt.** Istnieją `RS1 HEALTH`, `RP1 PERF/BENCH` i skrypty prób sprzętowych. `BENCH` mierzy pracę GUI, z pomiarami DMA w diagnostyce, lecz sam nie mierzy scanoutu. Manager ma już korelację żądań po Web Serial. [Diagnostyka GUI](../main/gui_diagnostics.c) · [Runner sprzętowy](../tools/hardware_validation/README.md)

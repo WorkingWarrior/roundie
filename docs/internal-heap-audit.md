@@ -327,7 +327,7 @@ it), desktop equal to firmware.
   allocation is the working hypothesis) would show how much of the margin is
   real.
 
-## 9. Global memory model (2026-12-30, proposal, awaiting the owner)
+## 9. Global memory model (2026-12-30, order accepted by the owner)
 
 Basis: `eabi` c46a268; maps built from it (1.85B, `rep` and `rep-nodev`,
 ESP-IDF v6.1); N0 ([n0-wifi-memory.md](n0-wifi-memory.md)); the ten minute
@@ -428,6 +428,17 @@ or display error. The criterion is not changed afterwards. A new run is valid
 only against a product requirement approved first, proposed: during a firmware
 update the screen shows a static update view, and the frame-time gate applies
 outside updates.
+
+**Accepted (owner, 2026-12-30):** that requirement, and the order above with
+the LVGL pool before audio. The static view is part of step 2 and is not built
+yet.
+
+**Step 1, in progress:** the cold buffers of variant 2 (`main/psram_cold.lf`,
+`ROUNDIE_COLD_BSS`) and the SDK heap are in PSRAM. Open: the Wi-Fi options of
+variant 2 arrive with the network code; the loader reserve waits for the
+measured internal use of a launch; the SDK heap quota stays 4 KiB. PSRAM
+atomics need the IDF workaround (on by default for the firmware); application
+globals were already in PSRAM.
 
 ### 9.5 Related findings (from the source, not run on a board)
 

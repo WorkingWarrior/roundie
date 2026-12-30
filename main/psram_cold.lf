@@ -1,0 +1,60 @@
+# Cold system state in PSRAM (docs/internal-heap-audit.md section 9, step 1).
+# Selection rule: plain zero-initialised data used from tasks only; no ISR,
+# DMA, atomics, locks or semaphores inside. Only with XIP from PSRAM, where the
+# cache stays enabled during Flash writes. Function-local buffers use
+# ROUNDIE_COLD_BSS (main/cold_bss.h).
+
+[mapping:cold_main]
+archive: libmain.a
+entries:
+    if SPIRAM_XIP_FROM_PSRAM = y && SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY = y:
+        gui_diagnostics:traces (extram_bss)
+        audio_diagnostics:mic_dump (extram_bss)
+        gauge_learning_service:telemetry (extram_bss)
+    else:
+        * (default)
+
+[mapping:cold_elf]
+archive: libroundie_elf.a
+entries:
+    if SPIRAM_XIP_FROM_PSRAM = y && SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY = y:
+        manager:core4 (extram_bss)
+    else:
+        * (default)
+
+[mapping:cold_launcher]
+archive: libroundie_launcher.a
+entries:
+    if SPIRAM_XIP_FROM_PSRAM = y && SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY = y:
+        launcher:status (extram_bss)
+        launcher:discovered (extram_bss)
+        render:model (extram_bss)
+    else:
+        * (default)
+
+[mapping:cold_packages]
+archive: libroundie_packages.a
+entries:
+    if SPIRAM_XIP_FROM_PSRAM = y && SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY = y:
+        manager:registry (extram_bss)
+    else:
+        * (default)
+
+[mapping:cold_ui]
+archive: libroundie_app_ui.a
+entries:
+    if SPIRAM_XIP_FROM_PSRAM = y && SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY = y:
+        bridge:commands (extram_bss)
+        render:objects (extram_bss)
+    else:
+        * (default)
+
+[mapping:cold_watchface]
+archive: libroundie_watchface.a
+entries:
+    if SPIRAM_XIP_FROM_PSRAM = y && SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY = y:
+        gui:report (extram_bss)
+        gui:listing (extram_bss)
+        store:status (extram_bss)
+    else:
+        * (default)
