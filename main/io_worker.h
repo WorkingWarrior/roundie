@@ -29,6 +29,11 @@ void roundie_io_worker_forward(const char *line, bool discard);
  * roundie_io_worker_resume. */
 bool roundie_io_worker_park(int64_t timeout_us);
 void roundie_io_worker_resume(void);
+/* The same without waiting (a transition step): request a park, then ask
+ * whether io_worker is parked for that request; an older acknowledgement does
+ * not count. roundie_io_worker_resume withdraws it. */
+uint32_t roundie_io_worker_park_request(void);
+bool roundie_io_worker_parked(uint32_t epoch);
 
 /* Development builds only (CONFIG_ROUNDIE_DEV_ELF): io_worker stops serving for
  * stall_ms, feeding its watchdog, so tests can check that system_worker paths

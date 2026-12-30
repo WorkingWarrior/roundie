@@ -410,11 +410,15 @@ bool roundie_power_gui_poll(int64_t now_us, bool dma_idle, bool keep_display)
         apply_screen(false);
         roundie_power_sleep_entered(&policy);
         roundie_lock(&roundie_power_shared.lock);
-        roundie_power_shared.phase = SLEEP_PARKED;
-        roundie_power_shared.parked_at_us = now_us;
-        roundie_power_shared.state = policy.state;
+        /* The worker may have aborted meanwhile: its RESUMED stays. */
+        bool parked = roundie_power_shared.phase == SLEEP_PARK;
+        if (parked) {
+            roundie_power_shared.phase = SLEEP_PARKED;
+            roundie_power_shared.parked_at_us = now_us;
+            roundie_power_shared.state = policy.state;
+        }
         roundie_unlock(&roundie_power_shared.lock);
-        return false;
+        return !parked;
     }
 
     /* Taken only here: a pass that parks or resumes returns above (F2). */

@@ -25,6 +25,7 @@
 #include "recovery_diagnostics.h"
 #include "roundie_ota.h"
 #include "roundie_power.h"
+#include "roundie_transition.h"
 #include "power_shared.h"
 #if CONFIG_ROUNDIE_APP_RUNTIME
 #include "app_runtime.h"
@@ -41,14 +42,18 @@ static const char *TAG = "power";
 /* System worker half of the power manager: admission, light sleep, restarts
  * and the RW1 development commands. The GUI half is power_gui.c. */
 
+/* Step deadlines of a system transition (roundie_transition.h). */
+#define APP_STEP_MS 3000 /* unloading the home application */
+#define GUI_STEP_MS 10000 /* DMA idle and the finger off the panel */
 /* Touch INT must be high within a second after the GUI parked. */
-#define WAKE_SOURCE_WAIT_US 1000000
-/* Bound on unloading the home application before light sleep. */
-#define HOME_PARK_WAIT_US 3000000
+#define WAKE_STEP_MS 1000
 
-/* Worker only: first admission check of the pending sleep or restart request. */
-static int64_t sleep_requested_us;
-static int64_t command_requested_us;
+/* Worker only: the one transition in progress. */
+static roundie_transition_t transition;
+static command_t transition_command; /* COMMAND_NONE: light sleep */
+static roundie_power_refusal_t step_refusal; /* why a sleep step did not pass */
+static uint32_t io_park_epoch;
+static bool slept; /* this sleep transition reached esp_light_sleep_start() */
 
 static void report(const char *message)
 {
@@ -206,7 +211,7 @@ static void enter_storage_mode(void)
 /* Light sleep and the menu restarts need an idle runtime. The launcher's
  * foreground application, home or not, is ended through its normal lifecycle;
  * home is launched again afterwards. An application that does not unload within
- * HOME_PARK_WAIT_US, or was not started by the launcher, still refuses. */
+ * APP_STEP_MS, or was not started by the launcher, still refuses. */
 static bool park_home(void)
 {
 #if CONFIG_ROUNDIE_APP_RUNTIME
@@ -223,11 +228,9 @@ static void resume_home(void)
 #endif
 }
 
-static void finish_sleep(bool user_wake, roundie_power_refusal_t refusal, esp_err_t error)
+static void sleep_result(bool user_wake, roundie_power_refusal_t refusal, esp_err_t error)
 {
-    resume_home();
     portENTER_CRITICAL(&roundie_power_shared.lock);
-    roundie_power_shared.phase = SLEEP_RESUMED;
     roundie_power_shared.user_wake = user_wake;
     roundie_power_shared.refusal = refusal;
     roundie_power_shared.sleep_error = error;
@@ -326,9 +329,10 @@ static void light_sleep(roundie_board_t *board, uint32_t limit_s)
     }
     roundie_pm_woke(&roundie_power_shared.pm, causes, user_wake, error != ESP_OK, slept_us, esp_timer_get_time());
     portEXIT_CRITICAL(&roundie_power_shared.lock);
-    finish_sleep(user_wake, ROUNDIE_POWER_ALLOWED, error);
+    sleep_result(user_wake, ROUNDIE_POWER_ALLOWED, error);
+    slept = true;
     /* Released before the drift measurement, which waits up to about 1 s (F1). */
-    roundie_io_worker_resume();
+    roundie_transition_cancel(&transition);
     wake_tasks(false);
     /* After the GUI was released: the sleep clock's drift against the RTC is
      * taken out of the system time and of the relative deadlines. */
@@ -348,99 +352,219 @@ static void light_sleep(roundie_board_t *board, uint32_t limit_s)
              slept_us / 1000, causes, esp_err_to_name(error));
 }
 
+/* The sleep and restart steps (docs/architecture/target-proposal.md section
+ * 4), in dependency order. All run in the worker. */
+
+/* Unless the runtime is why, a sleep is refused before anything is stopped. */
+static roundie_step_result_t admission_poll(void *context, uint32_t epoch)
+{
+    (void)epoch;
+    step_refusal = sleep_refusal(context, false);
+    return step_refusal == ROUNDIE_POWER_ALLOWED || step_refusal == ROUNDIE_POWER_REFUSED_APP
+               ? ROUNDIE_STEP_DONE : ROUNDIE_STEP_REFUSED;
+}
+
+static roundie_step_result_t app_poll(void *context, uint32_t epoch)
+{
+    (void)context;
+    (void)epoch;
+    bool busy = transition_command == COMMAND_NONE ? runtime_busy() : runtime_blocks_restart();
+    if (!busy) {
+        return ROUNDIE_STEP_DONE;
+    }
+    step_refusal = ROUNDIE_POWER_REFUSED_APP;
+    return park_home() ? ROUNDIE_STEP_PENDING : ROUNDIE_STEP_REFUSED;
+}
+
+static void app_undo(void *context, uint32_t epoch)
+{
+    (void)context;
+    (void)epoch;
+    resume_home();
+}
+
+static void set_phase(sleep_phase_t phase)
+{
+    portENTER_CRITICAL(&roundie_power_shared.lock);
+    roundie_power_shared.phase = phase;
+    portEXIT_CRITICAL(&roundie_power_shared.lock);
+    wake_tasks(false);
+}
+
+static void gui_request(void *context, uint32_t epoch)
+{
+    (void)context;
+    (void)epoch;
+    slept = false;
+    set_phase(SLEEP_PARK);
+}
+
+static roundie_step_result_t gui_poll(void *context, uint32_t epoch)
+{
+    (void)context;
+    (void)epoch;
+    portENTER_CRITICAL(&roundie_power_shared.lock);
+    bool parked = roundie_power_shared.phase == SLEEP_PARKED;
+    portEXIT_CRITICAL(&roundie_power_shared.lock);
+    step_refusal = ROUNDIE_POWER_REFUSED_BUSY;
+    return parked ? ROUNDIE_STEP_DONE : ROUNDIE_STEP_PENDING;
+}
+
+static void gui_undo(void *context, uint32_t epoch)
+{
+    (void)context;
+    (void)epoch;
+    int64_t now_us = esp_timer_get_time();
+    portENTER_CRITICAL(&roundie_power_shared.lock);
+    if (!slept) {
+        /* One lock: the GUI must not resume with half a result. */
+        roundie_power_shared.user_wake = true;
+        roundie_power_shared.refusal = step_refusal;
+        roundie_power_shared.sleep_error = ESP_ERR_INVALID_STATE;
+        roundie_pm_cancel(&roundie_power_shared.pm, step_refusal, now_us);
+    }
+    roundie_power_shared.phase = SLEEP_RESUMED;
+    portEXIT_CRITICAL(&roundie_power_shared.lock);
+    wake_tasks(false);
+}
+
+/* io_worker parks only at a 4 KiB chunk boundary; give up a sleep rather than
+ * wait without bound (docs/storage-io.md requirement 3). */
+static void io_request(void *context, uint32_t epoch)
+{
+    (void)context;
+    (void)epoch;
+    io_park_epoch = roundie_io_worker_park_request();
+}
+
+static roundie_step_result_t io_poll(void *context, uint32_t epoch)
+{
+    (void)context;
+    (void)epoch;
+    step_refusal = ROUNDIE_POWER_REFUSED_STORAGE;
+    return roundie_io_worker_parked(io_park_epoch) ? ROUNDIE_STEP_DONE : ROUNDIE_STEP_PENDING;
+}
+
+static void io_undo(void *context, uint32_t epoch)
+{
+    (void)context;
+    (void)epoch;
+    roundie_io_worker_resume();
+}
+
+/* Everything once more with the GUI parked, the wake source included. */
+static roundie_step_result_t wake_poll(void *context, uint32_t epoch)
+{
+    (void)epoch;
+    step_refusal = sleep_refusal(context, true);
+    portENTER_CRITICAL(&roundie_power_shared.lock);
+    /* Something must be shown (an alert): sleeping would leave it dark (F2). */
+    bool show = roundie_power_shared.screen_request == SCREEN_REQUEST_ON;
+    portEXIT_CRITICAL(&roundie_power_shared.lock);
+    if (show && step_refusal == ROUNDIE_POWER_ALLOWED) {
+        step_refusal = ROUNDIE_POWER_REFUSED_BUSY;
+    }
+    if (step_refusal == ROUNDIE_POWER_ALLOWED) {
+        return ROUNDIE_STEP_DONE;
+    }
+    return step_refusal == ROUNDIE_POWER_REFUSED_WAKE_SOURCE ? ROUNDIE_STEP_PENDING : ROUNDIE_STEP_REFUSED;
+}
+
+static const roundie_step_t sleep_steps[] = {
+    {"admission", NULL, admission_poll, NULL, 0},
+    {"app", NULL, app_poll, app_undo, APP_STEP_MS},
+    {"gui", gui_request, gui_poll, gui_undo, GUI_STEP_MS},
+    {"io", io_request, io_poll, io_undo, ROUNDIE_IO_PARK_TIMEOUT_US / 1000},
+    {"wake", NULL, wake_poll, NULL, WAKE_STEP_MS},
+};
+
+/* The restart itself stores settings and parks io_worker (main/restart.c). */
+static const roundie_step_t restart_steps[] = {
+    {"app", NULL, app_poll, app_undo, APP_STEP_MS},
+};
+
+/* A sleep that did not get as far as sleeping. */
+static void sleep_aborted(int64_t now_us)
+{
+    roundie_power_refusal_t refusal = step_refusal;
+    portENTER_CRITICAL(&roundie_power_shared.lock);
+    /* Before the gui step there is nothing to resume; after it, gui_undo did. */
+    if (roundie_power_shared.phase == SLEEP_REQUESTED) {
+        roundie_power_shared.phase = SLEEP_IDLE;
+        roundie_power_shared.refusal = refusal;
+        roundie_pm_cancel(&roundie_power_shared.pm, refusal, now_us);
+    }
+    portEXIT_CRITICAL(&roundie_power_shared.lock);
+    char message[40];
+    snprintf(message, sizeof(message), "Uśpienie odrzucone: %s", roundie_power_refusal_name(refusal));
+    report(message);
+    ESP_LOGW(TAG, "%s (step %s%s)", message, transition.reason != NULL ? transition.reason : "cancel",
+             transition.timed_out ? ", timeout" : "");
+}
+
+static void run_transition(roundie_board_t *board, int64_t now_us, uint32_t limit_s)
+{
+    bool sleeping = transition_command == COMMAND_NONE;
+    roundie_transition_state_t state = roundie_transition_run(&transition, now_us);
+    if (state == ROUNDIE_TRANSITION_ABORTED) {
+        if (sleeping) {
+            sleep_aborted(now_us);
+        } else {
+            report("Zamknij aplikację");
+        }
+        return;
+    }
+    if (state != ROUNDIE_TRANSITION_READY) {
+        return;
+    }
+    if (sleeping) {
+        light_sleep(board, limit_s); /* undoes the steps after the wake */
+        return;
+    }
+    if (transition_command == COMMAND_STORAGE) {
+        enter_storage_mode();
+    } else {
+        restart(transition_command == COMMAND_SAFE_MODE);
+    }
+    roundie_transition_cancel(&transition); /* reached only when the restart was refused */
+}
+
 static void power_worker_step(int64_t now_us)
 {
     portENTER_CRITICAL(&roundie_power_shared.lock);
     roundie_board_t *board = roundie_power_shared.board;
     sleep_phase_t phase = roundie_power_shared.phase;
     uint32_t limit_s = roundie_power_shared.sleep_limit_s;
-    int64_t parked_at_us = roundie_power_shared.parked_at_us;
     command_t command = roundie_power_shared.command;
-    roundie_power_shared.command = COMMAND_NONE;
     portEXIT_CRITICAL(&roundie_power_shared.lock);
     if (board == NULL) {
+        /* Safe Mode released the power manager: nothing stays stopped. */
+        roundie_transition_cancel(&transition);
+        set_phase(SLEEP_IDLE);
         return;
     }
-    if (command != COMMAND_NONE) {
-        if (command_requested_us == 0) {
-            command_requested_us = now_us;
-        }
-        if (runtime_busy() && now_us - command_requested_us < HOME_PARK_WAIT_US && park_home()) {
-            portENTER_CRITICAL(&roundie_power_shared.lock);
-            roundie_power_shared.command = command; /* again once the home application has unloaded */
-            portEXIT_CRITICAL(&roundie_power_shared.lock);
-            return;
-        }
-        command_requested_us = 0;
-        if (command == COMMAND_STORAGE) {
-            enter_storage_mode();
-        } else {
-            restart(command == COMMAND_SAFE_MODE);
-        }
-        resume_home(); /* reached only when the restart was refused */
-    }
-    if (phase == SLEEP_REQUESTED) {
-        /* The finger that chose Sleep may still be on the panel. */
-        roundie_power_refusal_t refusal = sleep_refusal(board, false);
-        if (sleep_requested_us == 0) {
-            sleep_requested_us = now_us;
-        }
-        if (refusal == ROUNDIE_POWER_REFUSED_APP && now_us - sleep_requested_us < HOME_PARK_WAIT_US &&
-            park_home()) {
-            return; /* checked again once the home application has unloaded */
-        }
-        sleep_requested_us = 0;
-        if (refusal != ROUNDIE_POWER_ALLOWED) {
-            resume_home();
+    bool running = transition.state == ROUNDIE_TRANSITION_RUNNING;
+    bool sleeping = running && transition_command == COMMAND_NONE;
+    if (command != COMMAND_NONE && (!running || sleeping)) {
+        if (sleeping) {
+            /* A restart replaces a sleep that has not happened yet (F9). */
+            step_refusal = ROUNDIE_POWER_REFUSED_BUSY;
+            roundie_transition_cancel(&transition);
+            sleep_aborted(now_us);
         }
         portENTER_CRITICAL(&roundie_power_shared.lock);
-        roundie_power_shared.refusal = refusal;
-        roundie_power_shared.phase = refusal == ROUNDIE_POWER_ALLOWED ? SLEEP_PARK : SLEEP_IDLE;
-        if (refusal != ROUNDIE_POWER_ALLOWED) {
-            roundie_pm_cancel(&roundie_power_shared.pm, refusal, now_us);
-        }
+        roundie_power_shared.command = COMMAND_NONE;
         portEXIT_CRITICAL(&roundie_power_shared.lock);
-        if (refusal != ROUNDIE_POWER_ALLOWED) {
-            char message[40];
-            snprintf(message, sizeof(message), "Uśpienie odrzucone: %s", roundie_power_refusal_name(refusal));
-            report(message);
-            ESP_LOGW(TAG, "%s", message);
-        }
-        return;
+        transition_command = command;
+        roundie_transition_start(&transition, restart_steps, sizeof(restart_steps) / sizeof(restart_steps[0]),
+                                 board, ROUNDIE_TRANSITION_FORCE);
+    } else if (!running && phase == SLEEP_REQUESTED) {
+        /* The finger that chose Sleep may still be on the panel: the gui step. */
+        transition_command = COMMAND_NONE;
+        roundie_transition_start(&transition, sleep_steps, sizeof(sleep_steps) / sizeof(sleep_steps[0]),
+                                 board, ROUNDIE_TRANSITION_ABORT);
     }
-    if (phase != SLEEP_PARKED) {
-        return;
-    }
-    roundie_power_refusal_t refusal = sleep_refusal(board, true);
-    portENTER_CRITICAL(&roundie_power_shared.lock);
-    /* Something must be shown (an alert): sleeping would leave it dark (F2). */
-    bool show = roundie_power_shared.screen_request == SCREEN_REQUEST_ON;
-    portEXIT_CRITICAL(&roundie_power_shared.lock);
-    if (show && refusal == ROUNDIE_POWER_ALLOWED) {
-        refusal = ROUNDIE_POWER_REFUSED_BUSY;
-    }
-    if (refusal == ROUNDIE_POWER_REFUSED_WAKE_SOURCE && now_us - parked_at_us < WAKE_SOURCE_WAIT_US) {
-        return;
-    }
-    if (refusal != ROUNDIE_POWER_ALLOWED) {
-        ESP_LOGW(TAG, "Sleep aborted: %s", roundie_power_refusal_name(refusal));
-        portENTER_CRITICAL(&roundie_power_shared.lock);
-        roundie_pm_cancel(&roundie_power_shared.pm, refusal, now_us);
-        portEXIT_CRITICAL(&roundie_power_shared.lock);
-        finish_sleep(true, refusal, ESP_ERR_INVALID_STATE);
-        return;
-    }
-    /* io_worker parks only at a 4 KiB chunk boundary; give up this sleep
-     * rather than wait without bound (docs/storage-io.md requirement 3). */
-    if (!roundie_io_worker_park(ROUNDIE_IO_PARK_TIMEOUT_US)) {
-        ESP_LOGW(TAG, "Sleep aborted: %s", roundie_power_refusal_name(ROUNDIE_POWER_REFUSED_STORAGE));
-        portENTER_CRITICAL(&roundie_power_shared.lock);
-        roundie_pm_cancel(&roundie_power_shared.pm, ROUNDIE_POWER_REFUSED_STORAGE, now_us);
-        portEXIT_CRITICAL(&roundie_power_shared.lock);
-        finish_sleep(true, ROUNDIE_POWER_REFUSED_STORAGE, ESP_ERR_TIMEOUT);
-        return;
-    }
-    light_sleep(board, limit_s);
+    run_transition(board, now_us, limit_s);
 }
 
 bool roundie_power_worker_poll(int64_t now_us)
@@ -456,7 +580,7 @@ bool roundie_power_worker_poll(int64_t now_us)
     bool changed = phase != phase_before || roundie_power_shared.screen_request != request_before ||
                    roundie_power_shared.message_serial != message_before;
     bool active = roundie_power_shared.command != COMMAND_NONE || phase == SLEEP_REQUESTED ||
-                  phase == SLEEP_PARK || phase == SLEEP_PARKED;
+                  transition.state == ROUNDIE_TRANSITION_RUNNING;
     portEXIT_CRITICAL(&roundie_power_shared.lock);
     if (changed) {
         wake_tasks(false);

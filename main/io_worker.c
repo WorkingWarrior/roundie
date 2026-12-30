@@ -60,7 +60,8 @@ static TaskHandle_t task;
 static QueueHandle_t queue;
 static SemaphoreHandle_t resume_signal;
 static atomic_bool park_requested;
-static atomic_bool parked;
+static _Atomic uint32_t park_epoch; /* of the latest park request; never 0 */
+static _Atomic uint32_t parked_epoch; /* the request io_worker is parked for, 0: not parked */
 
 #if CONFIG_ROUNDIE_DEV_ELF
 /* Development statistics for P1 step 4 (RS1 IOSTAT): the longest gap between
@@ -129,12 +130,13 @@ static void park_point(void)
     if (xTaskGetCurrentTaskHandle() != task || !atomic_load(&park_requested)) {
         return;
     }
-    atomic_store(&parked, true);
     while (atomic_load(&park_requested)) {
+        /* Again for each request: one made before this loop ended is a new one. */
+        atomic_store(&parked_epoch, atomic_load(&park_epoch));
         xSemaphoreTake(resume_signal, pdMS_TO_TICKS(1000));
         watchdog_feed();
     }
-    atomic_store(&parked, false);
+    atomic_store(&parked_epoch, 0);
 }
 
 #if CONFIG_ROUNDIE_DEV_ELF
@@ -255,6 +257,24 @@ void roundie_io_worker_stall(uint32_t stall_ms)
 #endif
 }
 
+uint32_t roundie_io_worker_park_request(void)
+{
+    uint32_t epoch = atomic_load(&park_epoch) + 1U;
+    epoch = epoch != 0 ? epoch : 1U;
+    atomic_store(&park_epoch, epoch);
+    atomic_store(&park_requested, true);
+    if (task != NULL) {
+        xSemaphoreGive(resume_signal); /* already parked: acknowledge now */
+        roundie_io_worker_wake();      /* else it parks at its next park point */
+    }
+    return epoch;
+}
+
+bool roundie_io_worker_parked(uint32_t epoch)
+{
+    return task == NULL || atomic_load(&parked_epoch) == epoch;
+}
+
 bool roundie_io_worker_park(int64_t timeout_us)
 {
     if (task == NULL) {
@@ -262,9 +282,8 @@ bool roundie_io_worker_park(int64_t timeout_us)
     }
     int64_t started = esp_timer_get_time();
     int64_t deadline = started + timeout_us;
-    atomic_store(&park_requested, true);
-    roundie_io_worker_wake(); /* it parks at its next park point */
-    while (!atomic_load(&parked)) {
+    uint32_t epoch = roundie_io_worker_park_request();
+    while (!roundie_io_worker_parked(epoch)) {
         if (esp_timer_get_time() >= deadline) {
             roundie_io_worker_resume();
 #if CONFIG_ROUNDIE_DEV_ELF
