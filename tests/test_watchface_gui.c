@@ -71,7 +71,7 @@ static int64_t test_clock(void)
 }
 
 static const roundie_watchface_store_platform_t store_platform = {
-    test_allowed, test_capacity, test_allocate, test_free, test_clock,
+    test_allowed, test_capacity, test_allocate, test_free, test_clock, NULL
 };
 
 /* 2026-11-20 10:08:30 local, a Friday. */
