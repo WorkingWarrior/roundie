@@ -120,3 +120,39 @@ D to A).
 
 After N1 the board has `4ebb423` `rep` (0.3.266) in both slots; packages, watch face and
 battery settings as before.
+
+## Step 2 smoke (`f562404`, LVGL pool in PSRAM): PASS
+
+1.85B, 600 mAh, 2026-12-30, not merged by this run. Baseline `4ebb423`.
+
+| Point | Result |
+|---|---|
+| REP4 | 64/64 PASS |
+| Apps and watch faces | five launched and stopped; face changed three times on a fresh boot and restored |
+| HEALTH 60 s / after REP4 | free 204 891 / 204 599; minimum 171 532 / 171 248; largest 131 072; PSRAM 7 012 588 / 6 887 660; `alloc_failed` 0 (step 1: free 155 859, minimum 118 896, largest 81 920) |
+| OTA to the other slot and activation | VALID, no panic, watchdog or rollback |
+| Interrupted upload (data stopped after 51 200 B) | phase IDLE within 25 s; no flush while the update view was up, then one full redraw (18 flushes) when it was removed |
+| Look of the update view and of the face after it | **PENDING** (needs eyes) |
+| GUI benchmark outside OTA, 3 x `BENCH 300` per case | **PASS**: idle max 0.994, mean 0.988; during a package install max 1.065, mean 0.993 (limit 1.10) |
+
+Not run: the benchmark during OTA (excluded by the accepted requirement).
+
+Right after the REP4 fault steps the face store refuses selection
+(`face-admission`) until a restart; seen with step 2 here and with the step 1
+image before, so it is not a step 2 change.
+
+### Netspike on step 2, scan only, with REP4: PASS for the 64 KiB gate
+
+`trace-archive/netspike/netspike-on-step2.patch`, no `wifi.defaults`.
+
+| boot_min lowest | free lowest | phase_min lowest | largest lowest | dma_free lowest | psram_free lowest |
+|---|---|---|---|---|---|
+| 102 660 | 137 991 | 134 691 | 61 440 | 130 251 | 6 352 260 |
+
+`before_netif`: boot_min 151 248, free 184 463. REP4 63 PASS, 1 FAIL
+(`memory stable across cycles`, the same artefact as series C: Wi-Fi is on in
+some cycles). `alloc_failed` 0; only the intentional fault panics. No HTTPS:
+connect and TLS are not measured.
+
+The board ends on `4ebb423` `rep` (0.3.266) in both slots, face, packages and
+battery settings as before.
