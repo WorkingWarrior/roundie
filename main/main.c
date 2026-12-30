@@ -69,6 +69,7 @@
 #include "roundie_app_ui.h"
 #include "power_manager.h"
 #include "setting_persist.h"
+#include "restart.h"
 #include "gauge_diagnostics.h"
 #include "gauge_learning_service.h"
 #include "roundie_storage_mode.h"
@@ -331,6 +332,11 @@ static void settings_persist(int64_t now_us)
     (void)alarms;
     (void)microphone;
 #endif
+}
+
+static void settings_flush(void)
+{
+    settings_persist(INT64_MAX);
 }
 
 /* At boot, before any application or diagnostic can record. */
@@ -787,7 +793,7 @@ static void time_command(sensor_state_t *shared,
         usb_serial_jtag_wait_tx_done(pdMS_TO_TICKS(100));
         vTaskDelay(pdMS_TO_TICKS(100));
         roundie_boot_planned_restart();
-        esp_restart();
+        roundie_restart_planned();
     }
 }
 #endif
@@ -987,6 +993,9 @@ static void sensor_worker(void *argument)
     }
     roundie_watchdog_gap_subscribed(ROUNDIE_WATCHDOG_GAP_SYSTEM);
     system_worker_wake_init();
+#if CONFIG_ROUNDIE_APP_RUNTIME
+    roundie_restart_set_flush(settings_flush);
+#endif
     int64_t next_sample_us = esp_timer_get_time() + 5000000;
     int64_t next_health_log_us = esp_timer_get_time() + 300000000;
     bool busy = true;
@@ -1857,6 +1866,7 @@ static void headless_recovery(void)
 void app_main(void)
 {
     const esp_app_desc_t *description = esp_app_get_description();
+    roundie_restart_init();
     roundie_heap_audit_start();
     roundie_elf_crash_boot();
     roundie_elf_crash_firmware(description->app_elf_sha256);
@@ -1921,7 +1931,7 @@ void app_main(void)
         ESP_LOGW(TAG, "BOUNDED BOOT TEST: VALID incomplete startup; remaining=%lu; software restart",
             (unsigned long)boot.fault_remaining);
         vTaskDelay(pdMS_TO_TICKS(100));
-        esp_restart();
+        roundie_restart_planned();
         abort();
     }
     if (!roundie_recovery_active() && !roundie_storage_diagnostics()) {

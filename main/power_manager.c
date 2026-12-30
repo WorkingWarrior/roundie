@@ -1,4 +1,5 @@
 #include "power_manager.h"
+#include "restart.h"
 #include "roundie_clock_port.h"
 #include "roundie_rtc_time.h"
 #include "roundie_elf_deadline.h"
@@ -123,10 +124,7 @@ static void restart(bool safe)
     ESP_LOGI(TAG, "Power menu %s", safe ? "Safe Mode restart" : "restart");
     roundie_boot_planned_restart();
     vTaskDelay(pdMS_TO_TICKS(100));
-    /* Narrow the restart to a chunk boundary; LittleFS keeps a torn write safe
-     * if the bounded wait expires, as after a power loss. */
-    (void)roundie_io_worker_park(ROUNDIE_IO_PARK_TIMEOUT_US);
-    esp_restart();
+    roundie_restart_planned();
 }
 
 /* Same planned restart as above, into USB storage mode: the one-shot request
@@ -180,8 +178,7 @@ static void enter_storage_mode(void)
     ESP_LOGI(TAG, "Power menu: restart into USB storage mode");
     roundie_boot_planned_restart();
     vTaskDelay(pdMS_TO_TICKS(100));
-    (void)roundie_io_worker_park(ROUNDIE_IO_PARK_TIMEOUT_US);
-    esp_restart();
+    roundie_restart_planned();
 }
 
 /* Light sleep and the menu restarts need an idle runtime. The launcher's

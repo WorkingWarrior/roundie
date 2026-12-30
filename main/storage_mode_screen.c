@@ -1,4 +1,5 @@
 #include "storage_mode_screen.h"
+#include "restart.h"
 #include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
@@ -374,5 +375,5 @@ void roundie_storage_screen_poll(int64_t now_us)
     ESP_LOGW(TAG, "Leaving USB storage mode: planned restart into normal mode");
     restarting = true;
     roundie_boot_planned_restart();
-    esp_restart();
+    roundie_restart_planned();
 }

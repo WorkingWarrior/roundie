@@ -1,4 +1,5 @@
 #include "ota_diagnostics.h"
+#include "restart.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -118,7 +119,7 @@ void roundie_ota_poll(int64_t now_us)
                 ESP_LOGW(TAG, "ARMED DEVELOPMENT TEST: reset before confirmation; expect ABORTED + fallback");
                 usb_serial_jtag_wait_tx_done(pdMS_TO_TICKS(100));
                 vTaskDelay(pdMS_TO_TICKS(100));
-                esp_restart();
+                roundie_restart_planned();
             }
             /* Never fall through to boot_result(false): that ordinary policy
              * can explicitly INVALIDATE/reboot and would be a different test.
@@ -249,7 +250,6 @@ void roundie_ota_command(char *line, bool discard)
         roundie_boot_planned_restart();
         usb_serial_jtag_wait_tx_done(pdMS_TO_TICKS(100));
         vTaskDelay(pdMS_TO_TICKS(100));
-        (void)roundie_io_worker_park(ROUNDIE_IO_PARK_TIMEOUT_US);
-        esp_restart();
+        roundie_restart_planned();
     }
 }
