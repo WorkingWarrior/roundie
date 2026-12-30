@@ -1,0 +1,154 @@
+tree: d2c4f73 fix(network): make the radio's permanent allocations before a session
+== existing suite
+network: PASS
+== ARCH-05 policy_events
+A. GOT_IP then DISCONNECTED, two steps
+  t=0      request                            -> DO_START    state=CONNECTING index=0 wait=15000
+  t=1000   GOT_IP                             -> DO_NOTHING  state=ONLINE     index=0 wait=UINT32_MAX
+  t=1001   DISCONNECTED                       -> DO_CONNECT  state=CONNECTING index=0 wait=15000
+B. GOT_IP|DISCONNECTED in one step while connecting
+  t=0      request                            -> DO_START    state=CONNECTING index=0 wait=15000
+  t=1000   GOT_IP|DISCONNECTED                -> DO_NOTHING  state=ONLINE     index=0 wait=UINT32_MAX
+  t=600000 10 min later, no event             -> DO_NOTHING  state=ONLINE     index=0 wait=UINT32_MAX
+  t=600001 a NEW request                      -> DO_NOTHING  state=ONLINE     index=0 wait=UINT32_MAX
+  t=600002 all users left                     -> DO_NOTHING  state=ONLINE     index=0 wait=10000
+  t=605000 next request inside the linger     -> DO_NOTHING  state=ONLINE     index=0 wait=UINT32_MAX
+C. DISCONNECTED then GOT_IP, two steps (stale DISC of net 0, IP of net 1)
+  t=0      request                            -> DO_START    state=CONNECTING index=0 wait=15000
+  t=1000   DISCONNECTED                       -> DO_CONNECT  state=CONNECTING index=1 wait=15000
+  t=1001   GOT_IP                             -> DO_NOTHING  state=ONLINE     index=1 wait=UINT32_MAX
+D. both bits at once while already ONLINE (bit set has no order)
+  t=0      request                            -> DO_START    state=CONNECTING index=0 wait=15000
+  t=1000   GOT_IP                             -> DO_NOTHING  state=ONLINE     index=0 wait=UINT32_MAX
+  t=2000   GOT_IP|DISCONNECTED                -> DO_CONNECT  state=CONNECTING index=0 wait=15000
+E. late GOT_IP of network 0 after the turn moved to network 1
+  t=0      request                            -> DO_START    state=CONNECTING index=0 wait=15000
+  t=15000  turn timeout                       -> DO_CONNECT  state=CONNECTING index=1 wait=15000
+  t=15001  late GOT_IP (network 0)            -> DO_NOTHING  state=ONLINE     index=1 wait=UINT32_MAX
+F. late DISCONNECTED of network 0 after the turn moved to network 1
+  t=0      request                            -> DO_START    state=CONNECTING index=0 wait=15000
+  t=15000  turn timeout                       -> DO_CONNECT  state=CONNECTING index=1 wait=15000
+  t=15001  late DISCONNECTED (network 0)      -> DO_STOP     state=FAILED     index=1 wait=UINT32_MAX
+G. generation change together with events, then a new session
+  t=0      request                            -> DO_START    state=CONNECTING index=0 wait=15000
+  t=1000   GOT_IP|DISC + list changed         -> DO_STOP     state=IDLE       index=0 wait=UINT32_MAX
+  t=1001   late GOT_IP, radio off             -> DO_START    state=CONNECTING index=0 wait=15000
+  t=1002   late both in the new session       -> DO_NOTHING  state=ONLINE     index=0 wait=UINT32_MAX
+H. session restart after RADIO_ERROR, late GOT_IP
+  t=0      request                            -> DO_START    state=CONNECTING index=0 wait=15000
+  t=1000   RADIO_ERROR|GOT_IP                 -> DO_STOP     state=FAILED     index=0 wait=UINT32_MAX
+  t=1001   new request + late GOT_IP          -> DO_START    state=CONNECTING index=0 wait=15000
+  t=1002   late GOT_IP one step later         -> DO_NOTHING  state=ONLINE     index=0 wait=UINT32_MAX
+== ARCH-06 policy_deadline
+4 networks, all silent (associated, no DHCP):       FAILED after  60000 ms,  4 turns
+4 networks, all absent (2.5 s each, measured):      FAILED after  20000 ms,  8 turns
+4 networks, 3.7 s then silent on the second round:  FAILED after  74800 ms
+Caller with a 15 s deadline, network 0 silent, network 1 good; one request a minute:
+  10 requests, steps spent on network 1: 0 (never tried: yes)
+Second user joins at 14.0 s of an attempt that fails at 15.0 s:
+  state=5 (5=FAILED), own time on air 1.0 s, no new attempt: action=0
+== service_harness sleep_in_init
+       0 ms  driver: init begins
+      65 ms  driver: init done
+      65 ms  driver: deinit done
+      65 ms  log I network: prepared in 64 ms
+      66 ms  driver: init begins
+      69 ms  suspend() = true (radio off) after 0 ms
+      69 ms  esp_light_sleep_start() allowed:   service: CONNECTING radio=0 | driver: initialising=1 init=0 rf=0 linked=0
+     368 ms  driver: init done
+     368 ms  driver: RF started
+     368 ms  driver: connect to 'a'
+     368 ms  still before resume():             service: IDLE radio=1 | driver: initialising=0 init=1 rf=1 linked=0
+     389 ms  driver: RF stopped
+     389 ms  driver: deinit done
+     389 ms  log I network: radio off, worker stack free 0
+     870 ms  0.5 s later:                       service: IDLE radio=0 | driver: initialising=0 init=0 rf=0 linked=0
+== service_harness slow_stop
+       0 ms  driver: init begins
+      62 ms  driver: init done
+      62 ms  driver: deinit done
+      62 ms  log I network: prepared in 62 ms
+      64 ms  driver: init begins
+     125 ms  driver: init done
+     126 ms  driver: RF started
+     126 ms  driver: connect to 'a'
+    2675 ms  suspend() = false after 2310 ms; power_manager.c:422-426 logs and sleeps
+    2676 ms  esp_light_sleep_start() called:    service: IDLE radio=1 | driver: initialising=0 init=1 rf=1 linked=0
+== service_harness deinit_fails
+       0 ms  driver: init begins
+      62 ms  driver: init done
+      62 ms  driver: deinit done
+      62 ms  log I network: prepared in 62 ms
+      64 ms  driver: init begins
+     125 ms  driver: init done
+     125 ms  driver: RF started
+     125 ms  driver: connect to 'a'
+     387 ms  driver: RF stopped
+     387 ms  log E network: deinit: ESP_ERR_WIFI_NOT_STOPPED
+     387 ms  log I network: radio off, worker stack free 0
+     667 ms  after one failed deinit:           service: IDLE radio=0 | driver: initialising=0 init=1 rf=0 linked=0
+     667 ms  suspend() = 1 (1: radio off)
+     669 ms  log E network: radio: ESP_ERR_INVALID_STATE
+     669 ms  log I network: radio off, worker stack free 0
+     970 ms  new request:                       service: FAILED radio=0 | driver: initialising=0 init=1 rf=0 linked=0
+    1022 ms  log E network: radio: ESP_ERR_INVALID_STATE
+    1023 ms  log I network: radio off, worker stack free 0
+    1324 ms  new request:                       service: FAILED radio=0 | driver: initialising=0 init=1 rf=0 linked=0
+== service_harness prepare_fails
+       0 ms  driver: init begins
+      63 ms  driver: init done
+      63 ms  log W network: not prepared: ESP_ERR_WIFI_NOT_STOPPED
+      63 ms  prepare(): deinit failed:          service: IDLE radio=0 | driver: initialising=0 init=1 rf=0 linked=0
+      65 ms  log E network: radio: ESP_ERR_INVALID_STATE
+      65 ms  log I network: radio off, worker stack free 0
+     366 ms  first request:                     service: FAILED radio=0 | driver: initialising=0 init=1 rf=0 linked=0
+     469 ms  log E network: radio: ESP_ERR_INVALID_STATE
+     470 ms  log I network: radio off, worker stack free 0
+     771 ms  second request:                    service: FAILED radio=0 | driver: initialising=0 init=1 rf=0 linked=0
+== service_harness netif_retry
+       0 ms  log E network: interface: ESP_ERR_NO_MEM
+       0 ms  handler registration failed at boot: service: IDLE radio=0 | driver: initialising=0 init=0 rf=0 linked=0
+       2 ms  ABORT: esp_netif_create_default_wifi_sta() again: duplicate key, IDF asserts (wifi_default.c:436-437)
+== service_harness prepare_blocked
+       0 ms  blocked for UPDATE; first network added:
+       0 ms  driver: init begins
+      62 ms  driver: init done
+      62 ms  driver: deinit done
+      62 ms  log I network: prepared in 62 ms
+== service_harness both_events
+       0 ms  driver: init begins
+      62 ms  driver: init done
+      62 ms  driver: deinit done
+      62 ms  log I network: prepared in 62 ms
+      63 ms  driver: init begins
+     126 ms  driver: init done
+     126 ms  driver: RF started
+     127 ms  driver: connect to 'a'
+    1064 ms  GOT_IP, then link lost:            service: ONLINE radio=1 | driver: initialising=0 init=1 rf=1 linked=0
+   61067 ms  60 s later:                        service: ONLINE radio=1 | driver: initialising=0 init=1 rf=1 linked=0
+   62071 ms  a second user:                     service: ONLINE radio=1 | driver: initialising=0 init=1 rf=1 linked=0
+   82078 ms  released, new user 5 s later:      service: ONLINE radio=1 | driver: initialising=0 init=1 rf=1 linked=0
+== service_harness late_ip
+       0 ms  driver: init begins
+      62 ms  driver: init done
+      62 ms  driver: deinit done
+      62 ms  log I network: prepared in 62 ms
+      64 ms  driver: init begins
+     125 ms  driver: init done
+     126 ms  driver: RF started
+     126 ms  driver: connect to 'a'
+   15069 ms  driver: connect to 'b'
+   16066 ms  late GOT_IP of 'a' while joining 'b': service: ONLINE radio=1 | driver: initialising=0 init=1 rf=1 linked=0
+   76069 ms  60 s later:                        service: ONLINE radio=1 | driver: initialising=0 init=1 rf=1 linked=0
+== service_harness ap_leave
+       0 ms  driver: init begins
+      62 ms  driver: init done
+      62 ms  driver: deinit done
+      62 ms  log I network: prepared in 62 ms
+      63 ms  driver: init begins
+     125 ms  driver: init done
+     125 ms  driver: RF started
+     125 ms  driver: connect to 'a'
+    1065 ms  AP refused 'a' with reason 8:      service: CONNECTING radio=1 | driver: initialising=0 init=1 rf=1 linked=0
+   15068 ms  driver: connect to 'b'
+   16068 ms  16 s after the request:            service: CONNECTING radio=1 | driver: initialising=0 init=1 rf=1 linked=0
