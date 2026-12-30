@@ -115,3 +115,18 @@ Open:
   diagnostic stream is waited for. It still depends on the GUI task, and its latency is unmeasured;
 - the switch reads "Wyłączanie..." until the capture path is released (up to 1 s if the clocks stopped); a
   failed codec close is not detected (`esp_codec_dev_close` returns OK).
+
+## 9. Board results for stages 2-3 (1.85B, `fe4bed3`, 2026-12-30)
+
+PASS: boot, diagnostics 6/6, ten timed light sleeps (home face and with an application), one expected refusal by
+an inhibitor, a sleep refused while a diagnostic recording was open (not retried), an alarm cutting the melody
+(sound after 113 ms). Screen content after sleep was checked by status only.
+
+Open:
+
+- microphone switched off during a recording: not verified, the switch is reachable by touch only;
+- single-sample spikes on capture channel 0 (value with the 10 low bits zero, 39-44 ms from the start, neighbours
+  normal). Present before stages 2-4: 1 of 10 captures on `d87de1e`, 3 of 10 on `62163ca`, 5 of 10 on `fe4bed3`
+  (too few to compare rates). Cause unknown; samples are not masked. Evidence: `trace-archive/mic-spike-st6/`
+  on asgard;
+- the alarm notification about 2 s after a deadline wake is the early wake margin (E4b, `docs/roadmap.md`).
