@@ -6,7 +6,9 @@ No soak, no 72 h run. One round of host tests and one short board smoke per stag
 
 | Test | Covers |
 |---|---|
-| coordinator logic with fake participants: all quiet, one never quiet, abort, restore order | stage 3 |
+| ordered-step logic with fake steps: all quiet, one never quiet, abort, restore order | stage 2 |
+| failed OTA activation still allows a planned restart | R1 |
+| restart during a continuous LittleFS write loop, about 200 times, reset reason checked (board) | R2 |
 | settings persistence: restart right after a change; write fails once | F3, F27, F31 |
 | network policy event table: both bits, stale attempt events, deadlines | ARCH-05, 06 (start from `evidence/repro/`) |
 | network service with fake driver: sleep during init, failed deinit, netif retry | ARCH-02, 03, 08 |
@@ -34,7 +36,7 @@ At the end of the migration: REP4 and the 10 minute all-services run.
 
 Details and the remaining criteria: [evidence/abi-tests.md](evidence/abi-tests.md) §4.
 
-## 5. Board measurements missing before stage 5
+## 5. Board measurements still missing before stage 5
 
-Current `eabi` per scenario; record and play+record; N1 with a real network; TLS with audio and alarm;
+Face, app peak and sleep on current `eabi` (idle, record, play+record and REP4 were measured 2026-12-30); N1 with a real network; TLS with audio and alarm;
 OTA and USB storage minima; `heap_caps_print_heap_info` at `app_main`. 1.75C stays unvalidated.

@@ -4,7 +4,9 @@ Code: `eabi` `52394dd` (CUR), `claude/network-n1` `d2c4f73` (N1). No board run b
 P0 = brick, data loss or crash in normal use; P1 = wrong behaviour or a blocker for the next services;
 P2 = bounded or rare. "S" = structural, "I" = implementation bug.
 
-**No P0 is proven.** One crash is still unexplained (K3) and could turn out to be one.
+**No P0 is proven.** Three things could turn out to be one and are untested: the unexplained LVGL crash
+(K3), a restart issued during a Flash erase (R2 below), and the lock-out after a failed OTA activation (R1).
+An independent review ([evidence/critic.md](evidence/critic.md)) upheld the P1 list with the corrections noted here.
 
 Details and interleavings: [lifecycle-concurrency](evidence/lifecycle-concurrency.md) (F..),
 [network](evidence/network.md) (ARCH.., N-..), [memory](evidence/memory.md), [ABI and tests](evidence/abi-tests.md).
@@ -13,23 +15,25 @@ Details and interleavings: [lifecycle-concurrency](evidence/lifecycle-concurrenc
 
 | ID | Finding | Kind | Where | Label |
 |---|---|---|---|---|
+| R1 | A failed OTA activation leaves `ACTIVATION_PENDING` with an error: menu restart, `RO1 RESTART`, `RS1 REBOOT`, sleep and apps all refuse. Only a hardware reset or power loss ends it (documented lock, but nothing can leave it) | I | `roundie_ota/ota.c` `roundie_ota_activate`, `power_manager.c` `ota_idle`, `ota_diagnostics.c`, `recovery_diagnostics.c` near 150-160 | VERIFIED (code re-read) |
+| R2 | Under XIP from PSRAM, `esp_restart()` can run while another task erases Flash; restart callers ignore the writer-park result. A busy chip at reset could end in a watchdog reset that latches Safe Mode | S | `power_manager.c:127`, IDF `spi_flash_os_func_app.c` | HYPOTHESIS (needs a restart-under-write test) |
 | F3 | Microphone switch and alarms are written only at the 5 s sample; no restart path flushes. Microphone off, restart within 5 s, boots **on**. A failed NVS write is not retried | I | `main/main.c` `deadline_persist`, `microphone_persist`, sample gate near 1048 | VERIFIED (code re-read) |
-| F4 | A quarantined app unload blocks menu Restart, Safe Mode, storage mode, sleep and OTA without limit; only a USB command forces out | S | `power_manager.c` `restart()`, `roundie_elf/manager.c` `acknowledged()` | VERIFIED path, frequency PENDING |
+| F4 | A quarantined app unload blocks menu Restart, Safe Mode, storage mode, sleep and OTA without limit; only USB `RS1 REQUEST` (forces Safe Mode after 3 s) or power loss gets out. The one production hold is an LVGL frame copy, so the trigger is narrow | S | `power_manager.c` `restart()`, `roundie_elf/manager.c` `acknowledged()` | VERIFIED path, frequency PENDING |
 | ARCH-02 | (N1) sleep can be entered while the Wi-Fi driver is initialising; RF starts before resume | S | `roundie_network/idf/service.c` `radio_start`, `suspend` | VERIFIED, host reproduction |
 | ARCH-03 | (N1) failed `esp_wifi_deinit` marks the radio off with a live driver, no recovery until restart; sleep continues after a stop timeout | I + S | `service.c` `radio_stop`, `power_manager.c` | VERIFIED |
 | ARCH-05 | (N1) GOT_IP and DISCONNECTED delivered together: ONLINE with no link, no reconnect. Existing test passes | I (event model S) | `roundie_network/policy.c` | VERIFIED, host reproduction |
 | ARCH-06 | (N1) connect can take about 75 s; HTTP allows 15-30 s for everything; a short-deadline caller never reaches the second network | S | `policy.c`, `device-services.md` §12.14 | VERIFIED, host reproduction |
-| ARCH-07 | Spec: detached operations, instance end, radio release and the memory test contradict each other | S | §8.4, §12.14.8-9 | VERIFIED |
 | T1 | Acceptance checks that cannot fail: `events_dropped` forced 0, several budget counters never written; endurance "no drop/rejection" is vacuous | I | `roundie_elf/manager.c` near 321-333 | VERIFIED |
 | T2 | Unload memory is checked only by REP4 `diag`, on global heap: false FAIL with radio toggling, false PASS for small leaks | S | `run_rep4_diag.py` | VERIFIED |
 | A1 | Limits an app cannot know: 8 subscription slots for 8 users, one pool of 32 shared by operations, timers and subscriptions | S (ABI) | `rep4_core.h`, `rep4_core.c` | VERIFIED |
-| M1 | (N1) `sdkconfig.rep.defaults` says it is the HTTPS-measured configuration but lacks `MBEDTLS_EXTERNAL_MEM_ALLOC` and `DYNAMIC_BUFFER`; the 96,140 B figure may not transfer | I | N1 `sdkconfig.rep.defaults` | VERIFIED (built sdkconfig: internal allocation), INFERENCE (effect) |
+| M1 | (N1) `sdkconfig.rep.defaults` says it is the HTTPS-measured configuration but lacks `MBEDTLS_EXTERNAL_MEM_ALLOC` and `DYNAMIC_BUFFER`; the 96,140 B figure does not transfer. No TLS user exists in N1 yet, so it blocks HTTP rather than being a defect today | I | N1 `sdkconfig.rep.defaults` | VERIFIED (built sdkconfig: internal allocation), INFERENCE (effect) |
 | M2 | The 64 KiB floor is proven only for spike code; not for N1, audio with TLS, OTA, USB storage, 1.75C, `legacy` profile | evidence gap | | PENDING |
 
 ## P2
 
 | ID | Finding | Kind |
 |---|---|---|
+| ARCH-07 | Spec gap (narrower than first stated): §12.14.8 exempts detached POST, but whether unload waits for the radio that a detached POST still holds is unspecified | S |
 | ARCH-01 | Wi-Fi init policy changed three times; the last version's gain is unmeasured | S |
 | ARCH-04 | No guarantee the radio stops before OTA; the block is relayed by the GUI loop; READY is unblocked. P1 once requests are common | S |
 | ARCH-08 | (N1) retry of `netif_setup()` after a partial failure asserts. Audio capture rollback is sound | I |

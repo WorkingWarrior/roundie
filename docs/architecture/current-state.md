@@ -2,7 +2,8 @@
 
 Audit date: 2026-12-30. Code: `eabi` `52394dd`. Network service: `claude/network-n1` `d2c4f73`, **not merged**.
 ESP-IDF v6.1 `fff9895c`. Labels: VERIFIED, DECISION, INFERENCE, HYPOTHESIS, PENDING.
-Nothing in this audit was run on a board; board figures are quoted from existing project documents.
+The audit sessions ran nothing on a board; the board thread added one measurement run on request
+([resource-model.md](resource-model.md) §2). Other board figures are quoted from project documents.
 Static sizes come from a cloud build ([evidence/build-sizes.md](evidence/build-sizes.md)).
 
 ## 1. Baseline to return to (VERIFIED: asgard inventory of 2026-12-30, git)

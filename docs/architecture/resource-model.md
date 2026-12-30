@@ -34,6 +34,25 @@ radio, 1.75C, `legacy` profile. 1.75C display buffers are about 29 KiB larger (I
 Static cost of the network code alone, radio never started: +17,608 B internal (VERIFIED, cloud build,
 [evidence/build-sizes.md](evidence/build-sizes.md)). It is inside every N1 scenario and is not in the eabi idle figure.
 
+Board run on current `eabi` 0.3.278 `rep` (2026-12-30, one pass, no allocation failure; free / minimum since
+boot / largest block, bytes; minimum is cumulative):
+
+| State | free | minimum | largest |
+|---|---|---|---|
+| after boot (61 s) | 219,175 | 185,712 | 143,360 |
+| stopwatch running and after | 218,903 | 185,712 | 143,360 |
+| recording | 203,091 | 170,912 | 129,024 |
+| recording and playback | 200,183 | 168,008 | 126,976 |
+| after full REP4 (64/64) | 218,883 | 185,564 | 143,360 |
+
+So recording costs about 16 KB and playback about 3 KB more. Smallest stack margins: ipc0 684, IDLE 784,
+ipc1 864, all others above 1 KB.
+
+**What the spike figure does not show:** it kept TLS memory in PSRAM with dynamic buffers and received a
+577 B response. With N1's current mbedTLS options the same request would likely miss the floor (INFERENCE,
+about 25-40 KB more internal). Short HTTPS GETs on ESP32-S3 are supported by measurement; full HTTP as
+specified is plausible; audio streaming with decoding is unproven (memory and also PSRAM bandwidth).
+
 ## 3. Coexistence (proposal; product decisions marked *)
 
 | Combination | Rule |
