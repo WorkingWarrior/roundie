@@ -83,20 +83,21 @@ Budget counters (M9, `roundie_elf_budget()`), kept per instance (reset on
 prepare) and per boot: callback durations in five buckets (< 1 ms, < 10 ms,
 < 80 % of the budget, near up to the budget, over it; with the default 100 ms:
 < 80 ms, 80–100 ms near, > 100 ms over; exactly the budget is within it),
-the longest callback, the longest post-to-dispatch latency, the mailbox peak,
-and events dropped (queue full, `ESP_ERR_NO_MEM` to the poster), coalesced,
-rejected (stale instance or not admitted) and discarded (queued, then cleared
-by stop or suspend without a callback). They are measured after the callback
-returns, so they describe overruns and do not prevent them. Deterministic host
-tests in `tests/test_elf.c` (`budget_tests`) cover the boundaries, a series of
-expensive callbacks, overflow, backpressure, a stale event and stop with
-pending events.
+the longest callback and the longest post-to-dispatch latency. They are
+measured after the callback returns, so they describe overruns and do not
+prevent them. Deterministic host tests in `tests/test_elf.c`
+(`budget_tests`) cover the boundaries and a series of expensive callbacks.
+
+Event and resource accounting is part of `RE1 STATUS`, per instance:
+`dropped` (a post that found no record: a lost event), `rejected` (admission
+refused at a quota or a full table: expected), `coalesced`, `queue` (pending
+now) and `leaked` (records, handles or operations still owned after stop).
+`dropped` and `leaked` are zero in correct firmware.
 
 `!RE1 <id> BUDGET` (development diagnostics, read-only) replies with
-`{"budget":[…],"boot":[…]}`: fourteen counters each, in the field order of
+`{"budget":[…],"boot":[…]}`: nine counters each, in the field order of
 `roundie_elf_budget_t` (instance, callbacks, five buckets, longest callback,
-longest latency, queue peak, dropped, coalesced, rejected, discarded), at most
-about 350 bytes. It is a separate command so the STATUS, UI STATUS and RS1
+longest latency), at most about 250 bytes. It is a separate command so the STATUS, UI STATUS and RS1
 HEALTH frames keep their size. `tools/roundie_budget.py` decodes it; firmware
 before M9 answers with a STATUS frame, which the tool reports as unsupported.
 The endurance runner stores the boot counters in each telemetry sample and

@@ -27,8 +27,8 @@ class Port:
         return chunk
 
 
-INSTANCE = "42,9,1,2,3,2,1,150000,60000,8,2,1,3,4"
-BOOT = "42,90,10,20,30,20,10,150000,60000,8,2,1,3,4294967295"
+INSTANCE = "42,9,1,2,3,2,1,150000,60000"
+BOOT = "42,90,10,20,30,20,10,150000,4294967295"
 
 
 def ask(reply):
@@ -44,7 +44,7 @@ class BudgetTests(unittest.TestCase):
         self.assertEqual(result["instance"]["near"], 2)
         self.assertEqual(result["instance"]["over"], 1)
         self.assertEqual(result["instance"]["callback_max_us"], 150000)
-        self.assertEqual(result["boot"]["discarded"], 4294967295)
+        self.assertEqual(result["boot"]["latency_max_us"], 4294967295)
         self.assertEqual(list(result["boot"]), tool.FIELDS)
 
     def test_firmware_without_budget_is_reported_as_unsupported(self):
@@ -53,7 +53,7 @@ class BudgetTests(unittest.TestCase):
             ask(f"!RE1 1234abcd 258 {status}\n".encode())
 
     def test_malformed_counters_are_rejected(self):
-        for budget in ("1,2", INSTANCE.replace("42", "-1"), INSTANCE.replace(",8,", ",9,")):
+        for budget in ("1,2", INSTANCE.replace("42", "-1"), INSTANCE + ",0"):
             with self.subTest(budget=budget), self.assertRaises(TransportError):
                 ask(f'!RE1 1234abcd 0 {{"budget":[{budget}],"boot":[{BOOT}]}}\n'.encode())
 

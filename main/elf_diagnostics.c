@@ -396,8 +396,7 @@ static size_t budget_values(char *out, size_t capacity, const roundie_elf_budget
 {
     uint32_t values[] = {counters->instance, counters->callbacks, counters->buckets[0],
         counters->buckets[1], counters->buckets[2], counters->buckets[3], counters->buckets[4],
-        counters->callback_max_us, counters->latency_max_us, counters->queue_peak,
-        counters->dropped, counters->coalesced, counters->rejected, counters->discarded};
+        counters->callback_max_us, counters->latency_max_us};
     size_t length = 0;
     for (unsigned i = 0; i < sizeof(values) / sizeof(values[0]); i++) {
         int added = snprintf(out + length, capacity - length, "%s%" PRIu32, i == 0 ? "" : ",", values[i]);

@@ -211,11 +211,6 @@ typedef struct {
     uint32_t buckets[ROUNDIE_ELF_BUDGET_BUCKETS];
     uint32_t callback_max_us;
     uint32_t latency_max_us; /* post to dispatch of queued events */
-    uint32_t queue_peak;
-    uint32_t dropped;        /* refused: queue full (backpressure) */
-    uint32_t coalesced;
-    uint32_t rejected;       /* refused or skipped as stale or not admitted */
-    uint32_t discarded;      /* queued, then cleared by stop or suspend */
 } roundie_elf_budget_t;
 /* Copies of the counters of the current instance (reset when an instance is
  * prepared) and of all instances since boot. Either pointer may be NULL. */

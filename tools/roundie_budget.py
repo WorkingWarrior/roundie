@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""RE1 BUDGET: read-only callback budget and mailbox counters (M9).
+"""RE1 BUDGET: read-only callback budget counters (M9).
 
 The reply holds the counters of the current application instance and the
 totals since boot. Firmware before M9 answers the unknown command with a
@@ -13,9 +13,8 @@ import time
 from roundie_time import DeviceError, TransportError, open_serial, read_serial_reply, write_command
 
 FIELDS = ("instance callbacks under_1ms under_10ms under_80ms near over callback_max_us "
-          "latency_max_us queue_peak dropped coalesced rejected discarded").split()
+          "latency_max_us").split()
 BUCKETS = ("under_1ms", "under_10ms", "under_80ms", "near", "over")
-QUEUE_CAPACITY = 8  # ROUNDIE_ELF_EVENT_CAPACITY
 
 
 class Unsupported(DeviceError):
@@ -25,10 +24,7 @@ class Unsupported(DeviceError):
 def parse(values):
     if len(values) != len(FIELDS) or any(type(v) is not int or not 0 <= v <= 0xffffffff for v in values):
         raise ValueError("counters")
-    counters = dict(zip(FIELDS, values))
-    if counters["queue_peak"] > QUEUE_CAPACITY:
-        raise ValueError("queue peak")
-    return counters
+    return dict(zip(FIELDS, values))
 
 
 def request(port, operation="STATUS", timeout=4):
