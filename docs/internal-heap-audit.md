@@ -432,8 +432,8 @@ with REP4); `boot_min` is lower because it adds per-region lows from different
 moments. Both are reported; the gate stays on `boot_min`.
 
 Expected worst case (E): about 96..100 K after step 2 (HTTPS included),
-106..120 K after step 3. The proposed reserve (9.3, about 124 K) is not yet
-reached by these estimates.
+step 3 is dropped. The proposed reserve (9.3, about 124 K) is not reached by
+these estimates.
 
 Step 2 as built: the 48 KiB LVGL pool is allocated in PSRAM with XIP
 (`main/lvgl_pool`), static DIRAM 187,762 -> 139,010 B (build). During OTA
@@ -467,11 +467,25 @@ Mode, and the one normal trial after it starts the face store with
 not a held resource or fragmentation, and it lasts until the next restart even
 after the trial is stable.
 
-**Step 3 as built (not run on a board):** heap, SPI master ISR and ring buffer
-ISR functions out of internal RAM in the `rep` defaults; 1.85B `rep` static
-DIRAM 139,010 -> 121,226 B. To check on the board: GUI benchmark (the LCD ISR
-now runs from PSRAM), REP4, OTA with its Flash writes, motion and audio.
-Left in internal RAM: GDMA, I2C, peripheral control, SPI Flash and MSPI code.
+**Step 3: tried and dropped (2026-12-30).** 1d5cefd (heap, SPI master ISR and
+ring buffer ISR functions out of internal RAM) passed REP4, OTA, motion and
+audio but failed the GUI benchmark: mean frame period 1.137 of step 2 idle and
+1.130 during a package install, limit 1.10
+([memory-series.md](memory-series.md)). Reverted. Static DIRAM of 1.85B `rep`
+per option, built from step 2 (139,010 B):
+
+| Option alone | Saves |
+|---|---|
+| SPI master ISR out of IRAM | 7,780 B |
+| ring buffer ISR functions | 2,612 B |
+| heap functions (only possible with the SPI ISR out) | about 7,392 B (difference of the builds) |
+
+The suspect is the SPI master ISR: it runs for every LCD transaction, while
+the heap and ring buffer functions are not on the frame path (LVGL has its own
+pool). This is an inference from the source, not measured. Without it only the
+ring buffer option remains, 2.6 K, not worth a change. If the 15 K are wanted
+again, one image with only the SPI option tells whether the heap option can
+return.
 
 Step 2 and the record of section 8: the PSRAM pool failed only criterion 2
 (maximum frame during OTA 834 ms against 707 ms, ratio 1.18 > 1.10); no crash

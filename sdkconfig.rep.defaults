@@ -38,10 +38,3 @@ CONFIG_FATFS_MAX_LFN=255
 # Speaker output (docs/audio.md)
 CONFIG_ROUNDIE_AUDIO=y
 CONFIG_ROUNDIE_DEV_AUDIO=y
-# Code out of internal RAM (docs/internal-heap-audit.md section 9, step 3). With
-# XIP from PSRAM the cache stays enabled during Flash writes, so these need no
-# IRAM placement. No IRAM-flagged ISR may call the heap, the SPI master or the
-# ring buffer ISR functions.
-CONFIG_HEAP_PLACE_FUNCTION_INTO_FLASH=y
-# CONFIG_SPI_MASTER_ISR_IN_IRAM is not set
-CONFIG_RINGBUF_PLACE_ISR_FUNCTIONS_INTO_FLASH=y
