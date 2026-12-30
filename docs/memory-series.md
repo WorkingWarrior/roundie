@@ -179,3 +179,11 @@ Mean frame period: idle 70 382 -> 80 001 us, during a package install
 start. The netspike build is kept (worktree `n3`) for the HTTPS measurement.
 
 The board ends on `eabi` `rep` (0.3.271) in both slots.
+
+## ELF input buffer freed after load (`882ebcd`): PASS
+
+1.85B, 2026-12-30, image 0.3.272. Five applications launched and stopped
+three times after boot, and twice after REP4 (64/64): PSRAM returns exactly to
+the level after the first launch of that boot (6 881 512 B; 6 887 660 B after
+REP4), internal free unchanged, `alloc_failed` 0, only the intentional fault
+panics. Cherry-picked into `eabi`; the reverted step 3 does not come with it.
